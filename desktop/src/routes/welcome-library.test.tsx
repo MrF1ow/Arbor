@@ -335,8 +335,8 @@ describe("welcome and library flows (PR 6)", () => {
     clearMockIpcLog();
     const { router } = await renderAppAtRoute("/course/cell-biology/overview");
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Fall 2026/i })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /Shared · Study group/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Fall 2026/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Shared · Study group/i })).toBeInTheDocument();
     });
     await waitFor(() => {
       expect(screen.getByRole("button", { name: /Collab Notes/i })).toBeInTheDocument();

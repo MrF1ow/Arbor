@@ -1,10 +1,19 @@
 import { useNavigate, useParams, useRouterState } from "@tanstack/react-router";
-import { Palette } from "lucide-react";
-import { Suspense, lazy, useState } from "react";
+import { Palette, Trash2 } from "lucide-react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { CourseSwatch } from "~/components/app/course-swatch";
 import { NavRow } from "~/components/app/nav-row";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogTitle,
+} from "~/components/ui/alert-dialog";
 import { Button, IconButton } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Sidebar, SidebarContent, useSidebar } from "~/components/ui/sidebar";
@@ -15,7 +24,11 @@ import { VIEWER_WRITE_REASON, viewerBlocksWrite, type LibraryRole } from "~/doma
 import type { KnowledgeRootEntry } from "~/domain/types";
 import { classPath } from "~/lib/class-path";
 import { pickActiveRoot } from "~/lib/knowledge-root";
-import { usePendingActiveRootSwitch, useSwitchActiveRootMutation } from "~/lib/queries/active-root";
+import {
+  usePendingActiveRootSwitch,
+  useRemoveLibraryMutation,
+  useSwitchActiveRootMutation,
+} from "~/lib/queries/active-root";
 import { useCourseMeta } from "~/lib/queries/course-meta";
 import { useCreateCourseMutation, useCourses, useLibrary } from "~/lib/queries/library";
 import { useSettings } from "~/lib/queries/settings";
@@ -110,6 +123,7 @@ function RootGroup({
   dueByClass,
   onCourseSelect,
   onRootSelect,
+  onRemove,
 }: {
   entry: KnowledgeRootEntry;
   all: KnowledgeRootEntry[];
@@ -119,6 +133,7 @@ function RootGroup({
   dueByClass: Map<string, number>;
   onCourseSelect: (root: string, course: string) => void;
   onRootSelect: (root: string) => void;
+  onRemove: (entry: KnowledgeRootEntry) => void;
 }) {
   const courses = useCourses(entry.path);
   const courseMeta = useCourseMeta(entry.path);
@@ -128,21 +143,29 @@ function RootGroup({
 
   return (
     <div className="flex flex-col gap-0.5">
-      <Button
-        variant="ghost"
-        className={cn(
-          "h-6 w-full min-w-0 justify-start gap-1.5 px-2 text-left text-label font-semibold text-faint-foreground hover:bg-transparent",
-          !first && "mt-3",
-        )}
-        onClick={() => onRootSelect(entry.path)}
-      >
-        <span className="truncate">{label}</span>
-        {entry.kind === "shared" ? (
-          <span className="shrink-0 rounded-xs bg-muted px-1.5 text-micro font-normal tracking-normal text-muted-foreground">
-            shared
-          </span>
-        ) : null}
-      </Button>
+      <div className={cn("group/library relative", !first && "mt-3")}>
+        <Button
+          variant="ghost"
+          className="h-6 w-full min-w-0 justify-start gap-1.5 px-2 pr-7 text-left text-label font-semibold text-faint-foreground hover:bg-transparent"
+          onClick={() => onRootSelect(entry.path)}
+        >
+          <span className="truncate">{label}</span>
+          {entry.kind === "shared" ? (
+            <span className="shrink-0 rounded-xs bg-muted px-1.5 text-micro font-normal tracking-normal text-muted-foreground">
+              shared
+            </span>
+          ) : null}
+        </Button>
+        <IconButton
+          icon={Trash2}
+          label={`Remove ${label}`}
+          title="Remove library"
+          size="icon-xs"
+          variant="ghost"
+          className="absolute right-1 top-1/2 -translate-y-1/2 text-muted-foreground opacity-0 hover:text-destructive focus-visible:opacity-100 group-hover/library:opacity-100"
+          onClick={() => onRemove(entry)}
+        />
+      </div>
       {(courses.data ?? []).length === 0 ? (
         <p className="px-2 py-1 text-micro text-muted-foreground">No classes yet</p>
       ) : (
@@ -180,6 +203,50 @@ function LibrarySidebar() {
   const [addingClass, setAddingClass] = useState(false);
   const [className, setClassName] = useState("");
   const [classError, setClassError] = useState<string | null>(null);
+  const addClassFormRef = useRef<HTMLDivElement>(null);
+  const addClassToggleRef = useRef<HTMLButtonElement>(null);
+  const removeLibrary = useRemoveLibraryMutation();
+  const [removeTarget, setRemoveTarget] = useState<KnowledgeRootEntry | null>(null);
+
+  const closeAddClass = () => {
+    setAddingClass(false);
+    setClassName("");
+    setClassError(null);
+  };
+
+  // A click anywhere outside the add-class form closes it while no name has been typed, so an
+  // abandoned form does not stay open. A typed name is kept until the user creates or clears it.
+  const classNameEmpty = className.trim() === "";
+  useEffect(() => {
+    if (!addingClass || !classNameEmpty) {
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (
+        target &&
+        (addClassFormRef.current?.contains(target) || addClassToggleRef.current?.contains(target))
+      ) {
+        return;
+      }
+      closeAddClass();
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [addingClass, classNameEmpty]);
+
+  const onRemoveLibrary = async (entry: KnowledgeRootEntry) => {
+    const wasActive = entry.path === activeRoot;
+    try {
+      await removeLibrary.mutateAsync(entry.path);
+      toast.success(`Removed ${workspaceRootLabel(entry, roots)}. Its folder is still on disk.`);
+      if (wasActive) {
+        void navigate({ to: "/" });
+      }
+    } catch (error) {
+      toast.error(String(error));
+    }
+  };
 
   const onCourseSelect = async (root: string, course: string) => {
     try {
@@ -264,13 +331,29 @@ function LibrarySidebar() {
           dueByClass={due.byClass}
           onCourseSelect={onCourseSelect}
           onRootSelect={(root) => void onLibrarySelect(root)}
+          onRemove={setRemoveTarget}
         />
       ))}
       {settings.isSuccess && roots.length === 0 ? (
         <p className="h-6 px-2 text-label font-semibold leading-6 text-faint-foreground">My library</p>
       ) : null}
       {addingClass ? (
-        <div className="space-y-1 px-1 py-2">
+        <div
+          ref={addClassFormRef}
+          className="space-y-1 px-1 py-2"
+          onBlur={(e) => {
+            // Tabbing away from an empty form closes it too.
+            const next = e.relatedTarget as Node | null;
+            if (
+              next &&
+              classNameEmpty &&
+              !e.currentTarget.contains(next) &&
+              !addClassToggleRef.current?.contains(next)
+            ) {
+              closeAddClass();
+            }
+          }}
+        >
           <Input
             value={className}
             onChange={(e) => setClassName(e.target.value)}
@@ -280,6 +363,8 @@ function LibrarySidebar() {
             onKeyDown={(e) => {
               if (e.key === "Enter") {
                 void onCreateClass();
+              } else if (e.key === "Escape") {
+                closeAddClass();
               }
             }}
           />
@@ -290,12 +375,33 @@ function LibrarySidebar() {
         </div>
       ) : null}
       <button
+        ref={addClassToggleRef}
         type="button"
         className="mt-1 w-fit rounded-md px-2 py-1.5 text-left text-small text-muted-foreground outline-none transition-colors duration-fast ease-out-soft hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-        onClick={() => setAddingClass((v) => !v)}
+        onClick={() => (addingClass ? closeAddClass() : setAddingClass(true))}
       >
         + Add class
       </button>
+      <AlertDialog open={removeTarget != null} onOpenChange={(open) => !open && setRemoveTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogTitle>
+            Remove {removeTarget ? workspaceRootLabel(removeTarget, roots) : "this library"}?
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            It leaves your sidebar and Today. Its folder and notes stay on disk, so you can add it back
+            later.
+          </AlertDialogDescription>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => removeTarget && void onRemoveLibrary(removeTarget)}
+            >
+              Remove library
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </SidebarContent>
   );
 }

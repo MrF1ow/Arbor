@@ -315,3 +315,39 @@ export function useActivateKnowledgeRootMutation() {
     },
   });
 }
+
+/**
+ * Removes a library from Arbor's list. Its folder stays on disk, so it can be added back later.
+ *
+ * Removing the active library first switches to the next one left (through the switch queue, so
+ * study writes are flushed and the folder watch moves). Removing the last one clears the active
+ * library, and the app falls back to first run. Resolves to the library now active, or `null`.
+ */
+async function removeLibrary(queryClient: QueryClient, root: string): Promise<string | null> {
+  await whenNoActiveRootSwitchPending();
+  const settings = await invoke<Settings>("get_settings");
+  const remaining = (settings.knowledge_roots ?? []).filter((entry) => entry.path !== root);
+  const wasActive = pickActiveRoot(settings) === root;
+  const nextActive = wasActive ? (remaining[0]?.path ?? null) : pickActiveRoot(settings);
+  if (wasActive && nextActive) {
+    await enqueueSwitch(queryClient, nextActive);
+  } else if (wasActive) {
+    await flushStudyWritesForRootSwitch(3000);
+    resetJobStoreForRootSwitch();
+  }
+  await saveSettingsSerialized(queryClient, (current) => ({
+    ...current,
+    knowledge_roots: (current.knowledge_roots ?? []).filter((entry) => entry.path !== root),
+    active_root: current.active_root === root ? nextActive : current.active_root,
+    knowledge_root: current.knowledge_root === root ? nextActive : current.knowledge_root,
+  }));
+  await queryClient.invalidateQueries({ queryKey: qk.settings() });
+  return nextActive;
+}
+
+export function useRemoveLibraryMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (root: string) => removeLibrary(queryClient, root),
+  });
+}

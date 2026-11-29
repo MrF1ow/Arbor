@@ -186,7 +186,7 @@ describe("a class URL names its library (same class name in two libraries)", () 
     const { router } = await renderAppAtRoute(urlOf(FIXTURE_ROOT_FALL), fixtures);
     const sidebar = await screen.findByRole("complementary");
     await screen.findByLabelText("Exam date");
-    await user.click(within(sidebar).getByRole("button", { name: /Shared · Study group/i }));
+    await user.click(within(sidebar).getByRole("button", { name: /^Shared · Study group/i }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     await settle(router);
     expect(saves).toEqual([FIXTURE_ROOT_SHARED]);
@@ -462,7 +462,7 @@ describe("a failed or overlapped library switch never leaves the URL and the lib
     router.history.back();
     await waitFor(() => expect(router.state.location.search).toMatchObject({ root: FIXTURE_ROOT_FALL }));
     // Back's switch to FALL is still reading settings; the user picks SHARED's header now.
-    fireEvent.click(within(sidebar).getByRole("button", { name: /Shared · Study group/i }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Shared · Study group/i }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     await waitFor(() => expect(state.current.active_root).toBe(FIXTURE_ROOT_SHARED));
     await settle(router);
@@ -526,7 +526,7 @@ describe("a failed or overlapped library switch never leaves the URL and the lib
     state.failGetMs = 300;
     router.history.back();
     await waitFor(() => expect(router.state.location.search).toMatchObject({ root: FIXTURE_ROOT_FALL }));
-    fireEvent.click(within(sidebar).getByRole("button", { name: /Fall 2026/i }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Fall 2026/i }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     await settle(router);
     await sleep(400);
@@ -626,7 +626,7 @@ describe("a failed or overlapped library switch never leaves the URL and the lib
     const { router } = await renderAppAtRoute(urlOf(FIXTURE_ROOT_FALL), app.fixtures);
     const sidebar = await screen.findByRole("complementary");
     await screen.findByLabelText("Exam date");
-    await user.click(within(sidebar).getByRole("button", { name: /Shared · Study group/i }));
+    await user.click(within(sidebar).getByRole("button", { name: /^Shared · Study group/i }));
     // The header's switch to SHARED is saving; Ctrl+2 opens a new location (keeping ?root=FALL).
     await sleep(100);
     await user.keyboard("{Control>}2{/Control}");
@@ -731,7 +731,7 @@ describe("a library switch whose save landed is a success (council round 2)", ()
     const sidebar = await screen.findByRole("complementary");
     await screen.findByLabelText("Exam date");
     armed = true;
-    fireEvent.click(within(sidebar).getByRole("button", { name: /Shared · Study group/i }));
+    fireEvent.click(within(sidebar).getByRole("button", { name: /^Shared · Study group/i }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/"), { timeout: 8000 });
     await settle(router);
     expect(app.state.current.active_root).toBe(FIXTURE_ROOT_SHARED);

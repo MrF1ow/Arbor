@@ -40,7 +40,7 @@ describe("switching library from a class page", () => {
     });
     const sidebar = await screen.findByRole("complementary");
     await waitFor(() => expect(within(sidebar).getByText(/collab-notes|Collab notes/i)).toBeInTheDocument());
-    await user.click(within(sidebar).getByRole("button", { name: /Shared · Study group/i }));
+    await user.click(within(sidebar).getByRole("button", { name: /^Shared · Study group/i }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
     await new Promise((resolve) => setTimeout(resolve, 500));
     expect(saves).toEqual([FIXTURE_ROOT_SHARED]);
