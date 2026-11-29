@@ -3,6 +3,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { Chip } from "~/components/app/chip";
 import type { ChatCitation } from "~/domain/chat";
 import { chatNotePath, formatChatCitationLabel } from "~/domain/chat";
+import { courseDisplayName } from "~/domain/course";
 import { resolveDigestSlug } from "~/domain/notes";
 import type { DigestInfo } from "~/domain/types";
 import { classPath } from "~/lib/class-path";
@@ -28,10 +29,13 @@ export function ChatCitationChip({
   course,
   citation,
   digests,
+  showCourse = false,
 }: {
   course: string;
   citation: ChatCitation;
   digests: DigestInfo[];
+  /** Name the class first: a library-wide answer cites several. */
+  showCourse?: boolean;
 }) {
   const navigate = useNavigate();
   const digestPath = citation.digest_path ?? "";
@@ -57,6 +61,7 @@ export function ChatCitationChip({
         });
       }}
     >
+      {showCourse ? `${courseDisplayName(course)} · ` : null}
       {formatChatCitationLabel(
         citation,
         course,

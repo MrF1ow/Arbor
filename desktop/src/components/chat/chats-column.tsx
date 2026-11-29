@@ -9,6 +9,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "~/components/ui/select";
+import { LIBRARY_CHAT_SCOPE } from "~/domain/chat";
 import { courseDisplayName, workspaceRootLabel } from "~/domain/course";
 import { classPath } from "~/lib/class-path";
 import { useCourseMeta } from "~/lib/queries/course-meta";
@@ -57,7 +58,12 @@ export function ShowChatsButton() {
   return open ? null : <ChatThreadsPanelShowButton onClick={() => setOpen(true)} />;
 }
 
-/** The "Course" select at the right of Ask's class header: opens Ask for another class. */
+const ALL_CLASSES_LABEL = "All classes";
+
+/**
+ * The "Course" select at the right of Ask's header: "All classes" opens the library-wide Ask, a
+ * class opens that class's Ask (which stays inside the class).
+ */
 export function AskCourseSelect({ root, course }: { root: string | null; course: string }) {
   const navigate = useNavigate();
   const settings = useSettings();
@@ -66,16 +72,25 @@ export function AskCourseSelect({ root, course }: { root: string | null; course:
   const roots = settings.data?.knowledge_roots ?? [];
   const rootEntry = roots.find((entry) => entry.path === root);
   const slugs = courses.data ?? [];
+  const items = [
+    { value: LIBRARY_CHAT_SCOPE, label: ALL_CLASSES_LABEL },
+    ...slugs.map((slug) => ({ value: slug, label: courseDisplayName(slug) })),
+  ];
   return (
     <div className="flex w-48 min-w-0 shrink-[4] items-center gap-2.5 text-small text-muted-foreground">
       <span className="hidden xl:inline">Course</span>
       <Select
         value={course}
-        items={slugs.map((slug) => ({ value: slug, label: courseDisplayName(slug) }))}
+        items={items}
         onValueChange={(value) => {
-          if (value && value !== course) {
-            void navigate({ ...classPath(value, "ask"), search: {} });
+          if (!value || value === course) {
+            return;
           }
+          if (value === LIBRARY_CHAT_SCOPE) {
+            void navigate({ to: "/ask", search: {} });
+            return;
+          }
+          void navigate({ ...classPath(value, "ask"), search: {} });
         }}
       >
         <SelectTrigger
@@ -86,11 +101,12 @@ export function AskCourseSelect({ root, course }: { root: string | null; course:
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
+          <SelectItem value={LIBRARY_CHAT_SCOPE}>{ALL_CLASSES_LABEL}</SelectItem>
           {slugs.map((slug) => (
-            <SelectItem key={slug} value={slug}>
-              <span className="flex items-center gap-2">
+            <SelectItem key={slug} value={slug} title={courseDisplayName(slug)}>
+              <span className="flex min-w-0 items-center gap-2">
                 <CourseIconDisplay meta={courseMeta.data} course={slug} />
-                {courseDisplayName(slug)}
+                <span className="min-w-0 truncate">{courseDisplayName(slug)}</span>
               </span>
             </SelectItem>
           ))}

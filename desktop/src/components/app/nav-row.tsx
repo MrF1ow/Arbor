@@ -23,7 +23,7 @@ export function NavRow({
   active?: boolean;
   onSelect?: () => void;
   /** Render a router link instead of a button (Today). */
-  to?: "/";
+  to?: "/" | "/ask";
   className?: string;
   /** Extra trailing controls (the class row's change-icon button). */
   children?: React.ReactNode;

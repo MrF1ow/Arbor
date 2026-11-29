@@ -25,6 +25,7 @@ import {
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { Input } from "~/components/ui/input";
+import { isLibraryChatScope } from "~/domain/chat";
 import { courseDisplayName } from "~/domain/course";
 import type { ChatThreadMeta } from "~/lib/queries/chat";
 import {
@@ -293,7 +294,9 @@ export function ChatThreadsPanel({
         <AlertDialogContent>
           <AlertDialogTitle>Delete all chats?</AlertDialogTitle>
           <AlertDialogDescription>
-            Delete all chats for {courseDisplayName(course)}? This cannot be undone.
+            Delete all chats for{" "}
+            {isLibraryChatScope(course) ? "your library" : courseDisplayName(course)}? This cannot be
+            undone.
           </AlertDialogDescription>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>

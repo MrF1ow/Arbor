@@ -17,7 +17,7 @@ import {
 } from "~/test/fixtures/data";
 import type { CourseMetaMap } from "~/domain/course-icons";
 import type { ChatLine } from "~/domain/chat";
-import { titleFromUserMessage } from "~/domain/chat";
+import { LIBRARY_CHAT_SCOPE, titleFromUserMessage } from "~/domain/chat";
 import type { ChatMode } from "~/domain/chat";
 import type { ChatThreadMeta } from "~/lib/queries/chat";
 import type {
@@ -1084,7 +1084,11 @@ export function createMockHandler(
         if (channelId == null) {
           return null;
         }
-        const chatCourse = String(payload.course ?? "cell-biology");
+        // A library-wide answer cites a lecture of the library's first class.
+        const chatCourse =
+          payload.course === LIBRARY_CHAT_SCOPE
+            ? (coursesForRoot(String(payload.root ?? FIXTURE_ROOT_FALL))[0] ?? "cell-biology")
+            : String(payload.course ?? "cell-biology");
         const markdown = "**Mock answer** from streaming.";
         // The answer cites a lecture the class really lists, so Make cards from this and Quiz me
         // on this are enabled; mock mode lists the design's lectures, test mode the legacy ones.

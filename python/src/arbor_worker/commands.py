@@ -1416,7 +1416,10 @@ def cmd_chat(_args) -> int:
     try:
         payload = json.load(sys.stdin)
         root = Path(payload["root"])
-        course = payload["course"]
+        # No course (absent or null) asks the whole library.
+        course = payload.get("course")
+        if course is not None and not isinstance(course, str):
+            raise ValueError("invalid course")
         question = payload["question"]
         mode = payload["mode"]
         provider_name = payload["provider"]
@@ -1426,6 +1429,8 @@ def cmd_chat(_args) -> int:
         if mode not in {"ask", "explain"}:
             raise ValueError(f"invalid mode: {mode!r}")
         digests_raw = payload.get("digests")
+        if course is None and (digests_raw or payload.get("focus") is not None):
+            raise ValueError("a library-wide ask takes no lectures or passage; ask the class")
         digests: list[str] | None = None
         if digests_raw is not None:
             if not isinstance(digests_raw, list):
