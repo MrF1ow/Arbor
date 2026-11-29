@@ -128,7 +128,7 @@ describe("app shell", () => {
     });
     observer.observe(document.body, { childList: true, subtree: true, characterData: true });
     try {
-      await user.click(await within(sidebar).findByRole("button", { name: /Shared · Study group/ }));
+      await user.click(await within(sidebar).findByRole("button", { name: /^Shared · Study group/ }));
       await waitFor(() => {
         expect(router.state.location.pathname).toBe("/");
       });
@@ -175,7 +175,7 @@ describe("app shell", () => {
     const { router } = await renderAppAtRoute("/course/cell-biology/overview");
     await waitForCourseOverview();
     const sidebar = await screen.findByRole("complementary");
-    await user.click(await within(sidebar).findByRole("button", { name: /Fall 2026/ }));
+    await user.click(await within(sidebar).findByRole("button", { name: /^Fall 2026/ }));
     expect(router.state.location.pathname).toBe("/course/cell-biology/overview");
   });
 
@@ -312,6 +312,44 @@ describe("app shell", () => {
     await waitFor(() => {
       expect(router.state.location.pathname).toContain("/course/new-seminar/overview");
     });
+  });
+
+  it("closes an empty add-class form on a click outside it or Escape, and keeps a typed name", async () => {
+    const user = userEvent.setup();
+    await renderAppAtRoute("/course/cell-biology/overview");
+    await waitForCourseOverview();
+    await user.click(screen.getByRole("button", { name: /Add class/i }));
+    await screen.findByLabelText(/Class name/i);
+    await user.click(screen.getAllByText("Course overview")[0]!);
+    await waitFor(() => expect(screen.queryByLabelText(/Class name/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /Add class/i }));
+    await user.click(await screen.findByLabelText(/Class name/i));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByLabelText(/Class name/i)).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("button", { name: /Add class/i }));
+    await user.type(await screen.findByLabelText(/Class name/i), "Draft");
+    await user.click(screen.getAllByText("Course overview")[0]!);
+    expect(screen.getByLabelText(/Class name/i)).toHaveValue("Draft");
+  });
+
+  it("removes the active library from the sidebar and switches to the one left", async () => {
+    const user = userEvent.setup();
+    const { router } = await renderAppAtRoute("/course/cell-biology/overview");
+    await waitForCourseOverview();
+    await user.click(screen.getByRole("button", { name: "Remove Fall 2026" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText(/stay on disk/i)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: /Remove library/i }));
+    await waitFor(() => {
+      const saved = getMockIpcCalls().filter((c) => c.cmd === "save_settings").at(-1);
+      const settings = (saved?.args as { settings: typeof fixtureSettings }).settings;
+      expect(settings.knowledge_roots.map((e) => e.path)).toEqual([FIXTURE_ROOT_SHARED]);
+      expect(settings.active_root).toBe(FIXTURE_ROOT_SHARED);
+    });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(screen.queryByRole("button", { name: "Remove Fall 2026" })).not.toBeInTheDocument();
   });
 
   it("renders /dev/ui without the app sidebar", async () => {

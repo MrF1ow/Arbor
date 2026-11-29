@@ -59,7 +59,7 @@ describe("the sidebar library header, then Back into a class page of the old lib
       await waitFor(() => expect(router.state.status).toBe("idle"));
       await sleep(200);
       const sidebar = await screen.findByRole("complementary");
-      const header = within(sidebar).getAllByRole("button", { name: /Shared · Study group/i })[0]!;
+      const header = within(sidebar).getAllByRole("button", { name: /^Shared · Study group/i })[0]!;
       onSharedSave = () => router.history.back();
       fireEvent.click(header);
       await sleep(1500);

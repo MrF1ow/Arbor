@@ -30,10 +30,10 @@ describe("app sidebar root groups", () => {
   it("uses fixed h-6 root group header buttons without h-auto", async () => {
     await renderAppAtRoute("/course/cell-biology/overview");
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /Fall 2026/i })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /Shared · Study group/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Fall 2026/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /^Shared · Study group/i })).toBeInTheDocument();
     });
-    for (const name of [/Fall 2026/i, /Shared · Study group/i]) {
+    for (const name of [/^Fall 2026/i, /^Shared · Study group/i]) {
       const button = screen.getByRole("button", { name });
       expect(button.className).toContain("h-6");
       expect(button.className).not.toContain("h-auto");
