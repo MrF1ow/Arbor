@@ -7,7 +7,12 @@ import { ChatCitationChip } from "~/components/chat/chat-citation-chip";
 import { Button } from "~/components/ui/button";
 import type { ChatLine } from "~/domain/chat";
 import { courseDisplayName } from "~/domain/course";
-import { renderAnswerHtml, unsupportedBanner } from "~/domain/chat";
+import {
+  courseOfDigestPath,
+  isLibraryChatScope,
+  renderAnswerHtml,
+  unsupportedBanner,
+} from "~/domain/chat";
 import type { DigestInfo } from "~/domain/types";
 
 export type AnswerStudyKind = "flashcards" | "quiz";
@@ -44,8 +49,14 @@ export function ChatTranscript({
   digests: DigestInfo[];
   actions?: AnswerActions;
 }) {
+  const library = isLibraryChatScope(course);
   if (lines.length === 0) {
-    return (
+    return library ? (
+      <EmptyState
+        title="Ask your library"
+        description="Answers draw on the notes of every class. Open a class's Ask to stay inside it. Use Explain mode for step-by-step replies."
+      />
+    ) : (
       <EmptyState
         title={`Ask about ${courseDisplayName(course)}`}
         description="Answers cite digests in this course. Use Explain mode for step-by-step replies."
@@ -67,7 +78,7 @@ export function ChatTranscript({
           );
         }
         if (line.role === "assistant") {
-          const banner = unsupportedBanner(line.supported);
+          const banner = unsupportedBanner(line.supported, library);
           return (
             <div key={key} className="flex w-full flex-col gap-2.5">
               <AnswerByline mode={line.mode} />
@@ -85,14 +96,25 @@ export function ChatTranscript({
               {line.citations && line.citations.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="mr-1 text-label text-faint-foreground">Sources</span>
-                  {line.citations.map((citation, citeIndex) => (
-                    <ChatCitationChip
-                      key={`${citation.digest_path ?? citeIndex}-${citeIndex}`}
-                      course={course}
-                      citation={citation}
-                      digests={digests}
-                    />
-                  ))}
+                  {line.citations.map((citation, citeIndex) => {
+                    // Across the library each source opens in its own class.
+                    const citeCourse = library
+                      ? courseOfDigestPath(citation.digest_path ?? "")
+                      : course;
+                    return (
+                      <ChatCitationChip
+                        key={`${citation.digest_path ?? citeIndex}-${citeIndex}`}
+                        course={citeCourse}
+                        citation={citation}
+                        digests={
+                          library
+                            ? digests.filter((d) => d.path.startsWith(`${citeCourse}/`))
+                            : digests
+                        }
+                        showCourse={library}
+                      />
+                    );
+                  })}
                 </div>
               ) : null}
               {actions ? <AnswerActionRow line={line} actions={actions} /> : null}

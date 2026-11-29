@@ -36,7 +36,13 @@ import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
 import type { ChatMode } from "~/domain/chat";
 import type { ChatLine } from "~/domain/chat";
-import { isChatMode, parseSlashCommand, workerHistory } from "~/domain/chat";
+import {
+  courseOfDigestPath,
+  isChatMode,
+  isLibraryChatScope,
+  parseSlashCommand,
+  workerHistory,
+} from "~/domain/chat";
 import { scopeLabel, toCourseDigest } from "~/domain/lectures";
 import { useDictation } from "~/lib/dictation";
 import { isMacPlatform } from "~/lib/shortcuts";
@@ -72,11 +78,15 @@ import { Loader2, Mic, Square, X } from "lucide-react";
 type ArtifactKind = AnswerStudyKind;
 
 /** `Course/course.md` is the course overview, not a lecture; only digests anchor generated cards. */
-function citedDigests(line: ChatLine, course: string, known: Set<string> | null): string[] {
+function citedDigests(
+  line: ChatLine,
+  courseFor: (path: string) => string,
+  known: Set<string> | null,
+): string[] {
   const cited = (line.citations ?? [])
     .map((citation) => citation.digest_path ?? "")
     .filter((path) => path !== "" && !path.endsWith("course.md"))
-    .map((path) => toCourseDigest(course, path))
+    .map((path) => toCourseDigest(courseFor(path), path))
     .filter((digest) => known === null || known.has(digest));
   return [...new Set(cited)];
 }
@@ -124,7 +134,14 @@ export function ChatView({
   const appendLog = useJobStore((s) => s.append);
   const ticked = useTickedLectures(activeRoot, course);
   const clearScope = useLectureSelectionStore((s) => s.clear);
-  const { rows: lectureRows } = useLectureRows(activeRoot, course);
+  // The library scope has no lectures of its own: its digests are every class's, and each cited
+  // path belongs to the class its first segment names.
+  const library = isLibraryChatScope(course);
+  const { rows: lectureRows } = useLectureRows(library ? null : activeRoot, course);
+  const courseFor = useCallback(
+    (path: string) => (library ? courseOfDigestPath(path) : course),
+    [library, course],
+  );
 
   const draftText = useChatDraftsStore((s) =>
     activeRoot ? (s.drafts[`${activeRoot}\0${course}\0${threadId ?? "new"}`] ?? "") : "",
@@ -206,8 +223,11 @@ export function ChatView({
   // The ticked lectures are the only scope. A tick that is no longer a lecture of the class is
   // dropped (checked once the class's lectures are known).
   const known = useMemo(
-    () => (digests.length > 0 ? new Set(digests.map((d) => toCourseDigest(course, d.path))) : null),
-    [course, digests],
+    () =>
+      digests.length > 0
+        ? new Set(digests.map((d) => toCourseDigest(courseFor(d.path), d.path)))
+        : null,
+    [courseFor, digests],
   );
   const scopeDigests = useMemo(
     () => (known ? ticked.filter((digest) => known.has(digest)) : ticked),
@@ -554,7 +574,9 @@ export function ChatView({
   const composerPlaceholder =
     mode === "explain"
       ? "Ask for a step-by-step explanation…"
-      : "Ask about this course…";
+      : library
+        ? "Ask about any of your classes…"
+        : "Ask about this course…";
 
   const slashActiveDescendant = slashListOpen
     ? `${COMPOSER_SLASH_LISTBOX_ID}-option-${slashOptions[slashActiveIndex]?.id ?? slashOptions[0]!.id}`
@@ -586,17 +608,31 @@ export function ChatView({
 
   // The lectures an answer's cards are drawn from: the ones it cites, else the ticked lectures.
   const anchorsFor = (line: ChatLine) => {
-    const cited = citedDigests(line, course, known);
+    const cited = citedDigests(line, courseFor, known);
     return cited.length > 0 ? cited : scopeDigests;
+  };
+  // A study job runs in one class: across the library, only an answer whose lectures all come
+  // from one class can make cards.
+  const studyCourseFor = (line: ChatLine): string | null => {
+    if (!library) {
+      return course;
+    }
+    const courses = new Set(anchorsFor(line).map(courseOfDigestPath));
+    return courses.size === 1 ? [...courses][0]! : null;
   };
   const answerActions: AnswerActions = {
     canStudy: (line) =>
       Boolean(line.content?.trim()) &&
       anchorsFor(line).length > 0 &&
+      studyCourseFor(line) !== null &&
       !flashcardLauncher.jobDisabled &&
       !quizLauncher.jobDisabled,
     onStudy: (kind, line) => {
-      void launcherFor(kind).launchStudyJob(course, false, {
+      const studyCourse = studyCourseFor(line);
+      if (!studyCourse) {
+        return;
+      }
+      void launcherFor(kind).launchStudyJob(studyCourse, false, {
         digests: anchorsFor(line),
         fromText: line.content,
       });
@@ -753,6 +789,7 @@ export function ChatView({
               </div>
             </div>
           </div>
+          {library ? null : (
           <div className="flex flex-wrap items-center gap-2 text-caption text-muted-foreground">
             <Select
               value={artifactKind}
@@ -789,6 +826,7 @@ export function ChatView({
                 `from ${scope ?? "the whole class"} · ${providerLabel} ${effective.modelId ?? ""}`.trim()}
             </span>
           </div>
+          )}
         </div>
       </div>
     </div>

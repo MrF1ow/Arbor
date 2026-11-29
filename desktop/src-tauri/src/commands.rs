@@ -1829,7 +1829,14 @@ pub async fn study_artifact_stale(root: String, course: String, skill: String) -
     .await
 }
 
+/// The chat scope of the whole library: Ask across every class. It starts with a dot, so no
+/// class folder can take it (dot folders are internal and never listed as classes).
+pub(crate) const LIBRARY_CHAT_SCOPE: &str = ".library";
+
 pub(crate) fn validate_chat_course(course: &str) -> Result<(), String> {
+    if course == LIBRARY_CHAT_SCOPE {
+        return Ok(());
+    }
     validate_path_component(course, "course name")?;
     if is_reserved_course_name(course) {
         return Err(format!(
@@ -1906,6 +1913,22 @@ pub(crate) fn validate_chat_focus_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Ticked lectures and "Ask about this" passages belong to one class: a library-wide question
+/// carrying either is refused, so it never turns into a class question by accident.
+pub(crate) fn validate_library_chat_scope(
+    course: &str,
+    digests: Option<&[String]>,
+    has_focus: bool,
+) -> Result<(), String> {
+    if course == LIBRARY_CHAT_SCOPE && (digests.is_some_and(|forms| !forms.is_empty()) || has_focus)
+    {
+        return Err(
+            "A library-wide question takes no lectures or passage; ask it in the class.".into(),
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn chat_worker_stdin_payload(
     root: &str,
     course: &str,
@@ -1917,9 +1940,15 @@ pub(crate) fn chat_worker_stdin_payload(
     digests: Option<&[String]>,
     focus: Option<&ChatFocusPayload>,
 ) -> serde_json::Value {
+    // The library scope reaches the worker as no course: retrieval then spans every class.
+    let course_value = if course == LIBRARY_CHAT_SCOPE {
+        serde_json::Value::Null
+    } else {
+        serde_json::json!(course)
+    };
     let mut payload = serde_json::json!({
         "root": root,
-        "course": course,
+        "course": course_value,
         "question": question,
         "mode": mode,
         "provider": provider,
@@ -1961,6 +1990,7 @@ pub async fn start_chat(
         use crate::reading_state::validate_digest_path;
         validate_chat_course(&course)?;
         validate_chat_mode(&mode)?;
+        validate_library_chat_scope(&course, digests.as_deref(), focus.is_some())?;
         if let Some(list) = digests.as_ref().filter(|forms| !forms.is_empty()) {
             for form in list {
                 validate_digest_path(form)?;
@@ -3310,6 +3340,41 @@ mod tests {
         let text = payload.to_string();
         assert!(!text.contains("plan"));
         assert!(!text.contains(".arbor/chat"));
+    }
+
+    #[test]
+    fn chat_worker_stdin_library_scope_sends_no_course() {
+        let payload = chat_worker_stdin_payload(
+            "/knowledge",
+            LIBRARY_CHAT_SCOPE,
+            "What do my classes cover?",
+            "ask",
+            "fake",
+            "fake-model",
+            &[],
+            None,
+            None,
+        );
+        assert!(payload["course"].is_null());
+        assert_eq!(payload["question"], "What do my classes cover?");
+    }
+
+    #[test]
+    fn library_chat_scope_is_a_valid_chat_course_but_no_class_name() {
+        assert!(validate_chat_course(LIBRARY_CHAT_SCOPE).is_ok());
+        assert!(!is_course_dir_name(LIBRARY_CHAT_SCOPE));
+        assert!(validate_chat_course("..").is_err());
+        assert!(validate_chat_course("chat").is_err());
+    }
+
+    #[test]
+    fn library_chat_scope_refuses_lectures_and_passages() {
+        let lectures = ["Bio/digests/intro.md".to_string()];
+        assert!(validate_library_chat_scope(LIBRARY_CHAT_SCOPE, None, false).is_ok());
+        assert!(validate_library_chat_scope(LIBRARY_CHAT_SCOPE, Some(&[]), false).is_ok());
+        assert!(validate_library_chat_scope(LIBRARY_CHAT_SCOPE, Some(&lectures), false).is_err());
+        assert!(validate_library_chat_scope(LIBRARY_CHAT_SCOPE, None, true).is_err());
+        assert!(validate_library_chat_scope("Bio", Some(&lectures), true).is_ok());
     }
 
     #[test]

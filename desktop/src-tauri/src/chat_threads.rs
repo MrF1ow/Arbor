@@ -1009,6 +1009,26 @@ mod tests {
     }
 
     #[test]
+    fn library_chats_are_kept_apart_from_every_class() {
+        let _guard = IsolatedGitIdentityGuard::with_empty_identity();
+        let root = temp_root("library-scope");
+        let root_string = root.to_string_lossy().into_owned();
+        let scope = crate::commands::LIBRARY_CHAT_SCOPE;
+        let created =
+            block_on_cmd(create_chat_thread(root_string.clone(), scope.into(), "ask".into()))
+                .unwrap();
+        let listed = block_on_cmd(list_chat_threads(root_string.clone(), scope.into())).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+        assert!(block_on_cmd(list_chat_threads(root_string.clone(), "Biology".into()))
+            .unwrap()
+            .is_empty());
+        let dir = chat_course_dir(&root_string, scope).unwrap();
+        assert!(dir.starts_with(root.join(".arbor")));
+        assert!(!root.join(scope).exists());
+    }
+
+    #[test]
     fn invalid_thread_ids_rejected() {
         let _guard = IsolatedGitIdentityGuard::with_empty_identity();
         let root = temp_root("reject-id");

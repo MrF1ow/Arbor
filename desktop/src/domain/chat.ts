@@ -10,6 +10,21 @@ function digestSlugFromPath(path: string): string {
 
 export type ChatMode = "ask" | "explain";
 
+/**
+ * The chat scope of the whole library: Ask across every class. Chats are stored per scope, and
+ * this one can never be a class name (dot folders are internal), so it cannot collide with one.
+ */
+export const LIBRARY_CHAT_SCOPE = ".library";
+
+export function isLibraryChatScope(course: string): boolean {
+  return course === LIBRARY_CHAT_SCOPE;
+}
+
+/** The class a cited path belongs to: its first segment (`Biology/digests/x.md` -> `Biology`). */
+export function courseOfDigestPath(digestPath: string): string {
+  return digestPath.replace(/\\/g, "/").split("/")[0] ?? "";
+}
+
 const CHAT_MODES: ChatMode[] = ["ask", "explain"];
 
 export function isChatMode(value: string | undefined): value is ChatMode {
@@ -147,9 +162,9 @@ export function phaseLabel(eventType: string): string | null {
   return null;
 }
 
-export function unsupportedBanner(supported: boolean | undefined): string | null {
+export function unsupportedBanner(supported: boolean | undefined, library = false): string | null {
   if (supported === true) return null;
-  return "Not supported by this course";
+  return library ? "Not supported by your notes" : "Not supported by this course";
 }
 
 export function buildUserLine(mode: ChatMode, content: string): ChatLine {

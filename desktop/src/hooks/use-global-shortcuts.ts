@@ -47,6 +47,11 @@ export function useGlobalShortcuts(handlers: GlobalShortcutHandlers) {
       }
 
       if (!course) {
+        // Outside a class, Ask is the library-wide one.
+        if (event.key === "5") {
+          event.preventDefault();
+          void navigate({ to: "/ask" });
+        }
         return;
       }
 

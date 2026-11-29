@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import type { DigestInfo, LibraryShowResult } from "~/domain/types";
@@ -33,6 +33,24 @@ export function useDigests(root: string | null, course: string | null) {
     enabled: Boolean(root && course) && canUseDesktopIpc(),
     queryFn: () =>
       invoke<DigestInfo[]>("list_digests", { root: root!, course: course! }),
+  });
+}
+
+/** Stable, so `useQueries` memoizes the joined list until one class's digests change. */
+function joinDigestLists(results: { data?: DigestInfo[] }[]): DigestInfo[] {
+  return results.flatMap((result) => result.data ?? []);
+}
+
+/** Every class's digests in one list (paths are course-prefixed), for a library-wide Ask. */
+export function useLibraryDigests(root: string | null): DigestInfo[] {
+  const courses = useCourses(root);
+  return useQueries({
+    queries: (courses.data ?? []).map((course) => ({
+      queryKey: qk.digests(root ?? "", course),
+      enabled: Boolean(root) && canUseDesktopIpc(),
+      queryFn: () => invoke<DigestInfo[]>("list_digests", { root: root!, course }),
+    })),
+    combine: joinDigestLists,
   });
 }
 

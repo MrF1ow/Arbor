@@ -6,6 +6,10 @@ Package version for the worker, desktop, and Tauri app. See [Version numbering](
 
 **Numbering (since 2026-11-01):** tags stay below 1.0. Version N completes at `v0.N.0`, and every release on the way to the next Version bumps the patch (`v0.5.35`, `v0.5.36`, …). The UI cutover that completes Version 6 is `v0.6.0`. Before 2026-11-01 the tags ran `v1.0.0`–`v5.26.5`; each old major X became `0.X` with its releases numbered in order (`v2.1.0` → `v0.2.1`, `v5.26.5` → `v0.5.34`, and the untagged 5.26.6 → `v0.5.35`), and the early `0.1.0`/`0.2.0` became `0.0.1`/`0.0.2`. Plans and docs under `docs/` use the new numbers too; historical branch names such as `release/v3.0.0` keep their real names.
 
+## Unreleased
+
+- **Ask the whole library.** A new **Ask** under Today in the sidebar (or ⌘/Ctrl+5 outside a class) answers from the notes of every class in the active library, and each source names its class and opens there. The class picker in Ask's header goes from **All classes** to one class's Ask, which still stays inside that class and can be narrowed further to ticked lectures or a passage. Library chats are kept apart from class chats. Make cards and Quiz me work when an answer's lectures come from one class.
+
 ## 0.6.1 — 2026-11-29
 
 Git tag `v0.6.1`. **Product:** fix release after the Version 6 UI cutover. Worker, desktop, and Tauri report `0.6.1`.

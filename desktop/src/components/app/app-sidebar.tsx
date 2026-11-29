@@ -252,6 +252,17 @@ function LibrarySidebar() {
           }
         }}
       />
+      <NavRow
+        label="Ask"
+        to="/ask"
+        active={pathname === "/ask"}
+        className="font-semibold"
+        onSelect={() => {
+          if (isMobile) {
+            setOpen(false);
+          }
+        }}
+      />
       <div className="h-2" aria-hidden />
       {roots.map((entry, index) => (
         <RootGroup
