@@ -121,6 +121,42 @@ def test_reviewed_digest_skipped(git_repo: Path):
     assert digests[0]["digest"] == "digests/b.md"
 
 
+def _write_reading(root: Path, digests: dict[str, float], version: int = 1) -> None:
+    path = root / ".arbor" / "users" / "test@arbor.local" / "local" / "reading.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    records = {d: {"fraction": f, "last_opened": "2026-11-29T10:00:00Z"} for d, f in digests.items()}
+    path.write_text(json.dumps({"version": version, "digests": records}) + "\n", encoding="utf-8")
+
+
+def test_read_digest_skipped(git_repo: Path):
+    _course(git_repo)
+    _write_reading(git_repo, {"Biology/digests/a.md": 1.0})
+    rec = study_recommendations(git_repo, "Biology")
+    digests = [i for i in rec["items"] if i["kind"] == "unreviewed_digest"]
+    assert [d["digest"] for d in digests] == ["digests/b.md"]
+
+
+def test_part_read_digest_still_recommended(git_repo: Path):
+    _course(git_repo)
+    _write_reading(git_repo, {"Biology/digests/a.md": 0.4, "Other/digests/b.md": 1.0})
+    rec = study_recommendations(git_repo, "Biology")
+    item = next(i for i in rec["items"] if i["kind"] == "unreviewed_digest")
+    assert item["digest"] == "digests/a.md"
+
+
+def test_every_digest_read_recommends_no_reading(git_repo: Path):
+    _course(git_repo)
+    _write_reading(git_repo, {"Biology/digests/a.md": 0.95, "Biology/digests/b.md": 1.0})
+    rec = study_recommendations(git_repo, "Biology")
+    assert not [i for i in rec["items"] if i["kind"] == "unreviewed_digest"]
+
+
+def test_unknown_reading_state_version_is_ignored(git_repo: Path):
+    _course(git_repo)
+    _write_reading(git_repo, {"Biology/digests/a.md": 1.0}, version=2)
+    assert next(i for i in study_recommendations(git_repo, "Biology")["items"] if i["kind"] == "unreviewed_digest")["digest"] == "digests/a.md"
+
+
 def _manifest_course(root: Path, files: list[tuple[str, str]]) -> None:
     """A course whose manifest maps each digest stem to the source it came from."""
     course = root / "Gastro"

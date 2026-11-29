@@ -1203,7 +1203,7 @@ describe("class workspace", { timeout: 15000 }, () => {
       expect(router.state.location.pathname).toBe(`/course/${COURSE}/overview`);
     });
 
-    it("a Recommended Read item takes its note from the reading state, not 'never read' (F80)", async () => {
+    it("a Recommended Read item takes its note from the reading state and drops once read (F80)", async () => {
       await renderAppAtRoute(`/course/${COURSE}/overview`, {
         ...workspaceFixtures,
         study_progress: (args) =>
@@ -1223,10 +1223,10 @@ describe("class workspace", { timeout: 15000 }, () => {
       await waitForOverview();
       const rec = within(await screen.findByLabelText("Recommended"));
       const item = (title: RegExp) => rec.getByRole("button", { name: title });
-      // Never opened: New. Part-way: its percent. Read to the end: nothing.
+      // Never opened: New. Part-way: its percent. Read to the end: no longer recommended.
       await waitFor(() => expect(item(/Membrane transport/)).toHaveTextContent("New"));
       expect(item(/Cell signalling/)).toHaveTextContent("40% read");
-      expect(item(/Cell cycle/).textContent).toBe("Read Cell cycle");
+      expect(rec.queryByRole("button", { name: /Cell cycle/ })).not.toBeInTheDocument();
       expect(screen.queryByText("never read")).not.toBeInTheDocument();
     });
 

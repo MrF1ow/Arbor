@@ -137,6 +137,30 @@ describe("reading state", () => {
       expect(invalidate).toHaveBeenCalledWith({ queryKey: qk.readingState(ROOT) });
     });
 
+    it("marks that library's course overviews stale only when a write crosses into read", async () => {
+      const { Wrapper, queryClient } = renderWithProviders(<></>, {
+        minimal: true,
+        fixtures: { write_reading_state: () => null },
+      });
+      const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+      const overview = { queryKey: ["courseOverview", ROOT] };
+      const { result } = renderHook(() => useWriteReadingState(ROOT), { wrapper: Wrapper });
+      act(() => result.current.write(DIGEST, 0.5));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(invalidate).not.toHaveBeenCalledWith(overview);
+
+      await vi.advanceTimersByTimeAsync(2500);
+      act(() => result.current.write(DIGEST, 0.95));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(invalidate).toHaveBeenCalledWith(overview);
+
+      invalidate.mockClear();
+      await vi.advanceTimersByTimeAsync(2500);
+      act(() => result.current.write(DIGEST, 1));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(invalidate).not.toHaveBeenCalledWith(overview);
+    });
+
     it("retries a failed write on the next scroll instead of remembering it as sent", async () => {
       let fail = true;
       const attempts: number[] = [];
