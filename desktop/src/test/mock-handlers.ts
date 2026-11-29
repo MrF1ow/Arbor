@@ -998,7 +998,7 @@ export function createMockHandler(
         return { path: dest, name, kind: "shared" };
       }
       case "test_worker_connection":
-        return "arbor-worker 0.6.0 (mock)";
+        return "arbor-worker 0.6.1 (mock)";
       case "list_jobs":
         return mockJobSummariesList();
       case "get_job_events":
