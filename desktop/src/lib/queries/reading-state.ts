@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef } from "react";
 
 import type { ReadingEntry } from "~/domain/lectures";
+import { READ_FRACTION } from "~/domain/reading";
 import { invoke } from "~/lib/ipc";
 import { qk } from "~/lib/queries/keys";
 
@@ -47,6 +48,10 @@ export function useWriteReadingState(root: string | null) {
       invoke("write_reading_state", { root: slot.root, digest: slot.digest, fraction }).then(
         () => {
           void queryClient.invalidateQueries({ queryKey: qk.readingState(slot.root) });
+          // Recommended skips read lectures, so finishing one changes the course overview.
+          if (previous < READ_FRACTION && fraction >= READ_FRACTION) {
+            void queryClient.invalidateQueries({ queryKey: ["courseOverview", slot.root] });
+          }
         },
         () => {
           if (slot.lastFraction === fraction) {

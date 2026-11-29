@@ -90,9 +90,24 @@ function recommendedLabel(item: StudyRecommendItem, course: string, digests: Dig
 }
 
 /**
+ * A lecture read to the end is no longer worth recommending. The worker already skips read
+ * lectures, but an overview fetched before the reading finished can still list one.
+ */
+function isReadRecommendation(
+  item: StudyRecommendItem,
+  course: string,
+  reading: Record<string, ReadingEntry> | undefined,
+): boolean {
+  if (item.kind !== "unreviewed_digest" || !item.digest || !reading) {
+    return false;
+  }
+  return reading[toCourseDigest(course, item.digest)]?.read === true;
+}
+
+/**
  * The right-hand note on a recommendation, where the data gives one. A digest the worker calls
  * unreviewed (no card or quiz answer seen yet) takes its note from the reading state, as the
- * lecture column does (Q26): New when never opened, "N% read" part-way, nothing once read.
+ * lecture column does (Q26): New when never opened, "N% read" part-way. A read one is dropped.
  */
 function recommendedMeta(
   item: StudyRecommendItem & { count?: number },
@@ -283,7 +298,9 @@ export function CourseOverview({
   };
 
   const weakTopics = (overviewError ? [] : (data?.weak.topics ?? [])) as WeakTopic[];
-  const recommended: StudyRecommendItem[] = overviewError ? [] : (data?.recommend.items ?? []);
+  const recommended: StudyRecommendItem[] = (overviewError ? [] : (data?.recommend.items ?? [])).filter(
+    (item) => !isReadRecommendation(item, course, readingState.data),
+  );
   const tasks = plan.data?.tasks ?? [];
 
   return (

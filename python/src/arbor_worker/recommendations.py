@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
 
 from arbor_worker.course_manifest import CourseManifest
+from arbor_worker.gitstate import git_user_dirname
 
 from arbor_worker.study_progress import (
     _entry_source,
@@ -37,6 +39,37 @@ def _reviewed_digest_keys(root: Path, course: str, doc: dict[str, Any]) -> set[s
         if source and source.get("digest"):
             reviewed.add(digest_key(str(source["digest"])))
     return reviewed
+
+
+# The desktop's reading state (`reading_state.rs`): a digest scrolled to 90% counts as read.
+READ_FRACTION = 0.9
+READING_STATE_VERSION = 1
+
+
+def _read_digest_keys(root: Path, course: str) -> set[str]:
+    """Digests of this course the user has read, from their local `reading.json`.
+
+    A missing, unreadable or other-version file counts as nothing read, as on the desktop.
+    """
+    try:
+        path = root / ".arbor" / "users" / git_user_dirname(root) / "local" / "reading.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(state, dict) or state.get("version") != READING_STATE_VERSION:
+        return set()
+    digests = state.get("digests")
+    if not isinstance(digests, dict):
+        return set()
+    prefix = f"{course}/"
+    read: set[str] = set()
+    for digest, record in digests.items():
+        if not isinstance(digest, str) or not digest.startswith(prefix) or not isinstance(record, dict):
+            continue
+        fraction = record.get("fraction")
+        if isinstance(fraction, (int, float)) and fraction >= READ_FRACTION:
+            read.add(digest_key(digest[len(prefix):]))
+    return read
 
 
 def _natural_key(text: str) -> list[Any]:
@@ -128,7 +161,8 @@ def study_recommendations(root: Path, course: str, now=None) -> dict[str, Any]:
         )
 
     doc = _load_progress_doc(root, course)
-    reviewed = _reviewed_digest_keys(root, course, doc)
+    # A lecture is done once its cards or quiz were seen, or once it was read to the end.
+    reviewed = _reviewed_digest_keys(root, course, doc) | _read_digest_keys(root, course)
     unreviewed = _first_unreviewed_digest(root, course, reviewed)
     if unreviewed is not None:
         filename = unreviewed.split("/", 1)[1]
