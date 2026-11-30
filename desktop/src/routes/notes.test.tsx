@@ -25,6 +25,14 @@ import { useSelectionStore } from "~/stores/selection-store";
 import { renderAppAtRoute } from "~/test/render";
 import { useUiStore } from "~/stores/ui-store";
 
+// Vitest empties CSS imports (even `?raw`) and `src` has no Node types: read index.css from disk
+// through an untyped dynamic import. Tests run from `desktop/`.
+const NODE_FS = "node:fs";
+const { readFileSync } = (await import(/* @vite-ignore */ NODE_FS)) as {
+  readFileSync: (path: string, encoding: "utf8") => string;
+};
+const indexCss = readFileSync("src/index.css", "utf8");
+
 const COURSE = "cell-biology";
 const SCOPE_KEY = classScopeKey(FIXTURE_ROOT_FALL, COURSE);
 
@@ -1122,6 +1130,24 @@ describe("class workspace", { timeout: 15000 }, () => {
       expect(screen.queryByText(/See the course map for weekly digests/)).not.toBeInTheDocument();
     });
 
+    it("renders Course notes with the compact in-card prose style (prose-arbor prose-card)", async () => {
+      await renderAppAtRoute(`/course/${COURSE}/overview`, workspaceFixtures);
+      await waitForOverview();
+      const body = (await screen.findByText(/See the course map for weekly digests/)).closest(".prose-arbor");
+      expect(body).not.toBeNull();
+      expect(body).toHaveClass("prose-arbor", "prose-card");
+      // The modifier fills the card, hides a leading h1 and spaces the h2s; the full-page reader is untouched.
+      const rule = (selector: string) => {
+        const start = indexCss.indexOf(`${selector} {`);
+        expect(start).toBeGreaterThan(-1);
+        return indexCss.slice(start, indexCss.indexOf("}", start));
+      };
+      expect(rule(".prose-arbor.prose-card")).toMatch(/max-width:\s*none/);
+      expect(rule(".prose-arbor.prose-card > h1:first-child")).toMatch(/display:\s*none/);
+      expect(rule(".prose-arbor.prose-card h2")).toMatch(/margin:\s*calc\(var\(--spacing\) \* 6\) 0/);
+      expect(rule(".prose-arbor h2")).toMatch(/margin:\s*0 0/);
+    });
+
     it("scrolls to Course notes when ?heading= names the section (F79)", async () => {
       const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
       await renderAppAtRoute(`/course/${COURSE}/overview?heading=Course%20notes`, workspaceFixtures);
@@ -1131,6 +1157,21 @@ describe("class workspace", { timeout: 15000 }, () => {
         const targets = scrollIntoView.mock.contexts as HTMLElement[];
         expect(targets.some((el) => el.getAttribute("aria-label") === "Course notes")).toBe(true);
       });
+      scrollIntoView.mockRestore();
+    });
+
+    it("scrolls to the Course notes section when ?heading= names course.md's hidden h1 title", async () => {
+      const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+      await renderAppAtRoute(`/course/${COURSE}/overview?heading=Cell%20Biology`, workspaceFixtures);
+      await waitForOverview();
+      expect(await screen.findByText(/See the course map for weekly digests/)).toBeVisible();
+      await waitFor(() => {
+        const targets = scrollIntoView.mock.contexts as HTMLElement[];
+        expect(targets.some((el) => el.getAttribute("aria-label") === "Course notes")).toBe(true);
+      });
+      // The h1 is display:none in the card, so scrolling to it would do nothing.
+      const targets = scrollIntoView.mock.contexts as HTMLElement[];
+      expect(targets.some((el) => el.tagName === "H1" && el.id === "cell-biology")).toBe(false);
       scrollIntoView.mockRestore();
     });
 

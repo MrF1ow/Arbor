@@ -130,6 +130,22 @@ function recommendedMeta(
   return null;
 }
 
+// The element a `?heading=` should scroll to. course.md's leading `# <course name>` is hidden in the
+// Course notes card (`.prose-card`), so a citation that names it (a course-summary chat citation
+// uses the h1 title) lands on the Course notes section instead: scrolling a `display:none` element
+// does nothing.
+function findHeadingTarget(pane: HTMLElement | null, id: string): HTMLElement | null {
+  const target = pane?.querySelector(`#${CSS.escape(id)}`);
+  if (!(target instanceof HTMLElement)) {
+    return null;
+  }
+  if (target.matches(".prose-card > h1:first-child")) {
+    const section = pane?.querySelector(`#${CSS.escape(headingId("Course notes"))}`);
+    return section instanceof HTMLElement ? section : null;
+  }
+  return target;
+}
+
 /**
  * Overview (design "Class · Overview"): the stat cards, the study plan as a checklist, weak topics
  * with Drill, Recommended, and the exam date.
@@ -202,8 +218,8 @@ export function CourseOverview({
     headingDone.current = null;
     const pane = paneRef.current;
     const id = heading ? headingId(heading) : "";
-    const target = id ? pane?.querySelector(`#${CSS.escape(id)}`) : null;
-    if (target instanceof HTMLElement) {
+    const target = id ? findHeadingTarget(pane, id) : null;
+    if (target) {
       target.scrollIntoView({ block: "start" });
       headingDone.current = heading ?? null;
     } else {
@@ -215,8 +231,8 @@ export function CourseOverview({
     if (!id || headingDone.current === heading || !courseNotesOpen) {
       return;
     }
-    const target = paneRef.current?.querySelector(`#${CSS.escape(id)}`);
-    if (target instanceof HTMLElement) {
+    const target = findHeadingTarget(paneRef.current, id);
+    if (target) {
       target.scrollIntoView({ block: "start" });
       headingDone.current = heading ?? null;
     }
@@ -519,7 +535,7 @@ export function CourseOverview({
           </button>
           {courseNotesOpen ? (
             <div
-              className="prose-arbor mt-3"
+              className="prose-arbor prose-card mt-3"
               onClick={onCourseNotesClick}
               dangerouslySetInnerHTML={{ __html: courseNotesHtml }}
             />

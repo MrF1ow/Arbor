@@ -448,6 +448,34 @@
     font-weight: 500;
   }
 
+  /* In-card prose: used together with .prose-arbor (e.g. Course notes on the
+     class Overview). Fills the card, drops the leading document title (the page
+     already has one), and gives ## sections room above them with smaller headings. */
+  .prose-arbor.prose-card {
+    max-width: none;
+    margin-inline: 0;
+  }
+
+  .prose-arbor.prose-card > h1:first-child {
+    display: none;
+  }
+
+  .prose-arbor.prose-card h2 {
+    font-size: 1.2em;
+    margin: calc(var(--spacing) * 6) 0 calc(var(--spacing) * 2);
+  }
+
+  .prose-arbor.prose-card h3 {
+    font-size: 1.05em;
+    margin: calc(var(--spacing) * 4) 0 calc(var(--spacing) * 1.5);
+  }
+
+  /* The first visible heading sits flush at the top of the card. */
+  .prose-arbor.prose-card > h2:first-child,
+  .prose-arbor.prose-card > h1:first-child + h2 {
+    margin-top: 0;
+  }
+
   .prose-arbor.live-caret > :last-child:not(ol, ul)::after,
   .prose-arbor.live-caret > :is(ol, ul):last-child > li:last-child::after {
     content: "";
