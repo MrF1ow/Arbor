@@ -669,42 +669,70 @@ function mockJobEvents(jobId: string): JobEventRow[] {
   }));
 }
 
-function simulateUpdateJob(root: string) {
-  const jobId = "mock-update-job";
+/** The class of a picked file (its first path component), like the real `start_update`. */
+function mockClassOf(selection: unknown): string | null {
+  const path = (selection as { path?: unknown } | null)?.path;
+  return typeof path === "string" && path.includes("/") ? path.split("/")[0]! : null;
+}
+
+/**
+ * Like the real `start_update`: one job id per class picked, in the order the classes first
+ * appear; one job when no file names a class. The first class keeps the stable id
+ * `mock-update-job` that older tests read.
+ */
+function simulateUpdateJobs(root: string, selections: unknown): string[] {
+  const picked = Array.isArray(selections) ? selections : [];
+  const classes = [...new Set(picked.map(mockClassOf).filter((c): c is string => c !== null))];
+  const jobIds =
+    classes.length === 0
+      ? ["mock-update-job"]
+      : classes.map((course, index) =>
+          index === 0 ? "mock-update-job" : `mock-update-job-${course}`,
+        );
   mockUpdateJobRunning = true;
   scheduleMockEvent(200, () => {
     if (!mockEventsEnabled) {
       return;
     }
-    void emit("arbor://progress", {
-      line: JSON.stringify({ type: "run_started", model_id: "grok-4.7" }),
-    }).catch(() => undefined);
-    void emit("arbor://progress", {
-      line: JSON.stringify({
-        type: "stage",
-        stage: "digest",
-        status: "running",
-        detail: "page 1",
-      }),
-    }).catch(() => undefined);
+    for (const jobId of jobIds) {
+      void emit("arbor://progress", {
+        line: JSON.stringify({ type: "run_started", model_id: "grok-4.7" }),
+        job_id: jobId,
+        root,
+      }).catch(() => undefined);
+      void emit("arbor://progress", {
+        line: JSON.stringify({
+          type: "stage",
+          stage: "digest",
+          status: "running",
+          detail: "page 1",
+        }),
+        job_id: jobId,
+        root,
+      }).catch(() => undefined);
+    }
     scheduleMockEvent(2800, () => {
       if (!mockEventsEnabled) {
         return;
       }
-      void emit("arbor://progress", {
-        line: JSON.stringify({ type: "run_done", processed: 1, failed: 0, skipped: 0 }),
-      }).catch(() => undefined);
-      void emit("arbor://job-finished", {
-        job_id: jobId,
-        status: "succeeded",
-        summary: null,
-        operation: "update",
-        root,
-      }).catch(() => undefined);
+      for (const jobId of jobIds) {
+        void emit("arbor://progress", {
+          line: JSON.stringify({ type: "run_done", processed: 1, failed: 0, skipped: 0 }),
+          job_id: jobId,
+          root,
+        }).catch(() => undefined);
+        void emit("arbor://job-finished", {
+          job_id: jobId,
+          status: "succeeded",
+          summary: null,
+          operation: "update",
+          root,
+        }).catch(() => undefined);
+      }
       mockUpdateJobRunning = false;
     });
   });
-  return jobId;
+  return jobIds;
 }
 
 export function createMockHandler(
@@ -920,6 +948,10 @@ export function createMockHandler(
         return structuredClone(mockSyncNowResult);
       case "sync_continue":
         return { ok: true, action: "integrated", head_changed: true };
+      case "sync_abort":
+        return { ok: true, action: "aborted", head_changed: false };
+      case "sync_states":
+        return [];
       case "read_sync_conflict":
         return structuredClone(mockSyncConflictState);
       case "sync_resolve": {
@@ -1226,12 +1258,15 @@ export function createMockHandler(
         return { id: "fc-appended-1" };
       case "study_plan":
         return null;
+      case "cancel_job":
+      case "cancel_all_jobs":
+        return null;
       case "cancel_update":
         return { pending: [] };
       case "plan_update":
         return { pending: isMockMode() ? mockPendingSources() : [] };
       case "start_update":
-        return simulateUpdateJob(String(payload.root ?? FIXTURE_ROOT_FALL));
+        return simulateUpdateJobs(String(payload.root ?? FIXTURE_ROOT_FALL), payload.selections);
       default:
         return null;
     }

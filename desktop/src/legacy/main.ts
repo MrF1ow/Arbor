@@ -2684,14 +2684,24 @@ async function startUpdateWithSelections(
   cancelBtn.disabled = false;
   openInspector();
   try {
-    activeUpdateJobId = await invoke<string>("start_update", {
+    // One job per class; this old screen follows the last one it started.
+    const jobIds = await invoke<string[]>("start_update", {
       root: knowledgeRoot,
       model: modelSel.value,
       provider: providerId,
       selections,
       trigger,
     });
-    logLine(`Job ${activeUpdateJobId} started.`);
+    activeUpdateJobId = jobIds.length > 0 ? jobIds[jobIds.length - 1]! : null;
+    for (const jobId of jobIds) {
+      logLine(`Job ${jobId} started.`);
+    }
+    if (jobIds.length === 0) {
+      logLine("Every class in this Update is already queued; new files will be included.");
+      updateBtn.disabled = false;
+      cancelBtn.disabled = true;
+      refreshUpdateEnabled();
+    }
   } catch (e) {
     logLine(`Update failed to start: ${e}`);
     reviewEl.hidden = false;
@@ -4099,7 +4109,7 @@ cancelReviewBtn.addEventListener("click", () => {
 });
 
 cancelBtn.addEventListener("click", async () => {
-  await invoke("cancel_update");
+  await invoke("cancel_all_jobs");
   logLine("Cancel requested; stopping after the current range or action.");
 });
 

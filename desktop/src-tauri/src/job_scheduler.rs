@@ -19,13 +19,20 @@
 //! - A sync conflict keeps the library held until `conflict_resolved`.
 
 // The Tauri commands start using this in the next phase; until then only tests do.
-#![allow(dead_code)]
 
-use crate::commands::Selection;
 use crate::jobs::JobTrigger;
 use crate::transport::WorkerTransport;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+/// One file the user picked for an Update, with the page ranges to digest (`None` = all).
+/// The Tauri commands take it as input and the plan file carries it to the worker; it lives
+/// here so the scheduler's launch specs do not depend on `commands.rs`.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub path: String,
+    pub ranges: Option<Vec<[u32; 2]>>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JobScope {
@@ -95,6 +102,28 @@ pub enum SyncOutcome {
     Conflict,
 }
 
+/// What the UI shows for a library's sync (`arbor://sync-state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncState {
+    Idle,
+    /// The user pressed Sync now while jobs ran or waited: it starts when they end.
+    Queued,
+    Syncing,
+    /// A sync stopped on a conflict: the library's jobs are paused.
+    Conflict,
+}
+
+impl SyncState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncState::Idle => "idle",
+            SyncState::Queued => "queued",
+            SyncState::Syncing => "syncing",
+            SyncState::Conflict => "conflict",
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FinishOutcome {
     /// Tickets that may start now, in start order.
@@ -141,11 +170,33 @@ pub enum LaunchSpec {
         skill: String,
         force: bool,
         digests: Vec<String>,
+        /// A remote worker regenerates the whole class from `digests` (`--full`).
+        remote_full: bool,
+        /// Empty means the offline fake provider.
         model: String,
         provider: String,
         from_text_file: Option<RemoveOnDrop>,
         transport: WorkerTransport,
     },
+}
+
+impl LaunchSpec {
+    /// The class the job works on, for events and rows; `None` when it names none.
+    pub fn course(&self) -> Option<&str> {
+        match self {
+            LaunchSpec::Update { courses, .. } => courses.first().map(String::as_str),
+            LaunchSpec::Study { course, .. } => Some(course.as_str()),
+        }
+    }
+}
+
+impl JobKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobKind::Update => "update",
+            JobKind::Study => "study",
+        }
+    }
 }
 
 pub struct JobScheduler {
@@ -266,6 +317,25 @@ impl JobScheduler {
         self.syncing.contains(root) || self.conflicted.contains(root)
     }
 
+    /// True while the library is paused by a sync conflict (not by a sync that is running).
+    pub fn is_conflicted(&self, root: &str) -> bool {
+        self.conflicted.contains(root)
+    }
+
+    /// The sync state the UI shows. Only a sync the user asked for reads `Queued`: a job's
+    /// own commit owes a sync that may turn out to be a no-op (sync after commit is off).
+    pub fn sync_state(&self, root: &str) -> SyncState {
+        if self.conflicted.contains(root) {
+            SyncState::Conflict
+        } else if self.syncing.contains(root) {
+            SyncState::Syncing
+        } else if self.sync_owed.get(root) == Some(&SyncKind::Manual) {
+            SyncState::Queued
+        } else {
+            SyncState::Idle
+        }
+    }
+
     /// Take a waiting ticket out of the queue and drop its launch spec (deleting a study
     /// job's from-text file). Running tickets and unknown ids return `None`. Dropping a
     /// queued `Library` ticket can free tickets queued behind it: call `release_ready`.
@@ -363,20 +433,99 @@ impl JobScheduler {
         self.running.iter().map(|t| t.id.clone()).collect()
     }
 
+    /// Every library the scheduler has something to say about: a job running or waiting, a
+    /// sync owed, running or conflicted. In root order.
+    pub fn known_roots(&self) -> Vec<String> {
+        let mut roots: Vec<String> = self
+            .running
+            .iter()
+            .chain(self.queue.iter())
+            .map(|t| t.scope.root().to_string())
+            .chain(self.syncing.iter().cloned())
+            .chain(self.conflicted.iter().cloned())
+            .chain(self.sync_owed.keys().cloned())
+            .collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// Libraries that have at least one running job, each once, in root order.
+    pub fn running_roots(&self) -> Vec<String> {
+        let mut roots: Vec<String> = self
+            .running
+            .iter()
+            .map(|t| t.scope.root().to_string())
+            .collect();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// The running ticket with this id, if it runs.
+    pub fn running_ticket(&self, id: &str) -> Option<JobTicket> {
+        self.running.iter().find(|t| t.id == id).cloned()
+    }
+
+    /// True when a waiting ticket is held back by another job in its scope: a running job
+    /// that conflicts with it, or an earlier waiting one. False when only the cap, a sync or
+    /// a conflict holds it.
+    pub fn waits_for_scope(&self, id: &str) -> bool {
+        let Some(index) = self.queue.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let ticket = &self.queue[index];
+        self.running
+            .iter()
+            .chain(self.queue[..index].iter())
+            .any(|other| other.scope.conflicts_with(&ticket.scope))
+    }
+
     /// Waiting tickets, first in line first.
     pub fn queued(&self) -> Vec<JobTicket> {
         self.queue.clone()
     }
 
-    /// True when a watch job that has not started covers this class.
-    pub fn has_queued_watch_job(&self, root: &str, course: &str) -> bool {
-        let probe = JobScope::Class {
-            root: root.to_string(),
-            course: course.to_string(),
+    /// The class a waiting ticket works on: the class its launch spec names (a remote job
+    /// takes the whole library as its scope but still digests one class), else its own class
+    /// scope. A ticket that names none returns `None`.
+    fn class_of<'a>(&'a self, t: &'a JobTicket) -> Option<&'a str> {
+        match self.specs.get(&t.id).and_then(LaunchSpec::course) {
+            Some(course) => Some(course),
+            None => match &t.scope {
+                JobScope::Class { course, .. } => Some(course.as_str()),
+                JobScope::Library { .. } => None,
+            },
+        }
+    }
+
+    /// The waiting watch job that works on this class, if any.
+    fn queued_watch_job_of(&self, root: &str, course: &str) -> Option<usize> {
+        self.queue.iter().position(|t| {
+            t.trigger == JobTrigger::Watch
+                && t.scope.root() == root
+                && self.class_of(t) == Some(course)
+        })
+    }
+
+    /// Folder-watch dedupe (Q15, Q30): add the new files of a class to its waiting watch job
+    /// and return true, or return false when none waits, so the caller makes one. A local
+    /// watch job plans its files when it starts and ignores these; a remote one runs exactly
+    /// the files its spec holds, so a file it does not hold would never be digested. Files
+    /// already in the job are not added twice. A manual job's files never change.
+    pub fn merge_into_queued_watch_job(&mut self, root: &str, course: &str, files: &[Selection]) -> bool {
+        let Some(index) = self.queued_watch_job_of(root, course) else {
+            return false;
         };
-        self.queue
-            .iter()
-            .any(|t| t.trigger == JobTrigger::Watch && t.scope.conflicts_with(&probe))
+        let id = self.queue[index].id.clone();
+        if let Some(LaunchSpec::Update { selections, .. }) = self.specs.get_mut(&id) {
+            for file in files {
+                if !selections.iter().any(|held| held.path == file.path) {
+                    selections.push(file.clone());
+                }
+            }
+        }
+        true
     }
 
     /// When this app process started, in epoch seconds. Rows `running` or `queued`
@@ -492,6 +641,7 @@ mod tests {
             skill: "flashcards".into(),
             force: false,
             digests: vec![],
+            remote_full: false,
             model: "m".into(),
             provider: "claude".into(),
             from_text_file: from_text.map(RemoveOnDrop),
@@ -924,27 +1074,94 @@ mod tests {
     }
 
     #[test]
-    fn job_scheduler_has_queued_watch_job_counts_only_waiting_watch_jobs_covering_the_class() {
+    fn job_scheduler_a_waiting_watch_job_covers_only_its_own_class_and_only_while_it_waits() {
         let mut s = JobScheduler::new(1);
         s.submit(watch("w-running", cls("/k", "A"), 1));
         assert!(
-            !s.has_queued_watch_job("/k", "A"),
+            !covers(&mut s, "/k", "A"),
             "a running watch job does not count"
         );
 
         s.submit(tk("manual", cls("/k", "A"), 2));
-        assert!(!s.has_queued_watch_job("/k", "A"), "a queued manual job does not count");
+        assert!(!covers(&mut s, "/k", "A"), "a queued manual job does not count");
 
         s.submit(watch("w-queued", cls("/k", "A"), 3));
-        assert!(s.has_queued_watch_job("/k", "A"));
-        assert!(!s.has_queued_watch_job("/k", "B"));
-        assert!(!s.has_queued_watch_job("/other", "A"));
+        assert!(covers(&mut s, "/k", "A"));
+        assert!(!covers(&mut s, "/k", "B"));
+        assert!(!covers(&mut s, "/other", "A"));
 
+        // A remote job takes the whole library, but it still works on one class (its launch
+        // spec): it covers that class, not every class (F13).
         s.submit(watch("w-lib", lib("/y"), 4));
-        assert!(s.has_queued_watch_job("/y", "Anything"), "a library watch job covers every class");
+        s.put_spec("w-lib", update_spec_for("/y", "Bio", &[]));
+        assert!(covers(&mut s, "/y", "Bio"));
+        assert!(!covers(&mut s, "/y", "Anything"), "a library watch job covers its own class only");
+        s.submit(watch("w-nospec", lib("/z"), 5));
+        assert!(!covers(&mut s, "/z", "Bio"), "a job that names no class covers none: never drop files");
 
         s.cancel_queued("w-queued");
-        assert!(!s.has_queued_watch_job("/k", "A"));
+        assert!(!covers(&mut s, "/k", "A"));
+    }
+
+    fn update_spec_for(root: &str, course: &str, files: &[&str]) -> LaunchSpec {
+        LaunchSpec::Update {
+            root: root.into(),
+            model: "m".into(),
+            provider: "claude".into(),
+            selections: files
+                .iter()
+                .map(|path| Selection { path: (*path).into(), ranges: None })
+                .collect(),
+            courses: vec![course.into()],
+            trigger: JobTrigger::Watch,
+            transport: WorkerTransport::Local,
+        }
+    }
+
+    fn queued_files(s: &mut JobScheduler, id: &str) -> Vec<String> {
+        match s.take_spec(id) {
+            Some(LaunchSpec::Update { selections, .. }) => selections.into_iter().map(|f| f.path).collect(),
+            _ => panic!("{id} has no update spec"),
+        }
+    }
+
+    /// Whether a waiting watch job works on this class (a merge of no files changes nothing).
+    fn covers(s: &mut JobScheduler, root: &str, course: &str) -> bool {
+        s.merge_into_queued_watch_job(root, course, &[])
+    }
+
+    fn files(paths: &[&str]) -> Vec<Selection> {
+        paths.iter().map(|path| Selection { path: (*path).into(), ranges: None }).collect()
+    }
+
+    #[test]
+    fn job_scheduler_merge_into_queued_watch_job_adds_new_files_to_the_waiting_job_of_that_class() {
+        let mut s = JobScheduler::new(1);
+        s.submit(tk("running", lib("/r"), 1));
+        s.submit(watch("wa", lib("/r"), 2));
+        s.put_spec("wa", update_spec_for("/r", "A", &["A/old.pdf"]));
+
+        // New files of the class join the waiting job, once each, in order.
+        assert!(s.merge_into_queued_watch_job("/r", "A", &files(&["A/new.pdf", "A/old.pdf", "A/new2.pdf"])));
+        assert!(s.merge_into_queued_watch_job("/r", "A", &files(&["A/new.pdf"])));
+        // Another class has no waiting watch job: nothing merges, the caller makes one.
+        assert!(!s.merge_into_queued_watch_job("/r", "B", &files(&["B/new.pdf"])));
+        // Another library neither.
+        assert!(!s.merge_into_queued_watch_job("/other", "A", &files(&["A/x.pdf"])));
+        assert_eq!(queued_files(&mut s, "wa"), vec!["A/old.pdf", "A/new.pdf", "A/new2.pdf"]);
+    }
+
+    #[test]
+    fn job_scheduler_merge_into_queued_watch_job_skips_a_manual_job_and_a_running_one() {
+        let mut s = JobScheduler::new(1);
+        s.submit(watch("running", cls("/k", "A"), 1));
+        s.put_spec("running", update_spec_for("/k", "A", &["A/run.pdf"]));
+        s.submit(tk("manual", cls("/k", "A"), 2));
+        s.put_spec("manual", update_spec_for("/k", "A", &["A/picked.pdf"]));
+
+        assert!(!s.merge_into_queued_watch_job("/k", "A", &files(&["A/new.pdf"])));
+        assert_eq!(queued_files(&mut s, "manual"), vec!["A/picked.pdf"], "the user's files never change");
+        assert_eq!(queued_files(&mut s, "running"), vec!["A/run.pdf"]);
     }
 
     #[test]
@@ -1302,6 +1519,76 @@ mod tests {
             s.finish("r").sync_now,
             Some(("/r".to_string(), SyncKind::Manual))
         );
+    }
+
+    #[test]
+    fn job_scheduler_sync_state_reports_idle_queued_syncing_and_conflict() {
+        let mut s = JobScheduler::new(3);
+        assert_eq!(s.sync_state("/k"), SyncState::Idle);
+
+        // A job runs and the user asked for a sync: it waits for the last job.
+        s.submit(tk("a", cls("/k", "A"), 1));
+        s.mark_sync_owed("/k", SyncKind::Manual);
+        assert_eq!(s.sync_state("/k"), SyncState::Queued);
+
+        // The last job ends: the library syncs.
+        assert!(s.finish("a").sync_now.is_some());
+        assert_eq!(s.sync_state("/k"), SyncState::Syncing);
+
+        // The sync conflicts: the library stays held.
+        s.sync_done("/k", SyncOutcome::Conflict);
+        assert_eq!(s.sync_state("/k"), SyncState::Conflict);
+        assert!(s.is_conflicted("/k"));
+
+        s.conflict_resolved("/k");
+        assert_eq!(s.sync_state("/k"), SyncState::Idle);
+        assert!(!s.is_conflicted("/k"));
+    }
+
+    #[test]
+    fn job_scheduler_a_commit_owed_sync_is_not_reported_as_a_queued_sync() {
+        // Only a sync the user asked for reads "Sync queued"; a job's own commit owes a
+        // sync that may be a no-op (sync after commit off).
+        let mut s = JobScheduler::new(3);
+        s.submit(tk("a", cls("/k", "A"), 1));
+        s.note_commit("/k");
+        assert_eq!(s.sync_state("/k"), SyncState::Idle);
+    }
+
+    #[test]
+    fn job_scheduler_running_roots_lists_each_busy_library_once_in_root_order() {
+        let mut s = JobScheduler::new(5);
+        s.submit(tk("c", cls("/z", "C"), 1));
+        s.submit(tk("a", cls("/k", "A"), 2));
+        s.submit(tk("b", cls("/k", "B"), 3));
+        s.submit(tk("q", cls("/k", "A"), 4));
+        assert_eq!(s.running_roots(), vec!["/k".to_string(), "/z".to_string()]);
+        s.finish("c");
+        assert_eq!(s.running_roots(), vec!["/k".to_string()]);
+    }
+
+    #[test]
+    fn job_scheduler_running_ticket_finds_only_running_ids() {
+        let mut s = JobScheduler::new(1);
+        s.submit(tk("a", cls("/k", "A"), 1));
+        s.submit(tk("b", cls("/k", "B"), 2));
+        assert_eq!(s.running_ticket("a").map(|t| t.id), Some("a".to_string()));
+        assert_eq!(s.running_ticket("b"), None, "b waits for the cap");
+        assert_eq!(s.running_ticket("nope"), None);
+    }
+
+    #[test]
+    fn job_scheduler_waits_for_scope_tells_a_class_wait_from_a_cap_wait() {
+        let mut s = JobScheduler::new(1);
+        s.submit(tk("a1", cls("/k", "A"), 1));
+        s.submit(tk("a2", cls("/k", "A"), 2));
+        s.submit(tk("b", cls("/k", "B"), 3));
+        assert!(s.waits_for_scope("a2"), "a1 runs in class A");
+        assert!(!s.waits_for_scope("b"), "b waits only for a free slot");
+        assert!(!s.waits_for_scope("a1"), "a1 is running, not waiting");
+        assert!(!s.waits_for_scope("nope"));
+        s.set_cap(3);
+        assert!(!s.waits_for_scope("b"));
     }
 
     #[test]

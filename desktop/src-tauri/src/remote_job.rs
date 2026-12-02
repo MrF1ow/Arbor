@@ -4,7 +4,7 @@ use crate::transport::{
     rsync_remote_spec, rsync_ssh_wrapper, ssh_argv, ValidatedSsh,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -330,6 +330,10 @@ fn run_remote_job_inner(
             }
         };
         let local_dir = req.local_root.join(course);
+        if ops.cancelled() {
+            outcome.killed = true;
+            return (outcome, None);
+        }
         if let Err(e) = ops.sync_up(&local_dir, &remote_dir) {
             outcome.error = Some(e);
             return (outcome, None);
@@ -379,6 +383,12 @@ fn run_remote_job_inner(
         }
     };
 
+    // Cancelled during the upload: the worker never starts.
+    if ops.cancelled() {
+        outcome.killed = true;
+        return (outcome, from_text_cleanup.clone());
+    }
+
     let mut worker_error: Option<String> = None;
     let mut skill_failure: Option<String> = None;
     let mut lines_seen = 0usize;
@@ -408,49 +418,45 @@ fn run_remote_job_inner(
 
     if ops.cancelled() {
         outcome.killed = true;
-        outcome.error = None;
-        return (outcome, from_text_cleanup.clone());
     }
 
-    // A skill failure explains a nonzero exit, but never fails a clean one.
-    let exit_error = worker_error.clone().or(skill_failure);
-    // `ssh -tt` merges the remote worker's stderr into stdout, so an argparse
-    // error from an older worker arrives as an output line, not on stderr.
-    let older_hint = outcome
-        .lines
-        .iter()
-        .find(|line| line.contains("unrecognized arguments"))
-        .cloned()
-        .unwrap_or_default();
-    match run_result {
-        Ok(0) => {}
-        Ok(_code) if outcome.killed => {}
-        Ok(code) => {
-            outcome.error = Some(resolve_run_error(&older_hint, code, &exit_error, &req.endpoint.host));
-            return (outcome, from_text_cleanup.clone());
+    // What went wrong with the worker run itself. A failed or cancelled run still brings back
+    // and commits whatever it finished (`commit_paths`, Q20): the digests are already on the
+    // remote disk, and leaving them out of git would lose them.
+    let mut run_error: Option<String> = None;
+    if !outcome.killed {
+        // A skill failure explains a nonzero exit, but never fails a clean one.
+        let exit_error = worker_error.clone().or(skill_failure);
+        // `ssh -tt` merges the remote worker's stderr into stdout, so an argparse
+        // error from an older worker arrives as an output line, not on stderr.
+        let older_hint = outcome
+            .lines
+            .iter()
+            .find(|line| line.contains("unrecognized arguments"))
+            .cloned()
+            .unwrap_or_default();
+        match run_result {
+            Ok(0) => run_error = worker_error,
+            Ok(code) => {
+                run_error = Some(resolve_run_error(&older_hint, code, &exit_error, &req.endpoint.host));
+            }
+            Err(stderr) => {
+                let combined = format!("{stderr}\n{older_hint}");
+                run_error = Some(resolve_run_error(&combined, 255, &exit_error, &req.endpoint.host));
+            }
         }
-        Err(_stderr) if outcome.killed => {}
-        Err(stderr) => {
-            let combined = format!("{stderr}\n{older_hint}");
-            outcome.error = Some(resolve_run_error(&combined, 255, &exit_error, &req.endpoint.host));
-            return (outcome, from_text_cleanup.clone());
-        }
     }
 
-    if outcome.killed {
-        return (outcome, from_text_cleanup.clone());
-    }
-
-    if let Some(err) = worker_error {
-        outcome.error = Some(err);
-        return (outcome, from_text_cleanup.clone());
+    if outcome.commit_paths.is_empty() {
+        outcome.error = run_error;
+        return (outcome, from_text_cleanup);
     }
 
     for course in &req.courses {
         let remote_dir = match remote_course_dir(&req.endpoint.remote_root, &root_id, course) {
             Ok(d) => d,
             Err(e) => {
-                outcome.error = Some(e);
+                outcome.error = run_error.or(Some(e));
                 return (outcome, from_text_cleanup.clone());
             }
         };
@@ -460,19 +466,19 @@ fn run_remote_job_inner(
         }
         let local_dir = req.local_root.join(course);
         if let Err(e) = ops.sync_down(&remote_dir, &local_dir, &rels) {
-            outcome.error = Some(e);
+            outcome.error = run_error.or(Some(e));
             return (outcome, from_text_cleanup.clone());
         }
     }
 
-    if outcome.commit_paths.is_empty() {
-        return (outcome, from_text_cleanup.clone());
-    }
-
-    match local_commit(&outcome.commit_paths, &req.message, req.index) {
-        Ok(()) => outcome.committed = true,
-        Err(e) => outcome.error = Some(e),
-    }
+    let commit_error = match local_commit(&outcome.commit_paths, &req.message, req.index) {
+        Ok(()) => {
+            outcome.committed = true;
+            None
+        }
+        Err(e) => Some(e),
+    };
+    outcome.error = run_error.or(commit_error);
 
     (outcome, from_text_cleanup)
 }
@@ -484,27 +490,114 @@ fn remove_remote_from_text(ops: &mut dyn RemoteOps, remote_path: &str) {
 
 type KillFn = Box<dyn FnMut() + Send>;
 
-fn active_kill_slot() -> &'static Mutex<Option<KillFn>> {
-    static SLOT: OnceLock<Mutex<Option<KillFn>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+struct RemoteHandle {
+    /// Set when the user cancels. Registered when the job starts, so a cancel during the
+    /// upload phase is seen before the worker runs.
+    cancelled: Arc<AtomicBool>,
+    /// Kills the running ssh process group; present only while the worker runs.
+    kill: Option<KillFn>,
 }
 
-fn active_cancel_flag() -> &'static Mutex<Option<Arc<AtomicBool>>> {
-    static SLOT: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+/// Cancel handles of the remote jobs in flight, keyed by job id: cancelling one job never
+/// reaches another (a second remote library's job used to overwrite the first one's slot).
+#[derive(Default)]
+pub struct RemoteKillRegistry {
+    jobs: Mutex<HashMap<String, RemoteHandle>>,
 }
 
-pub fn cancel_active_remote() {
-    if let Ok(guard) = active_cancel_flag().lock() {
-        if let Some(flag) = guard.as_ref() {
-            flag.store(true, Ordering::SeqCst);
+impl RemoteKillRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start tracking `job_id` and hand back its cancel flag.
+    pub fn register(&self, job_id: &str) -> Arc<AtomicBool> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.insert(
+                job_id.to_string(),
+                RemoteHandle {
+                    cancelled: cancelled.clone(),
+                    kill: None,
+                },
+            );
+        }
+        cancelled
+    }
+
+    /// The job's worker is running: cancelling it now also runs `kill`.
+    pub fn set_kill(&self, job_id: &str, kill: KillFn) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(handle) = jobs.get_mut(job_id) {
+                handle.kill = Some(kill);
+            }
         }
     }
-    if let Ok(mut guard) = active_kill_slot().lock() {
-        if let Some(kill) = guard.as_mut() {
+
+    /// The worker ended; the job stays registered until `remove`.
+    pub fn clear_kill(&self, job_id: &str) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            if let Some(handle) = jobs.get_mut(job_id) {
+                handle.kill = None;
+            }
+        }
+    }
+
+    pub fn remove(&self, job_id: &str) {
+        if let Ok(mut jobs) = self.jobs.lock() {
+            jobs.remove(job_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_registered(&self, job_id: &str) -> bool {
+        self.jobs
+            .lock()
+            .map(|jobs| jobs.contains_key(job_id))
+            .unwrap_or(false)
+    }
+
+    /// Cancel one job: set its flag and kill its worker. False when no such job runs.
+    pub fn cancel(&self, job_id: &str) -> bool {
+        let Ok(mut jobs) = self.jobs.lock() else {
+            return false;
+        };
+        let Some(handle) = jobs.get_mut(job_id) else {
+            return false;
+        };
+        handle.cancelled.store(true, Ordering::SeqCst);
+        if let Some(kill) = handle.kill.as_mut() {
             kill();
         }
+        true
     }
+
+    pub fn cancel_all(&self) {
+        let Ok(mut jobs) = self.jobs.lock() else {
+            return;
+        };
+        for handle in jobs.values_mut() {
+            handle.cancelled.store(true, Ordering::SeqCst);
+            if let Some(kill) = handle.kill.as_mut() {
+                kill();
+            }
+        }
+    }
+}
+
+fn remote_registry() -> &'static RemoteKillRegistry {
+    static REGISTRY: OnceLock<RemoteKillRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(RemoteKillRegistry::new)
+}
+
+/// Cancel one remote job. False when it is not a running remote job.
+pub fn cancel_remote_job(job_id: &str) -> bool {
+    remote_registry().cancel(job_id)
+}
+
+/// Cancel every remote job in flight.
+pub fn cancel_all_remote() {
+    remote_registry().cancel_all();
 }
 
 fn insert_ssh_tty_force(mut argv: Vec<String>) -> Vec<String> {
@@ -521,13 +614,26 @@ pub struct SystemRemoteOps {
     known_hosts: PathBuf,
     wrapper: PathBuf,
     child_pid: Option<u32>,
-    run_cancelled: Option<Arc<AtomicBool>>,
+    /// The registry key; `None` for ops that no cancel can reach (auth checks).
+    job_id: Option<String>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for SystemRemoteOps {
+    fn drop(&mut self) {
+        if let Some(job_id) = &self.job_id {
+            remote_registry().remove(job_id);
+        }
+    }
 }
 
 impl SystemRemoteOps {
+    /// Ops for one remote job. `job_id` registers its cancel handle at once, so Cancel works
+    /// during the upload phase and reaches only this job.
     pub fn new(
         endpoint: ValidatedSsh,
         app_data_dir: &Path,
+        job_id: Option<&str>,
     ) -> Result<Self, String> {
         let known_hosts = crate::transport::arbor_known_hosts_path(app_data_dir);
         let ssh_dir = app_data_dir.join("ssh");
@@ -540,12 +646,17 @@ impl SystemRemoteOps {
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
+        let cancelled = match job_id {
+            Some(id) => remote_registry().register(id),
+            None => Arc::new(AtomicBool::new(false)),
+        };
         Ok(Self {
             endpoint,
             known_hosts,
             wrapper,
             child_pid: None,
-            run_cancelled: None,
+            job_id: job_id.map(str::to_string),
+            cancelled,
         })
     }
 
@@ -638,13 +749,7 @@ impl RemoteOps for SystemRemoteOps {
         on_line: &mut dyn FnMut(&str),
         interrupt: Option<&AtomicBool>,
     ) -> Result<i32, String> {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        cancelled.store(false, Ordering::SeqCst);
-        self.run_cancelled = Some(cancelled.clone());
-        {
-            let mut flag_guard = active_cancel_flag().lock().map_err(|e| e.to_string())?;
-            *flag_guard = Some(cancelled.clone());
-        }
+        let cancelled = self.cancelled.clone();
 
         let argv = insert_ssh_tty_force(ssh_argv(
             &self.endpoint,
@@ -663,15 +768,22 @@ impl RemoteOps for SystemRemoteOps {
         let pid = child.id();
         self.child_pid = Some(pid);
 
-        {
+        if let Some(job_id) = &self.job_id {
             let cancelled_kill = cancelled.clone();
-            let mut guard = active_kill_slot().lock().map_err(|e| e.to_string())?;
-            *guard = Some(Box::new(move || {
-                cancelled_kill.store(true, Ordering::SeqCst);
-                let _ = Command::new("kill")
-                    .args(["-TERM", &format!("-{pid}")])
-                    .status();
-            }));
+            remote_registry().set_kill(
+                job_id,
+                Box::new(move || {
+                    cancelled_kill.store(true, Ordering::SeqCst);
+                    let _ = Command::new("kill")
+                        .args(["-TERM", &format!("-{pid}")])
+                        .status();
+                }),
+            );
+        }
+
+        // A cancel that landed between the caller's check and the registration above.
+        if cancelled.load(Ordering::SeqCst) {
+            let _ = self.kill();
         }
 
         let stdout = child.stdout.take().ok_or("stdout")?;
@@ -703,11 +815,8 @@ impl RemoteOps for SystemRemoteOps {
             .map(|h| h.join().unwrap_or_default())
             .unwrap_or_default();
         self.child_pid = None;
-        if let Ok(mut guard) = active_kill_slot().lock() {
-            *guard = None;
-        }
-        if let Ok(mut flag_guard) = active_cancel_flag().lock() {
-            *flag_guard = None;
+        if let Some(job_id) = &self.job_id {
+            remote_registry().clear_kill(job_id);
         }
 
         let code = status.code().unwrap_or(255);
@@ -720,9 +829,7 @@ impl RemoteOps for SystemRemoteOps {
     }
 
     fn kill(&mut self) -> Result<(), String> {
-        if let Some(flag) = self.run_cancelled.as_ref() {
-            flag.store(true, Ordering::SeqCst);
-        }
+        self.cancelled.store(true, Ordering::SeqCst);
         if let Some(pid) = self.child_pid.take() {
             let _ = Command::new("kill")
                 .args(["-TERM", &format!("-{pid}")])
@@ -732,9 +839,7 @@ impl RemoteOps for SystemRemoteOps {
     }
 
     fn cancelled(&self) -> bool {
-        self.run_cancelled
-            .as_ref()
-            .is_some_and(|f| f.load(Ordering::SeqCst))
+        self.cancelled.load(Ordering::SeqCst)
     }
 }
 
@@ -772,6 +877,8 @@ mod tests {
         block_until_kill: bool,
         killed: Arc<Mutex<bool>>,
         user_cancelled: bool,
+        /// The user cancels while the worker runs: `cancelled()` turns true once `run` starts.
+        cancel_during_run: bool,
     }
 
     impl FakeOps {
@@ -791,6 +898,7 @@ mod tests {
                 block_until_kill: false,
                 killed: Arc::new(Mutex::new(false)),
                 user_cancelled: false,
+                cancel_during_run: false,
             }
         }
     }
@@ -856,6 +964,7 @@ mod tests {
 
         fn cancelled(&self) -> bool {
             self.user_cancelled
+                || (self.cancel_during_run && self.run_count.load(Ordering::SeqCst) > 0)
         }
     }
 
@@ -1023,12 +1132,20 @@ mod tests {
         assert!(!kh.contains(".ssh"));
     }
 
+    fn lines_without_commit_paths() -> Vec<String> {
+        vec![
+            r#"{"type":"stage","name":"write"}"#.to_string(),
+            r#"{"type":"run_done","processed":0}"#.to_string(),
+        ]
+    }
+
     #[test]
     fn user_cancel_after_ssh_err_is_killed_not_failed() {
         let endpoint = test_endpoint();
         let local_root = PathBuf::from("/tmp/Knowledge");
         let mut ops = FakeOps::new(Err("Connection reset".to_string()));
-        ops.user_cancelled = true;
+        ops.run_lines = lines_without_commit_paths();
+        ops.cancel_during_run = true;
         let mut commit_called = false;
         let outcome = run_remote_job(
             &mut ops,
@@ -1041,7 +1158,189 @@ mod tests {
         );
         assert!(outcome.killed);
         assert!(outcome.error.is_none());
+        assert!(!commit_called, "no commit_paths, nothing to commit");
+    }
+
+    #[test]
+    fn remote_cancel_after_commit_paths_still_commits_what_the_worker_finished() {
+        let mut ops = FakeOps::new(Err("Connection reset".to_string()));
+        ops.cancel_during_run = true;
+        let mut committed_paths = Vec::new();
+        let outcome = run_remote_job(
+            &mut ops,
+            &sample_request(test_endpoint(), PathBuf::from("/tmp/Knowledge")),
+            &mut |paths, _, _| {
+                committed_paths = paths.to_vec();
+                Ok(())
+            },
+            None,
+        );
+        assert!(outcome.killed, "the job still ends cancelled");
+        assert!(outcome.error.is_none());
+        assert!(outcome.committed);
+        assert_eq!(committed_paths.len(), 3);
+    }
+
+    #[test]
+    fn remote_commit_runs_after_a_nonzero_exit_when_commit_paths_were_emitted() {
+        // A partly failed Update exits 1 after announcing the digests it did write.
+        let mut ops = FakeOps::new(Ok(1));
+        let mut commit_called = false;
+        let outcome = run_remote_job(
+            &mut ops,
+            &sample_request(test_endpoint(), PathBuf::from("/tmp/Knowledge")),
+            &mut |_, _, _| {
+                commit_called = true;
+                Ok(())
+            },
+            None,
+        );
+        assert!(commit_called);
+        assert!(outcome.committed);
+        assert!(outcome.error.is_some(), "the job still ends failed");
+        assert!(!outcome.killed);
+    }
+
+    #[test]
+    fn remote_no_commit_after_a_nonzero_exit_without_commit_paths() {
+        let mut ops = FakeOps::new(Ok(1));
+        ops.run_lines = lines_without_commit_paths();
+        let mut commit_called = false;
+        let outcome = run_remote_job(
+            &mut ops,
+            &sample_request(test_endpoint(), PathBuf::from("/tmp/Knowledge")),
+            &mut |_, _, _| {
+                commit_called = true;
+                Ok(())
+            },
+            None,
+        );
         assert!(!commit_called);
+        assert!(!outcome.committed);
+        assert!(outcome.error.is_some());
+    }
+
+    #[test]
+    fn remote_worker_error_event_still_commits_the_finished_digests_and_keeps_the_error() {
+        let mut ops = FakeOps::new(Ok(1));
+        ops.run_lines = vec![
+            r#"{"type":"commit_paths","paths":["Biology/digests/a.md"]}"#.to_string(),
+            r#"{"type":"error","message":"index failed"}"#.to_string(),
+        ];
+        let mut commit_called = false;
+        let outcome = run_remote_job(
+            &mut ops,
+            &sample_request(test_endpoint(), PathBuf::from("/tmp/Knowledge")),
+            &mut |_, _, _| {
+                commit_called = true;
+                Ok(())
+            },
+            None,
+        );
+        assert!(commit_called);
+        assert!(outcome.committed);
+        assert_eq!(outcome.error.as_deref(), Some("index failed"));
+    }
+
+    #[test]
+    fn remote_commit_failure_after_a_clean_run_is_the_jobs_error() {
+        let mut ops = FakeOps::new(Ok(0));
+        let outcome = run_remote_job(
+            &mut ops,
+            &sample_request(test_endpoint(), PathBuf::from("/tmp/Knowledge")),
+            &mut |_, _, _| Err("index.lock exists".to_string()),
+            None,
+        );
+        assert!(!outcome.committed);
+        assert_eq!(outcome.error.as_deref(), Some("index.lock exists"));
+    }
+
+    #[test]
+    fn remote_cancel_during_the_upload_never_starts_the_worker() {
+        let mut ops = FakeOps::new(Ok(0));
+        ops.user_cancelled = true;
+        let mut commit_called = false;
+        let outcome = run_remote_job(
+            &mut ops,
+            &sample_request(test_endpoint(), PathBuf::from("/tmp/Knowledge")),
+            &mut |_, _, _| {
+                commit_called = true;
+                Ok(())
+            },
+            None,
+        );
+        assert!(outcome.killed);
+        assert_eq!(ops.run_count.load(Ordering::SeqCst), 0, "the worker never ran");
+        assert!(ops.sync_up_calls.is_empty(), "nothing uploaded after the cancel");
+        assert!(!commit_called);
+    }
+
+    fn counting_kill(counter: &Arc<AtomicUsize>) -> KillFn {
+        let counter = counter.clone();
+        Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+
+    #[test]
+    fn remote_kill_handles_are_keyed_by_job_id_and_cancelling_one_leaves_the_other() {
+        let registry = RemoteKillRegistry::new();
+        let flag_a = registry.register("job-a");
+        let flag_b = registry.register("job-b");
+        let kills_a = Arc::new(AtomicUsize::new(0));
+        let kills_b = Arc::new(AtomicUsize::new(0));
+        registry.set_kill("job-a", counting_kill(&kills_a));
+        registry.set_kill("job-b", counting_kill(&kills_b));
+
+        assert!(registry.cancel("job-a"));
+
+        assert!(flag_a.load(Ordering::SeqCst));
+        assert_eq!(kills_a.load(Ordering::SeqCst), 1);
+        assert!(!flag_b.load(Ordering::SeqCst), "job-b is untouched");
+        assert_eq!(kills_b.load(Ordering::SeqCst), 0);
+        assert!(registry.is_registered("job-b"), "job-b stays registered");
+
+        assert!(!registry.cancel("job-unknown"));
+        assert_eq!(kills_a.load(Ordering::SeqCst), 1);
+        assert_eq!(kills_b.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn remote_cancel_before_the_worker_runs_sets_the_flag_without_a_kill() {
+        // Registered at job start: a cancel during the upload has no process to kill yet.
+        let registry = RemoteKillRegistry::new();
+        let flag = registry.register("job-a");
+        assert!(registry.cancel("job-a"));
+        assert!(flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn remote_cancel_all_reaches_every_job_and_remove_forgets_one() {
+        let registry = RemoteKillRegistry::new();
+        let flag_a = registry.register("job-a");
+        let flag_b = registry.register("job-b");
+        let kills = Arc::new(AtomicUsize::new(0));
+        registry.set_kill("job-a", counting_kill(&kills));
+        registry.set_kill("job-b", counting_kill(&kills));
+        registry.cancel_all();
+        assert!(flag_a.load(Ordering::SeqCst) && flag_b.load(Ordering::SeqCst));
+        assert_eq!(kills.load(Ordering::SeqCst), 2);
+
+        registry.remove("job-a");
+        assert!(!registry.is_registered("job-a"));
+        assert!(!registry.cancel("job-a"), "a finished job has nothing to cancel");
+        assert!(registry.is_registered("job-b"));
+    }
+
+    #[test]
+    fn remote_clear_kill_keeps_the_job_registered_without_a_kill() {
+        let registry = RemoteKillRegistry::new();
+        registry.register("job-a");
+        let kills = Arc::new(AtomicUsize::new(0));
+        registry.set_kill("job-a", counting_kill(&kills));
+        registry.clear_kill("job-a");
+        assert!(registry.cancel("job-a"));
+        assert_eq!(kills.load(Ordering::SeqCst), 0, "the worker already ended");
     }
 
     #[test]
@@ -1086,6 +1385,8 @@ mod tests {
         ];
         for (stderr, check) in cases {
             let mut ops = FakeOps::new(Err(stderr.to_string()));
+            // A transport failure ends the run before the worker announced any digest.
+            ops.run_lines = lines_without_commit_paths();
             let mut commit_called = false;
             let outcome = run_remote_job(
                 &mut ops,
@@ -1117,6 +1418,7 @@ mod tests {
             "usage: arbor-worker generate [-h]\narbor-worker: error: unrecognized arguments: --digests Bio/digests/a.md --full\n"
                 .to_string(),
         ));
+        ops.run_lines = lines_without_commit_paths();
         let mut commit_called = false;
         let outcome = run_remote_job(
             &mut ops,

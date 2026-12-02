@@ -23,6 +23,7 @@ import { invoke, subscribe } from "~/lib/ipc";
 import { onJobFinished } from "~/lib/job-finished";
 import { reloadLibraryAfterSync } from "~/lib/library-reload";
 import { useEffectiveProvider } from "~/lib/queries/effective-provider";
+import { startUpdateJobsInStore } from "~/lib/queries/jobs";
 import { qk } from "~/lib/queries/keys";
 import { useSettings } from "~/lib/queries/settings";
 import { applyWorkerEventToJobProgress, useJobStore } from "~/stores/job-store";
@@ -107,10 +108,20 @@ function providerDisplayLabel(providerId: string): string {
   return row?.label ?? providerId;
 }
 
+/**
+ * The job store shows one job at a time (the multi-job store replaces it). Lines, steps and
+ * progress from any other job must not move what the pill shows for the shown one.
+ */
+function isShownJob(jobId: string | null | undefined): boolean {
+  const shown = useJobStore.getState().activeJobId;
+  return jobId == null || shown == null || shown === jobId;
+}
+
 export type PresentUpdatePlanDeps = {
   getKnowledgeSettings: (root: string) => Promise<KnowledgeSettings>;
   planUpdate: (root: string) => Promise<UpdatePlan>;
-  startUpdate: (root: string, input: Record<string, unknown>) => Promise<string>;
+  /** One job id per class the Update split into; empty when every class was already queued. */
+  startUpdate: (root: string, input: Record<string, unknown>) => Promise<string[]>;
   checkAuth: (provider: string) => Promise<AuthStatus>;
   setPendingPlan: (
     pending: PendingSource[] | null,
@@ -161,17 +172,13 @@ export async function presentUpdatePlan(root: string, deps: PresentUpdatePlanDep
         );
         return;
       }
-      const jobId = await deps.startUpdate(root, {
+      const jobIds = await deps.startUpdate(root, {
         model: deps.modelId,
         provider: deps.providerId,
         selections: selectionsFromPending(plan.pending),
         trigger: deps.reason === "watch" ? "watch" : "manual",
       });
-      useJobStore.getState().start(jobId, {
-        isUpdate: true,
-        label: JOB_START_LABEL.update,
-        root,
-      });
+      startUpdateJobsInStore(jobIds, root);
       return;
     }
     deps.setPendingPlan(
@@ -229,7 +236,7 @@ export async function presentUpdatePlanAfterImport(root: string) {
     modelId: effective.modelId,
     getKnowledgeSettings: (r) => invoke("get_knowledge_settings", { root: r }),
     planUpdate: (r) => invoke("plan_update", { root: r }),
-    startUpdate: (r, input) => invoke<string>("start_update", { root: r, ...input }),
+    startUpdate: (r, input) => invoke<string[]>("start_update", { root: r, ...input }),
     checkAuth: (provider) => fetchAuthStatus(provider, true),
     setPendingPlan: (pending, open, trigger) =>
       useUpdatePlanStore.getState().setPendingPlan(pending, open, trigger),
@@ -244,9 +251,13 @@ export function handleWorkerProgressSideEffects(
     root: string | null;
     course: string | null;
     providerLabel: string;
+    /** The job the event came from; absent for a library-level line. */
+    jobId?: string | null;
   },
 ) {
-  applyWorkerEventToJobProgress(ev);
+  if (isShownJob(ctx.jobId)) {
+    applyWorkerEventToJobProgress(ev);
+  }
   switch (ev.type) {
     case "committed":
     case "sync_done":
@@ -343,29 +354,40 @@ export function WorkerEventsBridge() {
       }
     };
 
-    const queueProgress = (line: string, step: string | null) => {
+    const queueProgress = (line: string, step: string | null | undefined) => {
       pendingLines.push(line);
-      pendingStep = step;
+      if (step !== undefined) {
+        pendingStep = step;
+      }
       if (flushRaf == null) {
         flushRaf = requestAnimationFrame(flushProgressBatch);
       }
     };
 
-    const disposeProgress = subscribe<{ line: string }>("arbor://progress", (event) => {
+    const disposeProgress = subscribe<{
+      line: string;
+      job_id?: string | null;
+      root?: string | null;
+    }>("arbor://progress", (event) => {
       const ctx = ctxRef.current;
+      // The line names the library it came from: a job in another library must refresh that
+      // library, not the one on screen.
+      const root = event.payload.root ?? ctx.activeRoot;
+      const jobId = event.payload.job_id ?? null;
+      const shown = isShownJob(jobId);
       try {
         const parsed = JSON.parse(event.payload.line) as WorkerEvent;
         const lastCourse = useUiStore.getState().lastCourse;
-        const course =
-          lastCourse && lastCourse.root === ctx.activeRoot ? lastCourse.course : null;
+        const course = lastCourse && lastCourse.root === root ? lastCourse.course : null;
         const formatted = handleWorkerProgressSideEffects(ctx.queryClient, parsed, {
-          root: ctx.activeRoot,
+          root,
           course,
           providerLabel: providerDisplayLabel(ctx.providerId),
+          jobId,
         });
-        queueProgress(formatted.line, formatted.step);
+        queueProgress(formatted.line, shown ? formatted.step : undefined);
       } catch {
-        queueProgress(event.payload.line, null);
+        queueProgress(event.payload.line, shown ? null : undefined);
       }
     });
 
@@ -381,7 +403,10 @@ export function WorkerEventsBridge() {
     const disposeFinished = subscribe<JobFinished>("arbor://job-finished", (event) => {
       const ctx = ctxRef.current;
       const updateJobIdBefore = useJobStore.getState().activeUpdateJobId;
-      ctx.finish(event.payload);
+      // Another job ending must not mark the shown, still running job done.
+      if (isShownJob(event.payload.job_id)) {
+        ctx.finish(event.payload);
+      }
       const lastCourse = useUiStore.getState().lastCourse;
       const currentCourse =
         lastCourse && lastCourse.root === ctx.activeRoot ? lastCourse.course : null;
@@ -440,7 +465,7 @@ export function WorkerEventsBridge() {
       void handleWatchTriggered(event.payload.root, ctx.activeRoot, {
         getKnowledgeSettings: (root) => invoke("get_knowledge_settings", { root }),
         planUpdate: (root) => invoke("plan_update", { root }),
-        startUpdate: (root, input) => invoke<string>("start_update", { root, ...input }),
+        startUpdate: (root, input) => invoke<string[]>("start_update", { root, ...input }),
         checkAuth: (provider) => fetchAuthStatus(provider, true),
         setPendingPlan: (pending, open, trigger) =>
           useUpdatePlanStore.getState().setPendingPlan(pending, open, trigger),

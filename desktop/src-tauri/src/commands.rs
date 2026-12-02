@@ -1,7 +1,8 @@
 use crate::auth_cache;
 use crate::db;
 use crate::usage_cache;
-use crate::jobs::{self, JobTrigger, SharedCoordinator};
+use crate::job_scheduler::{Admit, JobKind, JobScope, JobTicket, LaunchSpec, RemoveOnDrop};
+use crate::jobs::{self, JobHub, JobTrigger, ManualSync};
 use crate::search::{self, SearchHit};
 use crate::secrets::{self, OsSecretStore};
 use crate::remote_job::RemoteOps;
@@ -88,7 +89,21 @@ fn worker_env_pairs(app: &tauri::AppHandle, sub_args: &[&str]) -> Vec<(String, S
     secrets::worker_env_for_sub_args(sub_args, &store, &settings)
 }
 
+/// Run a worker command and read its JSON result. A command that runs in a library may have
+/// committed and synced (grading, a card, class settings): when it did and the sync
+/// conflicted, the library is held before anything else can start in it (Q39).
 pub(crate) fn run_worker_json_app(
+    app: &tauri::AppHandle,
+    sub_args: &[&str],
+) -> Result<serde_json::Value, String> {
+    let result = run_worker_json_app_unchecked(app, sub_args);
+    if let (Some(root), Some(hub)) = (worker::root_arg(sub_args), app.try_state::<JobHub>()) {
+        hub.note_worker_result(root, &result, app);
+    }
+    result
+}
+
+fn run_worker_json_app_unchecked(
     app: &tauri::AppHandle,
     sub_args: &[&str],
 ) -> Result<serde_json::Value, String> {
@@ -502,10 +517,43 @@ pub async fn library_set_provider(
     .await
 }
 
+/// Sync now. While the library has running or waiting jobs the sync is owed and runs when
+/// the last one ends (`{deferred: true, running: N}`); on an idle library the library is held
+/// for the sync and the sync's report comes back, as before. A library held for a sync
+/// conflict refuses it: Continue or Abort comes first.
 #[tauri::command]
 pub async fn sync_now(app: tauri::AppHandle, root: String) -> Result<serde_json::Value, String> {
     spawn_blocking_cmd(move || {
-        run_worker_json_app(&app, &["sync", "--root", &root])
+        let hub = app.state::<JobHub>();
+        match hub.begin_manual_sync(&root, &app) {
+            ManualSync::Deferred { running } => {
+                Ok(serde_json::json!({ "deferred": true, "running": running }))
+            }
+            ManualSync::Refused(message) => Err(message),
+            ManualSync::Begun => {
+                let result = run_worker_json_app(&app, &["sync", "--root", &root]);
+                let run = worker::classify_sync_result(result.clone());
+                let next = hub.sync_done(&root, run.outcome, &app);
+                worker::advance(&app, next);
+                result
+            }
+        }
+    })
+    .await
+}
+
+/// The sync state of every configured library: `idle`, `queued`, `syncing` or `conflict`, and
+/// how many of its jobs run. The state `arbor://sync-state` last announced, for a window that
+/// was not listening yet (a library held for a conflict at app start).
+#[tauri::command]
+pub async fn sync_states(app: tauri::AppHandle) -> Result<Vec<jobs::SyncStateRow>, String> {
+    spawn_blocking_cmd(move || {
+        let roots: Vec<String> = settings::load(&app)
+            .knowledge_roots
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        Ok(app.state::<JobHub>().sync_states(&roots, &app))
     })
     .await
 }
@@ -538,10 +586,41 @@ pub async fn sync_resolve(
     .await
 }
 
+/// Continue a sync after the conflicts were resolved. Runs only while the library is held
+/// for a conflict and none of its jobs run; a success releases the library's jobs, a new
+/// conflict or a failure keeps it held.
 #[tauri::command]
 pub async fn sync_continue(app: tauri::AppHandle, root: String) -> Result<serde_json::Value, String> {
     spawn_blocking_cmd(move || {
-        run_worker_json_app(&app, &["sync-continue", "--root", &root])
+        let hub = app.state::<JobHub>();
+        hub.refresh_conflict_hold(&root, &app);
+        hub.check_conflict_action(&root)?;
+        let result = run_worker_json_app(&app, &["sync-continue", "--root", &root]);
+        let ended = matches!(
+            &result,
+            Ok(value) if value.get("ok").and_then(|ok| ok.as_bool()) == Some(true)
+        );
+        if ended {
+            let next = hub.conflict_resolved(&root, &app);
+            worker::advance(&app, next);
+        }
+        result
+    })
+    .await
+}
+
+/// Abort a sync conflict: the conflict session is dropped, local commits stay, and the
+/// library's jobs resume.
+#[tauri::command]
+pub async fn sync_abort(app: tauri::AppHandle, root: String) -> Result<serde_json::Value, String> {
+    spawn_blocking_cmd(move || {
+        let hub = app.state::<JobHub>();
+        hub.refresh_conflict_hold(&root, &app);
+        hub.check_conflict_action(&root)?;
+        let result = run_worker_json_app(&app, &["sync-abort", "--root", &root])?;
+        let next = hub.conflict_resolved(&root, &app);
+        worker::advance(&app, next);
+        Ok(result)
     })
     .await
 }
@@ -672,11 +751,7 @@ pub async fn read_sync_conflict(root: String) -> Result<serde_json::Value, Strin
     .await
 }
 
-#[derive(serde::Deserialize, serde::Serialize, Clone)]
-pub struct Selection {
-    pub path: String,
-    pub ranges: Option<Vec<[u32; 2]>>,
-}
+pub use crate::job_scheduler::Selection;
 
 #[tauri::command]
 pub fn get_settings(app: tauri::AppHandle) -> Settings {
@@ -694,6 +769,11 @@ pub async fn save_settings(app: tauri::AppHandle, settings: Settings) -> Result<
             auth_cache::invalidate_auth(&prev_id);
             auth_cache::invalidate_auth(&new_id);
         }
+        // Jobs running at once: applies to jobs started from now on; raising it starts waiting ones.
+        let next = app
+            .state::<JobHub>()
+            .set_cap(usize::from(settings.max_running_jobs), &app);
+        worker::advance(&app, next);
         Ok(())
     })
     .await
@@ -709,7 +789,7 @@ pub async fn test_worker_connection(app: tauri::AppHandle, worker: SshWorker) ->
         let transport = worker.to_transport();
         let endpoint = validate_ssh(&transport)?;
         let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-        let mut ops = crate::remote_job::SystemRemoteOps::new(endpoint.clone(), &app_data)?;
+        let mut ops = crate::remote_job::SystemRemoteOps::new(endpoint.clone(), &app_data, None)?;
         let mut tokens = endpoint.worker_tokens;
         tokens.push("--version".to_string());
         let mut version = String::new();
@@ -1734,11 +1814,8 @@ pub async fn append_card(
             Ok(crate::transport::WorkerTransport::Ssh { .. })
         );
         let busy = app
-            .state::<SharedCoordinator>()
-            .inner()
-            .lock()
-            .map(|guard| guard.is_active_for(&root))
-            .unwrap_or(false);
+            .state::<JobHub>()
+            .read(|scheduler| scheduler.is_active_for(&root, None));
         if let Some(message) = append_card_blocked(remote, busy) {
             return Err(message);
         }
@@ -2135,6 +2212,95 @@ mod tests {
         assert!(super::remote_update_needs_files(true, 0).is_err());
         assert!(super::remote_update_needs_files(true, 2).is_ok());
         assert!(super::remote_update_needs_files(false, 0).is_ok());
+    }
+
+    fn picked(path: &str) -> Selection {
+        Selection {
+            path: path.to_string(),
+            ranges: None,
+        }
+    }
+
+    #[test]
+    fn start_update_makes_one_job_per_class_keeping_the_picked_files_in_order() {
+        let selections = vec![
+            picked("Bio/a.pdf"),
+            picked("Chem/x.pdf"),
+            picked("Bio/b.pdf"),
+        ];
+
+        let classes = super::split_selections_by_class(&selections).unwrap();
+
+        assert_eq!(
+            classes,
+            vec![
+                super::ClassSelection {
+                    course: "Bio".to_string(),
+                    selections: vec![picked("Bio/a.pdf"), picked("Bio/b.pdf")],
+                },
+                super::ClassSelection {
+                    course: "Chem".to_string(),
+                    selections: vec![picked("Chem/x.pdf")],
+                },
+            ],
+            "two classes make two jobs, so start_update returns two ids"
+        );
+    }
+
+    #[test]
+    fn start_update_refuses_a_file_outside_any_class_before_any_job_is_created() {
+        for bad in ["a.pdf", "../Bio/a.pdf", "  "] {
+            let selections = vec![picked("Bio/a.pdf"), picked(bad)];
+            assert!(
+                super::split_selections_by_class(&selections).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_job_takes_its_class_and_an_ssh_job_takes_the_whole_library() {
+        let ssh = WorkerTransport::Ssh {
+            host: "h".to_string(),
+            port: 22,
+            user: None,
+            identity_file: None,
+            worker_cmd: "arbor-worker".to_string(),
+            remote_root: "/r".to_string(),
+        };
+        assert_eq!(
+            super::scope_for("/k", "Bio", &WorkerTransport::Local),
+            JobScope::Class {
+                root: "/k".to_string(),
+                course: "Bio".to_string()
+            }
+        );
+        assert_eq!(
+            super::scope_for("/k", "Bio", &ssh),
+            JobScope::Library {
+                root: "/k".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn every_job_command_is_registered_with_the_app() {
+        // A command missing from the handler list builds fine and then fails at runtime with
+        // "command not found", so check the list itself.
+        let lib = include_str!("lib.rs");
+        for command in [
+            "commands::start_update",
+            "commands::start_study_job",
+            "commands::cancel_job",
+            "commands::cancel_all_jobs",
+            "commands::cancel_update",
+            "commands::sync_now",
+            "commands::sync_continue",
+            "commands::sync_abort",
+            "commands::sync_states",
+        ] {
+            assert!(lib.contains(&format!("{command},")), "{command} is not registered");
+        }
     }
 
     #[test]
@@ -3503,18 +3669,13 @@ pub async fn list_jobs(
     limit: Option<u32>,
 ) -> Result<Vec<jobs::JobSummary>, String> {
     spawn_blocking_cmd(move || {
-        // Rows still `running` from an app that closed are ended here, under the
-        // coordinator lock so a job being started cannot be mistaken for one of them.
-        {
-            let coordinator = app.state::<SharedCoordinator>();
-            let guard = coordinator.inner().lock().map_err(|e| e.to_string())?;
-            if let Err(error) = jobs::reconcile_library(
-                Path::new(&root),
-                guard.active_job_id(),
-                guard.app_started_at(),
-            ) {
-                eprintln!("could not end stale jobs: {error}");
-            }
+        // Rows still `running` or `queued` from an app that closed are ended here, under the
+        // scheduler lock so a job being started cannot be mistaken for one of them. The first
+        // look at a library also clears a jobs-running marker a crash left behind.
+        let hub = app.state::<JobHub>();
+        hub.refresh_conflict_hold(&root, &app);
+        if let Err(error) = hub.reconcile_library(Path::new(&root)) {
+            eprintln!("could not end stale jobs: {error}");
         }
         jobs::list_jobs(Path::new(&root), limit.unwrap_or(20))
     })
@@ -3541,6 +3702,150 @@ Set this library's worker to This computer in Settings → Workers, or add a fil
     Ok(())
 }
 
+/// One class of an Update and the files picked in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassSelection {
+    pub course: String,
+    pub selections: Vec<Selection>,
+}
+
+/// Split the picked files by class (the first path component), keeping the order the
+/// classes first appear in. A path with no class is an error.
+pub fn split_selections_by_class(selections: &[Selection]) -> Result<Vec<ClassSelection>, String> {
+    let paths: Vec<&str> = selections.iter().map(|s| s.path.as_str()).collect();
+    let courses = crate::remote_job::courses_from_selection_paths(&paths)?;
+    Ok(courses
+        .into_iter()
+        .map(|course| {
+            let prefix = format!("{course}/");
+            let selections = selections
+                .iter()
+                .filter(|s| s.path.trim().starts_with(&prefix))
+                .cloned()
+                .collect();
+            ClassSelection { course, selections }
+        })
+        .collect())
+}
+
+/// The scope a job takes: its class on this computer, the whole library on an SSH worker
+/// (remote jobs run one at a time per library, Q10).
+fn scope_for(root: &str, course: &str, transport: &WorkerTransport) -> JobScope {
+    match transport {
+        WorkerTransport::Local => JobScope::Class {
+            root: root.to_string(),
+            course: course.to_string(),
+        },
+        WorkerTransport::Ssh { .. } => JobScope::Library {
+            root: root.to_string(),
+        },
+    }
+}
+
+fn library_label(root: &str) -> String {
+    Path::new(root)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(root)
+        .to_string()
+}
+
+/// A line for the library-level log (no job): attributed to the library, not to a job.
+fn log_library_line(app: &tauri::AppHandle, root: &str, line: &str) {
+    use tauri::Emitter;
+    let _ = app.emit("arbor://progress", jobs::progress_payload(line, None, root));
+}
+
+/// Hand a created job to the scheduler: it starts at once, or waits and says why in its log.
+fn submit_and_launch(app: &tauri::AppHandle, ticket: JobTicket, spec: LaunchSpec, label: &str) {
+    use tauri::Emitter;
+    let hub = app.state::<JobHub>();
+    match hub.submit(ticket.clone(), spec, app) {
+        Admit::Started => worker::launch_ticket(app.clone(), ticket),
+        Admit::Queued { .. } => {
+            let reason = hub.read(|scheduler| jobs::queue_reason(scheduler, &ticket));
+            let line = jobs::queued_line(reason, label);
+            let root = ticket.scope.root();
+            let _ = jobs::append_event(Path::new(root), &ticket.id, &line);
+            let _ = app.emit(
+                "arbor://progress",
+                jobs::progress_payload(&line, Some(&ticket.id), root),
+            );
+        }
+    }
+}
+
+/// The classes with a notebook a cancel left unbuilt, from the worker's plan.
+fn classes_with_unbuilt_notebooks(app: &tauri::AppHandle, root: &str) -> Result<Vec<String>, String> {
+    let plan = run_worker_json_app(app, &["plan-update", "--root", root])?;
+    Ok(plan
+        .get("synthesis_pending")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Create one class's Update row and hand it to the scheduler. Returns its job id.
+#[allow(clippy::too_many_arguments)]
+fn create_and_submit_class_job(
+    app: &tauri::AppHandle,
+    root: &str,
+    model: &str,
+    provider_id: &str,
+    trigger: JobTrigger,
+    transport: &WorkerTransport,
+    selected_at: u128,
+    class: ClassSelection,
+) -> Result<String, String> {
+    let plan_json = serde_json::to_string(&serde_json::json!({
+        "selections": class.selections,
+        "courses": [class.course],
+    }))
+    .map_err(|e| e.to_string())?;
+    let job_id = jobs::create_job_with_status(
+        Path::new(root),
+        trigger,
+        model,
+        &plan_json,
+        jobs::JobStatus::Queued,
+    )?;
+    let remote = matches!(transport, WorkerTransport::Ssh { .. });
+    let ticket = JobTicket {
+        id: job_id.clone(),
+        scope: scope_for(root, &class.course, transport),
+        selected_at,
+        kind: JobKind::Update,
+        trigger,
+    };
+    let waits_for = if remote {
+        library_label(root)
+    } else {
+        class.course.clone()
+    };
+    let spec = LaunchSpec::Update {
+        root: root.to_string(),
+        model: model.to_string(),
+        provider: provider_id.to_string(),
+        selections: class.selections,
+        courses: vec![class.course],
+        trigger,
+        transport: transport.clone(),
+    };
+    submit_and_launch(app, ticket, spec, &waits_for);
+    Ok(job_id)
+}
+
+/// Start an Update: one job per class, each running at the same time as the others unless
+/// its class is busy, in which case it waits its turn. Returns one job id per job created.
+/// With no files it rebuilds the class notebooks a cancel left unbuilt, one job per class.
+/// A folder-watch trigger for a class that already has a waiting watch job adds its files to
+/// that job instead of making another (a local watch job plans its files when it starts; a
+/// remote one runs the files it holds).
 #[tauri::command]
 pub async fn start_update(
     app: tauri::AppHandle,
@@ -3549,11 +3854,12 @@ pub async fn start_update(
     selections: Vec<Selection>,
     trigger: Option<String>,
     provider: Option<String>,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
     spawn_blocking_cmd(move || {
         let settings = settings::load(&app);
         let transport = settings::transport_for_root(&settings, &root)?;
-        remote_update_needs_files(matches!(transport, WorkerTransport::Ssh { .. }), selections.len())?;
+        let remote = matches!(transport, WorkerTransport::Ssh { .. });
+        remote_update_needs_files(remote, selections.len())?;
         let provider_id = default_provider_id(provider);
         let label = settings::provider_label(&provider_id);
         let auth = cached_auth(&app, &transport, &provider_id, false)?;
@@ -3570,165 +3876,61 @@ pub async fn start_update(
             return Err(reason);
         }
 
-        let plan_json = serde_json::to_string(&serde_json::json!({ "selections": selections }))
-            .map_err(|e| e.to_string())?;
-        let knowledge_root = Path::new(&root);
-        let job_id = jobs::create_job(
-            knowledge_root,
-            JobTrigger::from_arg(trigger.as_deref()),
-            &model,
-            &plan_json,
-        )?;
+        let classes = if selections.is_empty() {
+            classes_with_unbuilt_notebooks(&app, &root)?
+                .into_iter()
+                .map(|course| ClassSelection {
+                    course,
+                    selections: Vec::new(),
+                })
+                .collect()
+        } else {
+            split_selections_by_class(&selections)?
+        };
 
-        {
-            let mut guard = app
-                .state::<SharedCoordinator>()
-                .inner()
-                .lock()
-                .map_err(|e| e.to_string())?;
-            if let Err(e) = guard.try_begin(&job_id, &root) {
-                let _ = jobs::finish_job(
-                    knowledge_root,
-                    &job_id,
-                    jobs::JobStatus::Failed,
-                    -1,
-                    Some(e.clone()),
-                );
-                return Err(e);
-            }
-        }
-
-        let cancel = worker::cancel_file_path();
-        let _ = std::fs::remove_file(&cancel);
-
-        let plan_path = worker::plan_file_path();
-        std::fs::write(&plan_path, plan_json.as_bytes()).map_err(|e| e.to_string())?;
-
-        let app_dir = repo_dir(&app);
-        match &transport {
-            WorkerTransport::Local => {
-                worker::spawn_update_stream(
-                    app,
-                    app_dir,
-                    root.clone(),
-                    model,
-                    provider_id,
-                    cancel,
-                    plan_path,
-                    job_id.clone(),
-                );
-            }
-            WorkerTransport::Ssh { .. } => {
-                let paths: Vec<&str> = selections.iter().map(|s| s.path.as_str()).collect();
-                let courses = crate::remote_job::courses_from_selection_paths(&paths).map_err(|e| {
-                    let _ = jobs::finish_job(
-                        knowledge_root,
-                        &job_id,
-                        jobs::JobStatus::Failed,
-                        -1,
-                        Some(e.clone()),
-                    );
-                    if let Ok(mut guard) = app.state::<SharedCoordinator>().inner().lock() {
-                        guard.finish(&job_id);
-                    }
-                    e
-                })?;
-                let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-                let plan_str = plan_path.to_string_lossy().into_owned();
-                let cancel_str = cancel.to_string_lossy().into_owned();
-                let remote_tokens = worker::update_sub_args(
+        let hub = app.state::<JobHub>();
+        hub.refresh_conflict_hold(&root, &app);
+        let trigger = JobTrigger::from_arg(trigger.as_deref());
+        let selected_at = jobs::now_nanos();
+        let mut job_ids = Vec::new();
+        for class in classes {
+            if trigger == JobTrigger::Watch
+                && hub.merge_into_queued_watch_job(&root, &class.course, &class.selections)
+            {
+                log_library_line(
+                    &app,
                     &root,
-                    &model,
-                    &provider_id,
-                    &cancel_str,
-                    &plan_str,
+                    &format!(
+                        "Folder watch: {} already queued; new files will be included.",
+                        class.course
+                    ),
                 );
-                let message = format!("digest: {}", courses.join(", "));
-                worker::spawn_remote_update_stream(
-                    app,
-                    app_dir,
-                    app_data,
-                    root,
-                    provider_id,
-                    job_id.clone(),
-                    transport.clone(),
-                    courses,
-                    remote_tokens,
-                    plan_path,
-                    message,
-                );
+                continue;
+            }
+            let course = class.course.clone();
+            let started = create_and_submit_class_job(
+                &app,
+                &root,
+                &model,
+                &provider_id,
+                trigger,
+                &transport,
+                selected_at,
+                class,
+            );
+            match started {
+                Ok(job_id) => job_ids.push(job_id),
+                // Jobs already submitted keep running: hand their ids back and say what failed.
+                Err(error) if !job_ids.is_empty() => {
+                    log_library_line(&app, &root, &format!("Could not start {course}: {error}"));
+                    break;
+                }
+                Err(error) => return Err(error),
             }
         }
-        Ok(job_id)
+        Ok(job_ids)
     })
     .await
-}
-
-struct StudyJobPostBeginGuard {
-    knowledge_root: PathBuf,
-    job_id: String,
-    app: tauri::AppHandle,
-    from_text_temp: Option<PathBuf>,
-    active: bool,
-}
-
-impl StudyJobPostBeginGuard {
-    fn new(knowledge_root: PathBuf, job_id: String, app: tauri::AppHandle) -> Self {
-        Self {
-            knowledge_root,
-            job_id,
-            app,
-            from_text_temp: None,
-            active: true,
-        }
-    }
-
-    fn set_from_text_temp(&mut self, path: Option<PathBuf>) {
-        self.from_text_temp = path;
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-
-    fn fail(&mut self, message: String) -> Result<String, String> {
-        if let Some(path) = self.from_text_temp.take() {
-            let _ = std::fs::remove_file(path);
-        }
-        let _ = jobs::finish_job(
-            &self.knowledge_root,
-            &self.job_id,
-            jobs::JobStatus::Failed,
-            -1,
-            Some(message.clone()),
-        );
-        if let Ok(mut guard) = self.app.state::<SharedCoordinator>().inner().lock() {
-            guard.finish(&self.job_id);
-        }
-        self.active = false;
-        Err(message)
-    }
-}
-
-impl Drop for StudyJobPostBeginGuard {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        if let Some(path) = self.from_text_temp.take() {
-            let _ = std::fs::remove_file(path);
-        }
-        let _ = jobs::finish_job(
-            &self.knowledge_root,
-            &self.job_id,
-            jobs::JobStatus::Failed,
-            -1,
-            Some("study job aborted after begin".to_string()),
-        );
-        if let Ok(mut guard) = self.app.state::<SharedCoordinator>().inner().lock() {
-            guard.finish(&self.job_id);
-        }
-    }
 }
 
 #[tauri::command]
@@ -3783,122 +3985,108 @@ pub async fn start_study_job(
             "digests": resolved_digests,
         }))
         .map_err(|e| e.to_string())?;
-        let job_id = jobs::create_job(
+        // The from-text temp file belongs to the launch spec from here: it is deleted when the
+        // job ends, is cancelled while waiting, or this function fails before submitting.
+        let from_text_file = match from_text_body {
+            Some(text) => {
+                let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+                Some(RemoveOnDrop(worker::write_from_text_temp(&app_data, &text)?))
+            }
+            None => None,
+        };
+        let hub = app.state::<JobHub>();
+        hub.refresh_conflict_hold(&root, &app);
+        let job_id = jobs::create_job_with_status(
             knowledge_root,
             JobTrigger::Study,
             model.as_deref().unwrap_or("fake"),
             &plan_json,
+            jobs::JobStatus::Queued,
         )?;
-
-        {
-            let mut guard = app
-                .state::<SharedCoordinator>()
-                .inner()
-                .lock()
-                .map_err(|e| e.to_string())?;
-            if let Err(e) = guard.try_begin(&job_id, &root) {
-                let _ = jobs::finish_job(
-                    knowledge_root,
-                    &job_id,
-                    jobs::JobStatus::Failed,
-                    -1,
-                    Some(e.clone()),
-                );
-                return Err(e);
-            }
-        }
-
-        let mut post_begin = StudyJobPostBeginGuard::new(
-            knowledge_root.to_path_buf(),
-            job_id.clone(),
-            app.clone(),
-        );
-
-        let from_text_file = if let Some(text) = from_text_body {
-            let app_data = match app.path().app_data_dir() {
-                Ok(dir) => dir,
-                Err(e) => return post_begin.fail(e.to_string()),
-            };
-            match worker::write_from_text_temp(&app_data, &text) {
-                Ok(path) => {
-                    post_begin.set_from_text_temp(Some(path.clone()));
-                    Some(path)
-                }
-                Err(e) => return post_begin.fail(e),
-            }
-        } else {
-            None
+        let ticket = JobTicket {
+            id: job_id.clone(),
+            scope: scope_for(&root, &course, &transport),
+            selected_at: jobs::now_nanos(),
+            kind: JobKind::Study,
+            trigger: JobTrigger::Study,
         };
-
-        let cancel = worker::cancel_file_path();
-        let _ = std::fs::remove_file(&cancel);
-
-        let app_dir = repo_dir(&app);
-        match &transport {
-            WorkerTransport::Local => {
-                worker::spawn_generate_stream(
-                    app,
-                    app_dir,
-                    root,
-                    course.clone(),
-                    skill.clone(),
-                    force,
-                    model,
-                    provider_id,
-                    resolved_digests.clone(),
-                    from_text_file.clone(),
-                    job_id.clone(),
-                );
-            }
-            WorkerTransport::Ssh { .. } => {
-                let app_data = match app.path().app_data_dir() {
-                    Ok(dir) => dir,
-                    Err(e) => return post_begin.fail(e.to_string()),
-                };
-                let from_text_arg = from_text_file
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned());
-                let remote_tokens = worker::generate_sub_args(
-                    &root,
-                    &course,
-                    &skill,
-                    force,
-                    model.clone(),
-                    &provider_id,
-                    resolved_digests.as_deref(),
-                    remote_full,
-                    from_text_arg.as_deref(),
-                );
-                worker::spawn_remote_generate_stream(
-                    app,
-                    app_dir,
-                    app_data,
-                    root,
-                    provider_id,
-                    job_id.clone(),
-                    transport.clone(),
-                    course,
-                    skill,
-                    remote_tokens,
-                    from_text_file,
-                );
-            }
-        }
-        post_begin.disarm();
+        let waits_for = if matches!(transport, WorkerTransport::Local) {
+            course.clone()
+        } else {
+            library_label(&root)
+        };
+        let spec = LaunchSpec::Study {
+            root: root.clone(),
+            course,
+            skill,
+            force,
+            digests: resolved_digests.unwrap_or_default(),
+            remote_full,
+            model: model.unwrap_or_default(),
+            provider: provider_id,
+            from_text_file,
+            transport,
+        };
+        submit_and_launch(&app, ticket, spec, &waits_for);
         Ok(job_id)
     })
     .await
 }
 
+/// Tell a running job's worker to stop: its cancel file (local worker and the remote job's
+/// pre-start check) and its kill handle (remote worker).
+fn signal_running_job(job_id: &str) {
+    let _ = std::fs::write(worker::cancel_file_path(job_id), b"stop");
+    crate::remote_job::cancel_remote_job(job_id);
+}
+
+/// Cancel one job: a waiting one is removed from the queue at once and ends cancelled; a
+/// running one is told to stop and ends cancelled when its worker does.
+fn cancel_one_job(app: &tauri::AppHandle, job_id: &str) {
+    let hub = app.state::<JobHub>();
+    if let Some(next) = hub.cancel_queued_job(job_id, app) {
+        worker::advance(app, next);
+        return;
+    }
+    if hub.read(|scheduler| scheduler.running_ticket(job_id)).is_some() {
+        signal_running_job(job_id);
+    }
+}
+
+fn cancel_every_job(app: &tauri::AppHandle) {
+    let hub = app.state::<JobHub>();
+    for ticket in hub.queued_tickets() {
+        cancel_one_job(app, &ticket.id);
+    }
+    for job_id in hub.read(|scheduler| scheduler.running_ids()) {
+        signal_running_job(&job_id);
+    }
+    crate::remote_job::cancel_all_remote();
+}
+
 #[tauri::command]
-pub async fn cancel_update(_app: tauri::AppHandle) -> Result<(), String> {
+pub async fn cancel_job(app: tauri::AppHandle, job_id: String) -> Result<(), String> {
     spawn_blocking_cmd_unit(move || {
-        let cancel = worker::cancel_file_path();
-        std::fs::write(&cancel, b"stop").map_err(|e| e.to_string())?;
-        crate::remote_job::cancel_active_remote();
+        cancel_one_job(&app, &job_id);
         Ok(())
     })
     .await
+}
+
+#[tauri::command]
+pub async fn cancel_all_jobs(app: tauri::AppHandle) -> Result<(), String> {
+    spawn_blocking_cmd_unit(move || {
+        cancel_every_job(&app);
+        Ok(())
+    })
+    .await
+}
+
+/// The old name of `cancel_all_jobs`, kept so callers outside this phase still build; the
+/// multi-job UI moves to `cancel_job` and deletes it.
+#[tauri::command]
+pub async fn cancel_update(app: tauri::AppHandle) -> Result<(), String> {
+    cancel_all_jobs(app).await
 }
 
 #[tauri::command]

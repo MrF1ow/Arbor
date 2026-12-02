@@ -200,7 +200,7 @@ describe("jobs page", () => {
     expect(within(jobsView()).queryByRole("button", { name: /^Cancel$/i })).not.toBeInTheDocument();
   });
 
-  it("cancel calls cancel_update", async () => {
+  it("cancel calls cancel_all_jobs", async () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime.bind(vi) });
     useJobStore.setState({
       activeJobId: "mock-update-job",
@@ -214,7 +214,7 @@ describe("jobs page", () => {
 
     await user.click(within(jobsView()).getByRole("button", { name: /^Cancel$/i }));
     await waitFor(() => {
-      expect(getMockIpcCalls().some((c) => c.cmd === "cancel_update")).toBe(true);
+      expect(getMockIpcCalls().some((c) => c.cmd === "cancel_all_jobs")).toBe(true);
     });
   });
 

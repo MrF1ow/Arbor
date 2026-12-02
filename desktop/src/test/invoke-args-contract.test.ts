@@ -53,6 +53,41 @@ describe("invoke payload keys", () => {
     expect(found).toEqual([{ file: "x.ts", command: "set_course_meta", keys: ["root", "exam_date", "examDate"] }]);
   });
 
+  it("sends the job id as jobId to cancel_job, never job_id", () => {
+    const payloads = sourceFiles("src").flatMap((file) => invokePayloads(file, readFileSync(file, "utf8")));
+    const cancelJob = payloads.filter((p) => p.command === "cancel_job");
+    expect(cancelJob.length).toBeGreaterThan(0);
+    expect(cancelJob.map((p) => p.keys)).toEqual(cancelJob.map(() => ["jobId"]));
+  });
+
+  it("types start_update as one job id per class (string[]), never a single id", () => {
+    const call = /invoke(?:<([^>]*)>)?\(\s*"start_update"/g;
+    const calls = sourceFiles("src").flatMap((file) =>
+      [...readFileSync(file, "utf8").matchAll(call)].map((match) => ({ file, type: match[1] ?? "untyped" })),
+    );
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.filter((c) => c.type !== "string[]")).toEqual([]);
+  });
+
+  it("lists every job command in the IPC command type and answers it in the mock handlers", () => {
+    const ipc = readFileSync("src/lib/ipc.ts", "utf8");
+    const mock = readFileSync("src/test/mock-handlers.ts", "utf8");
+    for (const command of [
+      "start_update",
+      "start_study_job",
+      "cancel_job",
+      "cancel_all_jobs",
+      "cancel_update",
+      "sync_now",
+      "sync_continue",
+      "sync_abort",
+      "sync_states",
+    ]) {
+      expect(ipc, `${command} missing from the Command type`).toContain(`| "${command}"`);
+      expect(mock, `${command} has no mock handler`).toContain(`case "${command}":`);
+    }
+  });
+
   it("sends only camelCase keys: Tauri v2 maps command args by camelCase, a snake_case key reaches Rust as None", () => {
     const payloads = sourceFiles("src").flatMap((file) => invokePayloads(file, readFileSync(file, "utf8")));
     expect(payloads.length).toBeGreaterThan(10);

@@ -301,7 +301,7 @@ describe("events", () => {
         auto_update: false,
       }),
       planUpdate: async () => ({ pending }),
-      startUpdate: async () => "job",
+      startUpdate: async () => ["job"],
       checkAuth: async () => ({ authenticated: true, reason: "", docs_url: "" }),
       setPendingPlan: (p, open, trigger) =>
         useUpdatePlanStore.getState().setPendingPlan(p, open, trigger),
@@ -352,7 +352,7 @@ describe("events", () => {
           },
         ],
       }),
-      startUpdate: async () => "job",
+      startUpdate: async () => ["job"],
       checkAuth,
       setPendingPlan: (p, open, trigger) =>
         useUpdatePlanStore.getState().setPendingPlan(p, open, trigger),
@@ -380,7 +380,7 @@ describe("events", () => {
   });
 
   it("handleWatchTriggered auto-starts update when force auth succeeds", async () => {
-    const startUpdate = vi.fn(async () => "job-1");
+    const startUpdate = vi.fn(async () => ["job-1"]);
     await handleWatchTriggered(FIXTURE_ROOT_FALL, FIXTURE_ROOT_FALL, {
       getKnowledgeSettings: async () => ({
         delete_sources_after_digest: false,
@@ -411,6 +411,132 @@ describe("events", () => {
       modelId: "grok-4.7",
     });
     expect(startUpdate).toHaveBeenCalledOnce();
+  });
+
+  it("a watch update that start_update split into several class jobs starts each one in the store", async () => {
+    const pending = [
+      {
+        path: "/tmp/a.pdf",
+        course: "cell-biology",
+        source_type: "pdf",
+        page_count: 1,
+        suggested_ranges: [] as [number, number][],
+        alignment_status: "clean_append" as const,
+        previously_digested: false,
+      },
+    ];
+    const followed: Array<string | null> = [];
+    const unsubscribe = useJobStore.subscribe((state) => followed.push(state.activeJobId));
+    // (a plain log line also notifies subscribers; only the job ids matter here)
+    await handleWatchTriggered(FIXTURE_ROOT_FALL, FIXTURE_ROOT_FALL, {
+      getKnowledgeSettings: async () => ({
+        delete_sources_after_digest: false,
+        auto_update: true,
+        watch_enabled: true,
+        auto_generate: { flashcards: false, quiz: false },
+        sync_after_commit: false,
+      }),
+      planUpdate: async () => ({ pending }),
+      startUpdate: async () => ["job-bio", "job-chem"],
+      checkAuth: async () => ({ authenticated: true, reason: "", docs_url: "" }),
+      setPendingPlan: (p, open, trigger) =>
+        useUpdatePlanStore.getState().setPendingPlan(p, open, trigger),
+      appendJobLine: (line) => useJobStore.getState().append(line),
+      providerId: "grok",
+      modelId: "grok-4.7",
+    });
+    unsubscribe();
+    expect(followed.filter((id) => id !== null)).toEqual(["job-bio", "job-chem"]);
+    expect(useJobStore.getState().activeJobId).toBe("job-chem");
+    expect(useJobStore.getState().status).toBe("running");
+  });
+
+  it("a watch update that start_update skipped (already queued) starts nothing in the store", async () => {
+    await handleWatchTriggered(FIXTURE_ROOT_FALL, FIXTURE_ROOT_FALL, {
+      getKnowledgeSettings: async () => ({
+        delete_sources_after_digest: false,
+        auto_update: true,
+        watch_enabled: true,
+        auto_generate: { flashcards: false, quiz: false },
+        sync_after_commit: false,
+      }),
+      planUpdate: async () => ({
+        pending: [
+          {
+            path: "/tmp/a.pdf",
+            course: "cell-biology",
+            source_type: "pdf",
+            page_count: 1,
+            suggested_ranges: [] as [number, number][],
+            alignment_status: "clean_append" as const,
+            previously_digested: false,
+          },
+        ],
+      }),
+      startUpdate: async () => [],
+      checkAuth: async () => ({ authenticated: true, reason: "", docs_url: "" }),
+      setPendingPlan: (p, open, trigger) =>
+        useUpdatePlanStore.getState().setPendingPlan(p, open, trigger),
+      appendJobLine: (line) => useJobStore.getState().append(line),
+      providerId: "grok",
+      modelId: "grok-4.7",
+    });
+    expect(useJobStore.getState().activeJobId).toBeNull();
+    expect(useJobStore.getState().status).toBe("idle");
+  });
+
+  it("WorkerEventsBridge keeps the shown job running when a different job finishes", async () => {
+    renderWithProviders(<></>, {
+      fixtures: {
+        get_knowledge_settings: () => ({
+          delete_sources_after_digest: false,
+          auto_update: false,
+          watch_enabled: false,
+          auto_generate: { flashcards: false, quiz: false },
+          sync_after_commit: false,
+        }),
+      },
+    });
+    await waitForWorkerEventsBridge();
+    useJobStore.getState().start("job-shown", { isUpdate: true, label: "Updating", root: FIXTURE_ROOT_FALL });
+
+    await emit("arbor://job-finished", {
+      job_id: "job-other",
+      status: "succeeded",
+      summary: null,
+      operation: "update",
+      root: FIXTURE_ROOT_FALL,
+    });
+
+    await waitFor(() => expect(getMockIpcLog()).toContain("get_knowledge_settings"));
+    expect(useJobStore.getState().activeJobId).toBe("job-shown");
+    expect(useJobStore.getState().status).toBe("running");
+
+    await emit("arbor://job-finished", {
+      job_id: "job-shown",
+      status: "succeeded",
+      summary: null,
+      operation: "update",
+      root: FIXTURE_ROOT_FALL,
+    });
+    await waitFor(() => expect(useJobStore.getState().status).toBe("done"));
+    expect(useJobStore.getState().activeJobId).toBeNull();
+  });
+
+  it("WorkerEventsBridge refreshes the library a progress event names, not the one on screen", async () => {
+    const { queryClient } = renderWithProviders(<></>, { minimal: false });
+    await waitForWorkerEventsBridge();
+    const spy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await emit("arbor://progress", {
+      line: JSON.stringify({ type: "worker_exit", code: 0 }),
+      job_id: "job-elsewhere",
+      root: "/library/elsewhere",
+    });
+
+    await waitFor(() =>
+      expect(spy).toHaveBeenCalledWith({ queryKey: qk.jobs("/library/elsewhere") }),
+    );
   });
 
   it("progress sync_conflict opens sync dialog flag", () => {

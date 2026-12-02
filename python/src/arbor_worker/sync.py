@@ -912,6 +912,11 @@ def sync_after_commit(
     sync-owed records that a sync is owed, which the desktop runs once the
     library's last job ends (plan Q23, Q33, Q42). The desktop's own owed sync
     passes defer_while_jobs_run=False.
+
+    The jobs-running check, the owed marker and the sync itself all happen under one
+    repo_lock hold. The desktop writes jobs-running and then waits for that same lock
+    before it starts a job, so either this sync finishes before the job starts, or the
+    check here sees the marker and defers (council C1).
     """
     from arbor_worker.settings import load_settings
 
@@ -920,22 +925,27 @@ def sync_after_commit(
         return AfterCommitSync("off")
     if remote_url(root) is None:
         return AfterCommitSync("no_remote")
-    if defer_while_jobs_run and jobs_running(root):
-        # Write the marker first, then look at the jobs marker again: the desktop's
-        # last job removes jobs-running and then reads sync-owed, so one of the two
-        # sides always sees the other. If the jobs are gone by now, nobody is left
-        # to run the owed sync, so sync here (a success removes sync-owed).
-        mark_sync_owed(root)
-        if jobs_running(root):
-            emitter.emit(
-                "sync_deferred",
-                message="Sync will run when this library's jobs finish.",
-            )
-            return AfterCommitSync("deferred")
-    try:
-        report = sync_root(root)
-    except (GitSyncError, GitStateError) as error:
-        return AfterCommitSync("failed", message=str(error))
+    with repo_lock(root):
+        if defer_while_jobs_run and jobs_running(root):
+            # Write the marker first, then look at the jobs marker again: the desktop's
+            # last job removes jobs-running and then reads sync-owed, so one of the two
+            # sides always sees the other. If the jobs are gone by now, nobody is left
+            # to run the owed sync, so sync here (a success removes sync-owed).
+            mark_sync_owed(root)
+            deferred = jobs_running(root)
+        else:
+            deferred = False
+        if not deferred:
+            try:
+                report = sync_root(root)
+            except (GitSyncError, GitStateError) as error:
+                return AfterCommitSync("failed", message=str(error))
+    if deferred:
+        emitter.emit(
+            "sync_deferred",
+            message="Sync will run when this library's jobs finish.",
+        )
+        return AfterCommitSync("deferred")
     if not report.ok and report.action == "conflict" and report.files:
         names = ", ".join(report.files)
         emitter.emit(

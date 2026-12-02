@@ -19,8 +19,10 @@ mod reading_state;
 mod worker;
 mod worker_pool;
 
-use jobs::JobCoordinator;
-use std::sync::{Arc, Mutex};
+use jobs::JobHub;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 
 #[cfg(test)]
 pub(crate) static GIT_IDENTITY_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -32,13 +34,24 @@ pub fn run() {
     let watch_state = Arc::new(watch::WatchState::new());
     let worker_pool = Arc::new(WorkerPool::new());
     tauri::Builder::default()
-        .manage(Mutex::new(JobCoordinator::new()))
+        .manage(JobHub::new(settings::DEFAULT_MAX_RUNNING_JOBS as usize))
         .manage(watch_state)
         .manage(worker_pool.clone())
         .setup({
             let worker_pool = worker_pool.clone();
             move |app| {
                 worker_pool.prewarm(&commands::repo_dir(app.handle()));
+                // Jobs running at once, and a first look at each library: remove a marker a
+                // crash left behind, hold a library with an open sync conflict, and run a
+                // sync a UI commit left owed when Arbor last quit.
+                let settings = settings::load(app.handle());
+                let hub = app.state::<JobHub>();
+                let next = hub.set_cap(usize::from(settings.max_running_jobs), app.handle());
+                worker::advance(app.handle(), next);
+                for entry in &settings.knowledge_roots {
+                    let next = hub.startup_library(&entry.path, app.handle());
+                    worker::advance(app.handle(), next);
+                }
                 Ok(())
             }
         })
@@ -60,6 +73,8 @@ pub fn run() {
             commands::start_update,
             commands::start_study_job,
             commands::cancel_update,
+            commands::cancel_job,
+            commands::cancel_all_jobs,
             commands::open_folder,
             commands::init_knowledge_repo,
             commands::list_jobs,
@@ -109,8 +124,10 @@ pub fn run() {
             commands::library_set_members,
             commands::library_set_provider,
             commands::sync_now,
+            commands::sync_states,
             commands::sync_resolve,
             commands::sync_continue,
+            commands::sync_abort,
             commands::read_sync_conflict,
             commands::skill_index,
             commands::skill_install,

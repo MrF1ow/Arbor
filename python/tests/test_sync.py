@@ -977,6 +977,70 @@ def test_a_deferred_commit_is_not_stranded_when_the_last_job_finishes_mid_decisi
     assert not owed.exists()
 
 
+# --- council C1: the jobs-running check and the sync share one repo_lock hold ---
+
+_COMMITTER_AT_THE_DOOR = """
+import sys
+from pathlib import Path
+
+from arbor_worker import sync as sync_mod
+from arbor_worker.events import EventEmitter
+
+real_remote_url = sync_mod.remote_url
+
+
+def remote_url_then_announce(root, *args, **kwargs):
+    url = real_remote_url(root, *args, **kwargs)
+    print("at-the-door", flush=True)
+    return url
+
+
+# remote_url is the last thing sync_after_commit does before it decides about the jobs marker
+sync_mod.remote_url = remote_url_then_announce
+result = sync_mod.sync_after_commit(Path(sys.argv[1]), EventEmitter(sys.stderr))
+print(result.status, flush=True)
+"""
+
+
+def test_a_committer_waiting_on_the_repo_lock_sees_a_job_marker_written_meanwhile(
+    tmp_path: Path,
+):
+    import os
+    import sys
+    import time
+
+    from arbor_worker.gitstate import repo_lock
+
+    bare, a, _ = _bare_and_clones(tmp_path)
+    _enable_sync_after_commit(a)
+    (a / "grade.md").write_text("ui commit\n")
+    _commit_all(a, "ui: grading commit")
+    before = _bare_head(bare)
+    owed = a / ".git" / "arbor-locks" / "sync-owed"
+
+    # A sync of this library is running (it holds git.lock). A UI committer finishes its
+    # commit and reaches sync_after_commit; it has to wait for that sync.
+    with repo_lock(a):
+        child = subprocess.Popen(
+            [sys.executable, "-c", _COMMITTER_AT_THE_DOOR, str(a)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert child.stdout.readline().strip() == "at-the-door"
+        time.sleep(0.5)  # the committer is now parked on the lock (or past the marker check)
+        # The desktop starts a job: Rust writes jobs-running, then waits for git.lock.
+        _write_jobs_running(a, os.getpid())
+
+    out, err = child.communicate(timeout=60)
+
+    # The marker was written before the committer's check ran, so it must defer: it may not
+    # rebase the library under the job that is starting.
+    assert out.strip().splitlines()[-1] == "deferred", err
+    assert owed.is_file()
+    assert _bare_head(bare) == before
+
+
 def test_sync_if_enabled_clears_a_stale_sync_owed_marker_when_sync_is_off(tmp_path: Path):
     bare, a, _ = _bare_and_clones(tmp_path)
     _enable_sync_after_commit(a, False)

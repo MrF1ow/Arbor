@@ -71,14 +71,24 @@ export function usePlanUpdateMutation(root: string | null) {
   });
 }
 
+/**
+ * An Update starts one job per class, so `start_update` hands back a list of job ids (empty
+ * when a folder-watch update found every class already queued). The job store still follows
+ * one job: the last one started. The multi-job store replaces this.
+ */
+export function startUpdateJobsInStore(jobIds: string[], root: string | null) {
+  for (const jobId of jobIds) {
+    useJobStore.getState().start(jobId, { isUpdate: true, label: JOB_START_LABEL.update, root });
+  }
+}
+
 export function useStartUpdateMutation(root: string | null) {
   const queryClient = useQueryClient();
-  const start = useJobStore((s) => s.start);
   return useMutation({
     mutationFn: (input: Record<string, unknown>) =>
-      invoke<string>("start_update", { root: root!, ...input }),
-    onSuccess: (jobId) => {
-      start(jobId, { isUpdate: true, label: JOB_START_LABEL.update, root });
+      invoke<string[]>("start_update", { root: root!, ...input }),
+    onSuccess: (jobIds) => {
+      startUpdateJobsInStore(jobIds, root);
       if (root) {
         void queryClient.invalidateQueries({ queryKey: qk.jobs(root) });
       }
@@ -86,10 +96,22 @@ export function useStartUpdateMutation(root: string | null) {
   });
 }
 
-export function useCancelUpdateMutation() {
+/** Cancel one job: a waiting one is dropped at once, a running one is told to stop. */
+export function useCancelJobMutation() {
   return useMutation({
-    mutationFn: () => invoke("cancel_update"),
+    mutationFn: (jobId: string) => invoke("cancel_job", { jobId }),
   });
+}
+
+export function useCancelAllJobsMutation() {
+  return useMutation({
+    mutationFn: () => invoke("cancel_all_jobs"),
+  });
+}
+
+/** The old single-job Cancel: it now cancels every job, as `cancel_update` does in Rust. */
+export function useCancelUpdateMutation() {
+  return useCancelAllJobsMutation();
 }
 
 export function useStartStudyJobMutation(root: string | null) {
