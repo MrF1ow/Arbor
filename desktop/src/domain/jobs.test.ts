@@ -7,6 +7,7 @@ import {
   jobStartedLabel,
   jobStampMs,
   jobStatusCounts,
+  jobsStartedLines,
   jobTitle,
   relativeTime,
 } from "~/domain/jobs";
@@ -200,6 +201,22 @@ describe("jobStartedLabel", () => {
 describe("jobStatusCounts", () => {
   it("counts each status the chips filter by, with every job under All", () => {
     const jobs = ["running", "failed", "succeeded", "succeeded", "cancelled"].map((status) => ({ status }));
-    expect(jobStatusCounts(jobs)).toEqual({ all: 5, running: 1, failed: 1, succeeded: 2 });
+    expect(jobStatusCounts(jobs)).toEqual({ all: 5, queued: 0, running: 1, failed: 1, succeeded: 2 });
+  });
+
+  it("counts jobs the scheduler still holds back under Queued", () => {
+    const jobs = ["queued", "queued", "running", "cancelled"].map((status) => ({ status }));
+    expect(jobStatusCounts(jobs)).toEqual({ all: 4, queued: 2, running: 1, failed: 0, succeeded: 0 });
+  });
+});
+
+describe("jobsStartedLines", () => {
+  it("writes one line per job the Update started, never one joined line", () => {
+    expect(jobsStartedLines(["a1", "b2"])).toEqual(["Job a1 started.", "Job b2 started."]);
+    expect(jobsStartedLines(["a1"])).toEqual(["Job a1 started."]);
+  });
+
+  it("says no job started when every class was already queued", () => {
+    expect(jobsStartedLines([])).toEqual(["No new job started."]);
   });
 });

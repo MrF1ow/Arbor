@@ -238,3 +238,217 @@ def test_update_codex_unauthenticated(tmp_path, monkeypatch):
     assert [e["type"] for e in events] == ["auth_failed"]
     assert events[0]["reason"] == "Not logged in"
     assert not (d / "course.md").exists()
+
+
+# --- parallel jobs: two worker processes in one library (plan P1) ---
+
+
+def test_two_concurrent_no_commit_updates_then_serial_commit_written_leave_a_clean_tree(
+    tmp_path, monkeypatch
+):
+    import os
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    import fitz
+
+    root = _knowledge_repo_with_pdf(tmp_path, pages=1, name="Alpha/a1.pdf")
+    for rel in ("Alpha/a2.pdf", "Beta/b1.pdf", "Beta/b2.pdf"):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        doc = fitz.open()
+        doc.new_page().insert_text((72, 72), rel)
+        doc.save(str(target))
+        doc.close()
+    env = {
+        **os.environ,
+        "ARBOR_FAKE_MD": _marked_fake_md(1, 1),
+        # Hold each process open at its class notebook, so both are in flight together.
+        "ARBOR_FAKE_BLOCK_ON": "assembling the single study notebook",
+    }
+
+    class Worker:
+        def __init__(self, course: str) -> None:
+            self.course = course
+            self.cancel = tmp_path / f"cancel-{course}.flag"
+            plan = tmp_path / f"plan-{course}.json"
+            plan.write_text(_json.dumps({"selections": [], "courses": [course]}))
+            self.lines: list[str] = []
+            self.proc = subprocess.Popen(
+                [
+                    sys.executable, "-m", "arbor_worker", "update",
+                    "--root", str(root), "--model", "m", "--provider", "fake",
+                    "--no-commit", "--plan", str(plan), "--cancel-file", str(self.cancel),
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            self._reader = threading.Thread(target=self._read, daemon=True)
+            self._reader.start()
+
+        def _read(self) -> None:
+            for line in self.proc.stdout:
+                self.lines.append(line)
+
+        def at_notebook(self) -> bool:
+            return any('"course_synthesis_started"' in line for line in self.lines)
+
+        def finish(self) -> list[dict]:
+            self.cancel.write_text("stop")
+            self.proc.wait(timeout=60)
+            self._reader.join(timeout=10)
+            assert self.proc.returncode == 0, self.proc.stderr.read()
+            return [_json.loads(line) for line in self.lines if line.startswith("{")]
+
+    workers = [Worker("Alpha"), Worker("Beta")]
+    deadline = time.monotonic() + 60
+    while not all(w.at_notebook() for w in workers):
+        assert time.monotonic() < deadline, "both workers should reach their class notebook"
+        time.sleep(0.05)
+    assert all(w.proc.poll() is None for w in workers)  # both in flight at once
+
+    results = {w.course: w.finish() for w in workers}
+
+    for course, events in results.items():
+        paths = next(e for e in events if e["type"] == "commit_paths")["paths"]
+        assert all(p.startswith(f"{course}/") for p in paths)  # a job touches only its class
+        code, out, err = run(
+            ["commit-written", "--root", str(root), "--message", f"digest: {course}", "--no-sync", *paths]
+        )
+        assert code == 0, err
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True)
+
+    assert git("status", "--porcelain") == ""
+    subjects = git("log", "--pretty=%s").splitlines()
+    assert "digest: Alpha" in subjects and "digest: Beta" in subjects
+    tracked = git("ls-files").splitlines()
+    for course, sources in (("Alpha", ("a1", "a2")), ("Beta", ("b1", "b2"))):
+        assert f"{course}/arbor-course.json" in tracked
+        assert len([p for p in tracked if p.startswith(f"{course}/digests/")]) == 2
+        for name in sources:
+            assert f"{course}/{name}.pdf" in tracked
+
+
+def test_update_plan_with_courses_and_an_already_digested_file_ends_nothing_to_process(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ARBOR_FAKE_MD", _marked_fake_md(1, 1))
+    root = _knowledge_repo_with_pdf(tmp_path, pages=1)
+    code, _, _ = run(["update", "--root", str(root), "--model", "m", "--provider", "fake"])
+    assert code == 0
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(
+        _json.dumps(
+            {"selections": [{"path": "Biology/mega.pdf", "ranges": None}], "courses": ["Biology"]}
+        )
+    )
+
+    code, out, _ = run(
+        [
+            "update", "--root", str(root), "--model", "m", "--provider", "fake",
+            "--plan", str(plan_file), "--no-commit",
+        ]
+    )
+
+    events = [_json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    types = [e["type"] for e in events]
+    assert code == 0
+    assert next(e for e in events if e["type"] == "skipped_already_digested")["paths"] == [
+        "Biology/mega.pdf"
+    ]
+    assert "nothing_to_process" in types and "commit_paths" not in types
+
+
+def test_update_cancel_stops_a_job_waiting_on_another_jobs_cache_lock(tmp_path):
+    """QA F7 (plan Q16): Cancel on a job queued behind another job's prepare of the
+    same file ends that job at once, without waiting for the lock and writing nothing."""
+    import fcntl
+    import os
+    import subprocess
+    import sys
+    import threading
+    import time
+
+    from arbor_worker.hashing import hash_file
+
+    root = _knowledge_repo_with_pdf(tmp_path, pages=1, name="Beta/shared.pdf")
+    lock_dir = root / "_arbor_cache" / hash_file(root / "Beta/shared.pdf")
+    lock_dir.mkdir(parents=True)
+    held = os.open(lock_dir / ".lock", os.O_CREAT | os.O_RDWR)
+    fcntl.flock(held, fcntl.LOCK_EX)  # job A is preparing this file in another class
+    cancel = tmp_path / "cancel.flag"
+    plan = tmp_path / "plan.json"
+    plan.write_text(_json.dumps({"selections": [], "courses": ["Beta"]}))
+    proc = subprocess.Popen(
+        [
+            sys.executable, "-m", "arbor_worker", "update", "--root", str(root), "--model", "m",
+            "--provider", "fake", "--no-commit", "--plan", str(plan), "--cancel-file", str(cancel),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "ARBOR_FAKE_MD": _marked_fake_md(1, 1)},
+    )
+    lines: list[str] = []
+    reader = threading.Thread(target=lambda: lines.extend(proc.stdout), daemon=True)
+    reader.start()
+    try:
+        deadline = time.monotonic() + 30
+        while not any('"prepare"' in line for line in lines):
+            assert time.monotonic() < deadline, "job B should reach its prepare stage"
+            time.sleep(0.05)
+        time.sleep(0.3)  # B is now waiting on the lock job A holds
+
+        cancel.write_text("stop")  # the user presses Cancel on job B
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("a cancelled job kept waiting on another job's cache lock")
+        reader.join(10)
+
+        types = [_json.loads(line)["type"] for line in lines if line.startswith("{")]
+        assert proc.returncode == 0, proc.stderr.read()
+        assert "cancelled" in types and "source_done" not in types
+        assert not (lock_dir / "prepare.json").exists()  # it wrote nothing
+        assert not (root / "Beta" / "digests").exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(held)
+
+
+def test_a_queued_update_for_a_range_just_digested_makes_no_second_commit(tmp_path, monkeypatch):
+    """QA F10 (plan Q22): the same page range selected twice digests and commits once."""
+    import subprocess
+
+    monkeypatch.setenv("ARBOR_FAKE_MD", _marked_fake_md(1, 1))
+    root = _knowledge_repo_with_pdf(tmp_path, pages=2, name="Alpha/two.pdf")
+    plan = tmp_path / "plan.json"
+    plan.write_text(
+        _json.dumps(
+            {"selections": [{"path": "Alpha/two.pdf", "ranges": [[1, 1]]}], "courses": ["Alpha"]}
+        )
+    )
+    argv = ["update", "--root", str(root), "--model", "m", "--provider", "fake", "--plan", str(plan)]
+
+    def commit_subjects() -> list[str]:
+        return subprocess.check_output(
+            ["git", "-C", str(root), "log", "--pretty=%s"], text=True
+        ).splitlines()
+
+    code, _, _ = run(argv)  # job A
+    assert code == 0
+    commits_after_a = commit_subjects()
+
+    code, out, _ = run(argv)  # job B, queued behind A with the same selection
+
+    events = [_json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    types = [e["type"] for e in events]
+    assert code == 0
+    assert next(e for e in events if e["type"] == "skipped_already_digested")["paths"] == [
+        "Alpha/two.pdf"
+    ]
+    assert "nothing_to_process" in types and "commit_paths" not in types
+    assert commit_subjects() == commits_after_a

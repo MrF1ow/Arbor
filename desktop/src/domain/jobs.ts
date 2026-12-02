@@ -140,11 +140,20 @@ export function jobStartedLabel(stamp: string, nowMs: number): string {
   return started.toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
 
+/** The log lines for the jobs `start_update` returned: one per job (an Update starts one per class). */
+export function jobsStartedLines(jobIds: string[]): string[] {
+  if (jobIds.length === 0) {
+    return ["No new job started."];
+  }
+  return jobIds.map((jobId) => `Job ${jobId} started.`);
+}
+
 /** The Jobs filter chips' counts; a cancelled job is only ever under All. */
 export function jobStatusCounts(jobs: { status: string }[]) {
   const count = (status: string) => jobs.filter((job) => job.status === status).length;
   return {
     all: jobs.length,
+    queued: count("queued"),
     running: count("running"),
     failed: count("failed"),
     succeeded: count("succeeded"),

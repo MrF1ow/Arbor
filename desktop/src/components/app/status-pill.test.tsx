@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { StatusPill } from "~/components/app/status-pill";
 import { JOB_START_LABEL, runningJobStatusLabel } from "~/domain/job-labels";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { useUiStore } from "~/stores/ui-store";
 import { useUpdatePlanStore } from "~/stores/update-plan-store";
 import { FIXTURE_ROOT_FALL, fixtureSettings } from "~/test/fixtures/data";
@@ -47,19 +47,7 @@ describe("library pill: Update knowledge with only a course notebook owed", () =
     });
     vi.spyOn(window, "innerWidth", "get").mockReturnValue(1280);
     useUpdatePlanStore.getState().close();
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      lastFinishedJobId: null,
-      lastFinishedStatus: null,
-      status: "idle",
-      step: null,
-      label: null,
-      root: null,
-      progress: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
   });
 
   afterEach(() => {

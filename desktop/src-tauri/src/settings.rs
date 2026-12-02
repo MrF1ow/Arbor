@@ -126,6 +126,34 @@ pub struct Settings {
     pub provider_overrides: Vec<ProviderOverride>,
     #[serde(default)]
     pub workers: Vec<SshWorker>,
+    /// How many Update and study jobs may run at once across the app, 1-6.
+    #[serde(
+        default = "default_max_running_jobs",
+        deserialize_with = "deserialize_max_running_jobs"
+    )]
+    pub max_running_jobs: u8,
+}
+
+pub const DEFAULT_MAX_RUNNING_JOBS: u8 = 3;
+pub const MIN_MAX_RUNNING_JOBS: u8 = 1;
+pub const MAX_MAX_RUNNING_JOBS: u8 = 6;
+
+fn default_max_running_jobs() -> u8 {
+    DEFAULT_MAX_RUNNING_JOBS
+}
+
+fn clamp_max_running_jobs(value: i64) -> u8 {
+    value.clamp(MIN_MAX_RUNNING_JOBS as i64, MAX_MAX_RUNNING_JOBS as i64) as u8
+}
+
+/// Any whole number loads: an out-of-range value is clamped instead of failing the whole file
+/// (a failed parse would reset every other setting to its default).
+fn deserialize_max_running_jobs<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = i64::deserialize(deserializer)?;
+    Ok(clamp_max_running_jobs(value))
 }
 
 impl Default for Settings {
@@ -146,6 +174,7 @@ impl Default for Settings {
             skill_grants: vec![],
             provider_overrides: vec![],
             workers: vec![],
+            max_running_jobs: DEFAULT_MAX_RUNNING_JOBS,
         }
     }
 }
@@ -236,6 +265,8 @@ fn path_basename(path: &str) -> String {
 }
 
 pub fn normalize_settings(mut s: Settings) -> Settings {
+    s.max_running_jobs = clamp_max_running_jobs(s.max_running_jobs as i64);
+
     if s.knowledge_roots.is_empty() {
         if let Some(ref path) = s.knowledge_root {
             let trimmed = path.trim();
@@ -391,6 +422,7 @@ mod tests {
             skill_index_ref: String::new(),
             skill_grants: vec![],
             provider_overrides: vec![],
+            max_running_jobs: 3,
         };
         let back = from_json(&to_json(&s));
         assert_eq!(s, back);
@@ -399,6 +431,43 @@ mod tests {
     #[test]
     fn from_invalid_is_default() {
         assert_eq!(from_json("not json"), Settings::default());
+    }
+
+    #[test]
+    fn max_running_jobs_defaults_to_three_when_missing() {
+        assert_eq!(from_json("{}").max_running_jobs, 3);
+        assert_eq!(Settings::default().max_running_jobs, 3);
+    }
+
+    #[test]
+    fn max_running_jobs_is_clamped_to_one_through_six_on_load() {
+        for (raw, want) in [("0", 1), ("1", 1), ("4", 4), ("6", 6), ("7", 6), ("300", 6), ("-2", 1)] {
+            let s = from_json(&format!(r#"{{"max_running_jobs": {raw}}}"#));
+            assert_eq!(s.max_running_jobs, want, "max_running_jobs {raw}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_max_running_jobs_keeps_the_other_settings() {
+        let s = from_json(r#"{"provider_id":"claude","max_running_jobs":300}"#);
+        assert_eq!(s.provider_id, "claude");
+        assert_eq!(s.max_running_jobs, 6);
+    }
+
+    #[test]
+    fn max_running_jobs_roundtrips_and_normalize_clamps_a_constructed_value() {
+        let s = Settings {
+            max_running_jobs: 5,
+            ..Settings::default()
+        };
+        assert_eq!(from_json(&to_json(&s)).max_running_jobs, 5);
+        for (given, want) in [(0u8, 1u8), (9, 6), (2, 2)] {
+            let n = normalize_settings(Settings {
+                max_running_jobs: given,
+                ..Settings::default()
+            });
+            assert_eq!(n.max_running_jobs, want, "constructed {given}");
+        }
     }
 
     #[test]

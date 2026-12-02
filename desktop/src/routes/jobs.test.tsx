@@ -1,5 +1,5 @@
 import { emit } from "@tauri-apps/api/event";
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTauriMocks } from "~/test/mock-ipc";
@@ -10,9 +10,9 @@ import {
   getMockIpcCalls,
   resetMockHandlerTimers,
 } from "~/test/mock-handlers";
-import { useJobStore } from "~/stores/job-store";
+import { applyWorkerEventToJobProgress, resetJobStoreForTests, useJobStore } from "~/stores/job-store";
+import { resetSyncUiStoreForTests, useSyncUiStore } from "~/stores/sync-ui-store";
 import { useUiStore } from "~/stores/ui-store";
-import { cleanupTestQueryClients } from "~/test/query-clients";
 import { renderAppAtRoute } from "~/test/render";
 
 const FIXED_NOW = new Date("2026-10-20T12:00:00Z");
@@ -33,17 +33,8 @@ describe("jobs page", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(FIXED_NOW);
     useUiStore.setState({ sidebarOpen: true, sidebarTouched: true });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      lastFinishedJobId: null,
-      lastFinishedStatus: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
+    resetSyncUiStoreForTests();
   });
 
   afterEach(() => {
@@ -121,15 +112,11 @@ describe("jobs page", () => {
   });
 
   it("appends live job-store lines for the running active job", async () => {
-    useJobStore.setState({
-      activeJobId: "mock-update-job",
-      activeUpdateJobId: "mock-update-job",
-      status: "running",
-      lines: ["prior-job-line"],
-    });
+    useJobStore.getState().start("mock-update-job", { isUpdate: true, root: FIXTURE_ROOT_FALL });
+    useJobStore.getState().appendBatch(["prior-job-line"], "mock-update-job");
     await renderAppAtRoute("/jobs");
     await waitForJobsReady();
-    useJobStore.getState().append("live tail line");
+    useJobStore.getState().appendBatch(["live tail line"], "mock-update-job");
 
     await waitFor(() => {
       const panel = within(jobsView()).getByTestId("job-log-panel");
@@ -137,6 +124,53 @@ describe("jobs page", () => {
       expect(panel).toHaveTextContent("live tail line");
       expect(panel).not.toHaveTextContent("prior-job-line");
     });
+  });
+
+  it("tails only the selected job's own lines while another job runs beside it", async () => {
+    useJobStore.getState().start("job-a", { isUpdate: true, root: FIXTURE_ROOT_FALL, course: "cell-biology" });
+    useJobStore.getState().start("job-b", { isUpdate: true, root: FIXTURE_ROOT_FALL, course: "chem" });
+    await renderAppAtRoute("/jobs", {
+      list_jobs: () => [
+        {
+          id: "job-a",
+          status: "running",
+          trigger_kind: "manual",
+          skill: null,
+          model_id: "grok-4.7",
+          started_at: "2026-10-20T11:58:00Z",
+          finished_at: null,
+          error_summary: null,
+          exit_code: null,
+          course: "cell-biology",
+        },
+        {
+          id: "job-b",
+          status: "running",
+          trigger_kind: "manual",
+          skill: null,
+          model_id: "grok-4.7",
+          started_at: "2026-10-20T11:57:00Z",
+          finished_at: null,
+          error_summary: null,
+          exit_code: null,
+          course: "chem",
+        },
+      ],
+      get_job_events: () => [],
+    });
+    await waitFor(() => expect(within(jobsView()).getByTestId("job-row-job-a")).toBeInTheDocument());
+    await waitFor(() => {
+      expect(within(jobsView()).getByTestId("job-row-job-a")).toHaveAttribute("aria-current", "true");
+    });
+
+    act(() => {
+      useJobStore.getState().appendBatch(["line from job B"], "job-b");
+      useJobStore.getState().appendBatch(["line from job A"], "job-a");
+    });
+    await waitFor(() => {
+      expect(within(jobsView()).getByTestId("job-log-panel")).toHaveTextContent("line from job A");
+    });
+    expect(within(jobsView()).getByTestId("job-log-panel")).not.toHaveTextContent("line from job B");
   });
 
   it("refetches events after job-finished", async () => {
@@ -159,63 +193,102 @@ describe("jobs page", () => {
     });
   });
 
-  const runningUpdateJob = {
-    id: "mock-update-job",
-    status: "running" as const,
+  const jobRow = (id: string, status: string, extra: Record<string, unknown> = {}) => ({
+    id,
+    status,
     trigger_kind: "manual",
     skill: null,
     model_id: "grok-4.7",
     started_at: "2026-10-20T11:58:00Z",
-    finished_at: null,
+    finished_at: status === "succeeded" ? "2026-10-20T11:59:00Z" : null,
     error_summary: null,
     exit_code: null,
-  };
-
-  it("shows cancel only for the running update job", async () => {
-    useJobStore.setState({
-      activeJobId: "mock-update-job",
-      activeUpdateJobId: "mock-update-job",
-      status: "running",
-    });
-    await renderAppAtRoute("/jobs", {
-      list_jobs: () => [runningUpdateJob],
-    });
-    await waitForJobsReady();
-    expect(
-      within(jobsView()).getByRole("button", { name: /^Cancel$/i }),
-    ).toBeInTheDocument();
-
-    useJobStore.setState({
-      activeJobId: "mock-update-job",
-      activeUpdateJobId: null,
-      status: "running",
-    });
-    cleanup();
-    await cleanupTestQueryClients();
-    clearTauriMocks();
-    await renderAppAtRoute("/jobs", {
-      list_jobs: () => [runningUpdateJob],
-    });
-    await waitForJobsReady();
-    expect(within(jobsView()).queryByRole("button", { name: /^Cancel$/i })).not.toBeInTheDocument();
+    ...extra,
   });
 
-  it("cancel calls cancel_update", async () => {
-    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime.bind(vi) });
-    useJobStore.setState({
-      activeJobId: "mock-update-job",
-      activeUpdateJobId: "mock-update-job",
-      status: "running",
-    });
+  it("shows a Cancel on every running or queued row and none on a finished one", async () => {
     await renderAppAtRoute("/jobs", {
-      list_jobs: () => [runningUpdateJob],
+      list_jobs: () => [
+        jobRow("job-a", "running", { course: "cell-biology" }),
+        jobRow("job-b", "queued", { course: "chem" }),
+        jobRow("job-c", "succeeded", { course: "cell-biology" }),
+      ],
     });
-    await waitForJobsReady();
+    await waitFor(() => expect(within(jobsView()).getByTestId("job-row-job-a")).toBeInTheDocument());
+    const cancelIn = (id: string) =>
+      within(within(jobsView()).getByTestId(`job-row-${id}`)).queryByRole("button", { name: /^Cancel$/i });
+    expect(cancelIn("job-a")).toBeInTheDocument();
+    expect(cancelIn("job-b")).toBeInTheDocument();
+    expect(cancelIn("job-c")).not.toBeInTheDocument();
+  });
 
-    await user.click(within(jobsView()).getByRole("button", { name: /^Cancel$/i }));
-    await waitFor(() => {
-      expect(getMockIpcCalls().some((c) => c.cmd === "cancel_update")).toBe(true);
+  it("Cancel on a row cancels only that job with cancel_job", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime.bind(vi) });
+    await renderAppAtRoute("/jobs", {
+      list_jobs: () => [
+        jobRow("job-a", "running", { course: "cell-biology" }),
+        jobRow("job-b", "running", { course: "chem" }),
+      ],
     });
+    await waitFor(() => expect(within(jobsView()).getByTestId("job-row-job-b")).toBeInTheDocument());
+    clearMockIpcLog();
+
+    await user.click(
+      within(within(jobsView()).getByTestId("job-row-job-b")).getByRole("button", { name: /^Cancel$/i }),
+    );
+    await waitFor(() => {
+      expect(getMockIpcCalls().filter((c) => c.cmd === "cancel_job")).toHaveLength(1);
+    });
+    expect(getMockIpcCalls().find((c) => c.cmd === "cancel_job")?.args).toEqual({ jobId: "job-b" });
+    expect(getMockIpcCalls().some((c) => c.cmd === "cancel_all_jobs")).toBe(false);
+  });
+
+  it("cancels a queued row the same way", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime.bind(vi) });
+    await renderAppAtRoute("/jobs", {
+      list_jobs: () => [jobRow("job-q", "queued", { course: "chem" })],
+    });
+    await waitFor(() => expect(within(jobsView()).getByTestId("job-row-job-q")).toBeInTheDocument());
+    clearMockIpcLog();
+
+    await user.click(
+      within(within(jobsView()).getByTestId("job-row-job-q")).getByRole("button", { name: /^Cancel$/i }),
+    );
+    await waitFor(() => {
+      expect(getMockIpcCalls().find((c) => c.cmd === "cancel_job")?.args).toEqual({ jobId: "job-q" });
+    });
+  });
+
+  it("lists a queued job as Queued, counts it in its own filter and filters to it", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime.bind(vi) });
+    await renderAppAtRoute("/jobs", {
+      list_jobs: () => [
+        jobRow("job-a", "running", { course: "cell-biology" }),
+        jobRow("job-q", "queued", { course: "chem" }),
+      ],
+    });
+    await waitFor(() => expect(within(jobsView()).getByTestId("job-row-job-q")).toBeInTheDocument());
+    const row = within(within(jobsView()).getByTestId("job-row-job-q"));
+    expect(row.getAllByText("Queued").length).toBeGreaterThanOrEqual(2);
+
+    await user.click(within(jobsView()).getByRole("button", { name: "Queued 1" }));
+    expect(within(jobsView()).queryByTestId("job-row-job-a")).not.toBeInTheDocument();
+    expect(within(jobsView()).getByTestId("job-row-job-q")).toBeInTheDocument();
+  });
+
+  it("says a queued job of a library held for a sync conflict is waiting for it", async () => {
+    await renderAppAtRoute("/jobs", {
+      list_jobs: () => [jobRow("job-q", "queued", { course: "chem" })],
+    });
+    await waitFor(() => expect(within(jobsView()).getByTestId("job-row-job-q")).toBeInTheDocument());
+    expect(within(within(jobsView()).getByTestId("job-row-job-q")).queryByText("Waiting for sync conflict")).toBeNull();
+
+    act(() => {
+      useSyncUiStore.getState().setSyncState(FIXTURE_ROOT_FALL, "conflict", 0);
+    });
+    expect(
+      within(within(jobsView()).getByTestId("job-row-job-q")).getByText("Waiting for sync conflict"),
+    ).toBeInTheDocument();
   });
 
   it("shows no Knowledge folder copy", async () => {
@@ -432,16 +505,12 @@ describe("jobs table", () => {
   });
 
   it("fills the running job's bar from the update's position", async () => {
-    useJobStore.setState({
-      activeJobId: "job-run",
-      activeUpdateJobId: "job-run",
-      status: "running",
-      progress: { index: 2, total: 3 },
-    });
+    useJobStore.getState().start("job-run", { isUpdate: true, root: FIXTURE_ROOT_FALL });
+    applyWorkerEventToJobProgress({ type: "source_started", index: 2, total: 3 }, "job-run");
     await renderJobs();
     const bar = within(within(jobsView()).getByTestId("job-row-job-run")).getByRole("progressbar");
     expect(bar).toHaveAttribute("aria-valuenow", "67");
-    useJobStore.setState({ activeJobId: null, activeUpdateJobId: null, status: "idle", progress: null });
+    resetJobStoreForTests();
   });
 
   it("drops the log of a job a filter chip hides", async () => {
@@ -534,19 +603,8 @@ describe("library status pill", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(FIXED_NOW);
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      lastFinishedJobId: null,
-      lastFinishedStatus: null,
-      status: "idle",
-      step: null,
-      label: null,
-      root: null,
-      progress: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
+    resetSyncUiStoreForTests();
   });
 
   afterEach(() => {
@@ -589,10 +647,16 @@ describe("library status pill", () => {
       expect(screen.getByText(/Library up to date ·/)).toBeInTheDocument();
     });
 
-    useJobStore.setState({
-      status: "failed",
-      lastFinishedJobId: "job-failed-1",
-      lastFinishedStatus: "failed",
+    act(() => {
+      const store = useJobStore.getState();
+      store.start("job-failed-1", { isUpdate: true, root: FIXTURE_ROOT_FALL });
+      store.finish({
+        job_id: "job-failed-1",
+        status: "failed",
+        summary: null,
+        operation: "update",
+        root: FIXTURE_ROOT_FALL,
+      });
     });
     await waitFor(() => {
       expect(screen.getByTestId("library-status-pill")).toHaveTextContent("Last update failed");

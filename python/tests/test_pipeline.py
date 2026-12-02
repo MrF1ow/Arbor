@@ -1007,3 +1007,319 @@ def test_manifest_snapshot_is_independent_of_later_changes(tmp_path: Path):
     m.restore(snap)
     m.record(_digest_record(digest_file="digests/other.md"))
     assert snap["records"] == []
+
+
+# --- parallel jobs: a job touches only its own classes (plan P1, Q14, Q15, Q22) ---
+
+
+def _two_classes_digested(git_repo: Path, make_pdf) -> tuple[Path, Path]:
+    bio, chem = git_repo / "Biology", git_repo / "Chemistry"
+    bio.mkdir()
+    chem.mkdir()
+    make_pdf(bio / "a.pdf", pages=1)
+    make_pdf(chem / "c.pdf", pages=1)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings()
+    )
+    return bio, chem
+
+
+def _owe_notebook(course: Path, text: str = "# Old notebook\n") -> None:
+    manifest = CourseManifest.load(course)
+    manifest.set_synthesis_pending(True)
+    manifest.save()
+    (course / "course.md").write_text(text)
+
+
+def test_courses_scope_leaves_an_unselected_classs_pending_notebook_untouched(
+    git_repo: Path, make_pdf
+):
+    bio, chem = _two_classes_digested(git_repo, make_pdf)
+    _owe_notebook(chem, "# Chemistry notebook as it was\n")
+    make_pdf(bio / "b.pdf", pages=1)
+    chem_manifest_before = (chem / "arbor-course.json").read_text()
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo,
+        "m",
+        PromptMarkedFake(GOOD_MD),
+        em,
+        _settings(),
+        courses=["Biology"],
+        commit=False,
+    )
+
+    assert res.processed == 1
+    assert (chem / "course.md").read_text() == "# Chemistry notebook as it was\n"
+    assert (chem / "arbor-course.json").read_text() == chem_manifest_before
+    assert CourseManifest.load(chem).synthesis_pending() is True
+    paths = next(e for e in parse_lines(buf.getvalue()) if e["type"] == "commit_paths")["paths"]
+    assert paths and all(p.startswith("Biology/") or p == ".gitignore" for p in paths)
+    assert not any(p.startswith("Chemistry/") for p in paths)
+
+
+def test_without_courses_a_run_still_rebuilds_every_owed_notebook(git_repo: Path, make_pdf):
+    _, chem = _two_classes_digested(git_repo, make_pdf)
+    _owe_notebook(chem)
+
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings()
+    )
+
+    assert CourseManifest.load(chem).synthesis_pending() is False
+    assert (chem / "course.md").read_text() != "# Old notebook\n"
+
+
+def test_courses_with_no_selections_digest_every_pending_source_in_those_classes_only(
+    git_repo: Path, make_pdf
+):
+    bio, chem = git_repo / "Biology", git_repo / "Chemistry"
+    bio.mkdir()
+    chem.mkdir()
+    make_pdf(bio / "a.pdf", pages=1)
+    make_pdf(bio / "b.pdf", pages=1)
+    make_pdf(chem / "c.pdf", pages=1)
+
+    res = run_update(
+        git_repo,
+        "m",
+        PromptMarkedFake(GOOD_MD),
+        EventEmitter(io.StringIO()),
+        _settings(),
+        selections={},
+        courses=["Biology"],
+    )
+
+    assert res.processed == 2
+    assert len(list((bio / "digests").glob("*.md"))) == 2
+    assert not (chem / "digests").exists()
+    assert [p.path for p in build_plan(git_repo, _settings()).pending] == ["Chemistry/c.pdf"]
+
+
+def test_courses_scope_rebuilds_an_owed_notebook_with_no_files(git_repo: Path, make_pdf):
+    bio, chem = _two_classes_digested(git_repo, make_pdf)
+    _owe_notebook(bio)
+    _owe_notebook(chem, "# Chemistry notebook as it was\n")
+
+    res = run_update(
+        git_repo,
+        "m",
+        PromptMarkedFake(GOOD_MD),
+        EventEmitter(io.StringIO()),
+        _settings(),
+        selections={},
+        courses=["Biology"],
+    )
+
+    assert res.processed == 0
+    assert CourseManifest.load(bio).synthesis_pending() is False
+    assert (chem / "course.md").read_text() == "# Chemistry notebook as it was\n"
+
+
+def test_already_digested_selection_is_skipped_and_ends_nothing_to_process(
+    git_repo: Path, make_pdf
+):
+    _two_classes_digested(git_repo, make_pdf)
+    head = subprocess.check_output(["git", "-C", str(git_repo), "rev-parse", "HEAD"], text=True)
+    em, buf = _emitter()
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(
+        git_repo,
+        "m",
+        prov,
+        em,
+        _settings(),
+        selections={"Biology/a.pdf": None},
+        courses=["Biology"],
+    )
+
+    events = parse_lines(buf.getvalue())
+    types = [e["type"] for e in events]
+    assert res.processed == 0 and res.failed == 0
+    skipped = next(e for e in events if e["type"] == "skipped_already_digested")
+    assert skipped["paths"] == ["Biology/a.pdf"]
+    assert "nothing_to_process" in types
+    assert "error" not in types
+    assert prov.calls == []
+    assert subprocess.check_output(
+        ["git", "-C", str(git_repo), "rev-parse", "HEAD"], text=True
+    ) == head
+
+
+def test_selection_mixing_digested_and_pending_files_digests_only_the_pending_one(
+    git_repo: Path, make_pdf
+):
+    bio, _ = _two_classes_digested(git_repo, make_pdf)
+    make_pdf(bio / "b.pdf", pages=1)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo,
+        "m",
+        PromptMarkedFake(GOOD_MD),
+        em,
+        _settings(),
+        selections={"Biology/a.pdf": None, "Biology/b.pdf": None},
+        courses=["Biology"],
+    )
+
+    events = parse_lines(buf.getvalue())
+    assert res.processed == 1
+    assert next(e for e in events if e["type"] == "skipped_already_digested")["paths"] == [
+        "Biology/a.pdf"
+    ]
+    assert "nothing_to_process" not in [e["type"] for e in events]
+    assert [r["source_path"] for r in _manifest(bio)["records"]].count("Biology/b.pdf") == 1
+
+
+def test_a_selected_file_that_is_neither_pending_nor_digested_still_fails(
+    git_repo: Path, make_pdf
+):
+    _two_classes_digested(git_repo, make_pdf)
+    em, buf = _emitter()
+
+    run_update(
+        git_repo,
+        "m",
+        PromptMarkedFake(GOOD_MD),
+        em,
+        _settings(),
+        selections={"Biology/a.pdf": None, "Biology/ghost.pdf": None},
+        courses=["Biology"],
+    )
+
+    errors = [e for e in parse_lines(buf.getvalue()) if e["type"] == "error"]
+    assert errors and "Unknown source(s) in selection: Biology/ghost.pdf" in errors[0]["message"]
+
+
+def test_update_no_commit_writes_no_gitignore_and_no_index(git_repo: Path, make_pdf):
+    bio = git_repo / "Biology"
+    bio.mkdir()
+    make_pdf(bio / "a.pdf", pages=1)
+    gitignore_before = (git_repo / ".gitignore").read_text()
+
+    run_update(
+        git_repo,
+        "m",
+        PromptMarkedFake(GOOD_MD),
+        EventEmitter(io.StringIO()),
+        _settings(),
+        commit=False,
+    )
+
+    assert (git_repo / ".gitignore").read_text() == gitignore_before
+    assert not (git_repo / ".arbor" / "arbor.db").exists()
+
+
+def test_index_failure_after_a_good_commit_is_a_warning(git_repo: Path, make_pdf, monkeypatch):
+    bio = git_repo / "Biology"
+    bio.mkdir()
+    make_pdf(bio / "a.pdf", pages=1)
+
+    def boom(root, courses):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr("arbor_worker.indexer.index_courses", boom)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings())
+
+    events = parse_lines(buf.getvalue())
+    assert res.commit is not None and res.processed == 1
+    assert "committed" in [e["type"] for e in events]
+    warning = next(e for e in events if e["type"] == "warning" and e.get("code") == "index_failed")
+    assert "database is locked" in warning["message"]
+    assert not any(e["type"] == "error" for e in events)
+
+
+# ---- QA F10: a queued job skips a page range an earlier job already digested (plan Q22) ----
+
+
+def _digest_range_of_a_two_page_pdf(git_repo: Path, make_pdf) -> tuple[Path, dict]:
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=2)
+    selection = {"Biology/a.pdf": [PageRange(1, 1)]}
+    first = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections=selection, courses=["Biology"],
+    )
+    assert first.processed == 1
+    return course, selection
+
+
+def test_a_queued_selection_of_a_range_an_earlier_job_just_digested_is_skipped(
+    git_repo: Path, make_pdf
+):
+    course, selection = _digest_range_of_a_two_page_pdf(git_repo, make_pdf)
+    digests_before = {p.name: p.read_bytes() for p in (course / "digests").glob("*.md")}
+    manifest_before = (course / "arbor-course.json").read_bytes()
+    em, buf = _emitter()
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections=selection, courses=["Biology"]
+    )
+
+    events = parse_lines(buf.getvalue())
+    types = [e["type"] for e in events]
+    assert res.processed == 0 and res.failed == 0
+    assert next(e for e in events if e["type"] == "skipped_already_digested")["paths"] == [
+        "Biology/a.pdf"
+    ]
+    assert "nothing_to_process" in types and "error" not in types
+    assert prov.calls == []
+    assert {p.name: p.read_bytes() for p in (course / "digests").glob("*.md")} == digests_before
+    assert (course / "arbor-course.json").read_bytes() == manifest_before
+
+
+def test_a_selection_reaching_a_page_no_job_digested_is_not_skipped(git_repo: Path, make_pdf):
+    _digest_range_of_a_two_page_pdf(git_repo, make_pdf)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 2)]}, courses=["Biology"],
+    )
+
+    types = _event_types(buf)
+    assert res.processed == 1
+    assert "skipped_already_digested" not in types and "nothing_to_process" not in types
+
+
+def test_a_selection_of_pages_digested_from_an_older_file_still_regenerates(
+    git_repo: Path, make_pdf
+):
+    course, selection = _digest_range_of_a_two_page_pdf(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=3)  # the file changed since page 1 was digested
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
+        selections=selection, courses=["Biology"],
+    )
+
+    starts = [
+        e for e in parse_lines(buf.getvalue())
+        if e["type"] == "stage" and e.get("stage") == "generate" and e.get("status") == "start"
+    ]
+    assert res.processed == 1
+    assert [e["action"] for e in starts] == ["regenerate"]
+    assert "skipped_already_digested" not in _event_types(buf)
+
+
+def test_an_invalid_range_is_rejected_not_skipped_as_already_digested(git_repo: Path, make_pdf):
+    _digest_range_of_a_two_page_pdf(git_repo, make_pdf)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
+        selections={"Biology/a.pdf": [PageRange(2, 1)]}, courses=["Biology"],
+    )
+
+    events = parse_lines(buf.getvalue())
+    assert res.processed == 0
+    assert "skipped_already_digested" not in [e["type"] for e in events]
+    assert "out of range" in next(e for e in events if e["type"] == "error")["message"]

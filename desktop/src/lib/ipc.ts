@@ -17,11 +17,20 @@ export type StudyJobScope = {
   fromText?: string;
 };
 
+/** One library's sync state, as `sync_states` answers it and `arbor://sync-state` announces it. */
+export type SyncStateRow = {
+  root: string;
+  state: "idle" | "queued" | "syncing" | "conflict";
+  /** Jobs running in the library. */
+  running: number;
+};
+
 /** IPC commands the 0.6 UI may invoke (0.5.2 inventory; `list_providers` excluded). */
 export type Command =
   | "append_card"
   | "append_chat_thread_lines"
-  | "cancel_update"
+  | "cancel_all_jobs"
+  | "cancel_job"
   | "check_auth"
   | "create_chat_thread"
   | "delete_all_chat_threads"
@@ -80,12 +89,14 @@ export type Command =
   | "study_plan_toggle"
   | "study_progress"
   | "study_today"
+  | "sync_abort"
   | "sync_continue"
   | "sync_now"
   | "sync_resolve"
   | "sync_set_remote"
   | "sync_set_shared"
   | "sync_show"
+  | "sync_states"
   | "test_worker_connection"
   | "usage_summary"
   | "write_reading_state";

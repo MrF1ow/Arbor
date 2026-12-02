@@ -7,7 +7,7 @@ import { clearTauriMocks } from "~/test/mock-ipc";
 
 import { UpdateReviewDialog } from "~/components/app/update-review-dialog";
 import { twMerge as twMergeExtended } from "~/lib/tailwind-merge-config";
-import { fixturePendingSources, fixtureSettings } from "~/test/fixtures/data";
+import { FIXTURE_ROOT_FALL, fixturePendingSources, fixtureSettings } from "~/test/fixtures/data";
 import { renderAppAtRoute, renderWithProviders } from "~/test/render";
 import { useSyncUiStore } from "~/stores/sync-ui-store";
 import { useUiStore } from "~/stores/ui-store";
@@ -184,9 +184,9 @@ describe("tailwind-merge render audit", { timeout: 120_000 }, () => {
         });
       }
       if (route === "/settings/sync") {
-        useSyncUiStore.setState({ syncConflictOpen: true });
+        useSyncUiStore.getState().openSyncConflict(FIXTURE_ROOT_FALL);
         await screen.findByTestId("sync-conflict-dialog");
-        useSyncUiStore.setState({ syncConflictOpen: false });
+        useSyncUiStore.getState().closeSyncConflict();
       }
       if (route.endsWith("/overview")) {
         await waitForOverview();

@@ -71,6 +71,8 @@ export function QuizView({
     jobDisabled,
     launchStudyJob,
   } = useStudyJobLauncher(activeRoot, {
+    skill: "quiz",
+    course,
     mutateAsync: startJob.mutateAsync,
     isPending: startJob.isPending,
     startedMessage: (jobId) => `Quiz job ${jobId} started.`,

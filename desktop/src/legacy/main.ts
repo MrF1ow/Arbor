@@ -4,6 +4,7 @@ import {
   confirm as tauriConfirm,
   open as tauriOpen,
 } from "@tauri-apps/plugin-dialog";
+import { isSyncDeferred, syncDeferredText } from "../domain/sync";
 import { hasTauriInvoke, TAURI_UNAVAILABLE } from "../domain/tauri";
 import {
   advanceAfterGrade,
@@ -92,6 +93,7 @@ import type {
   KnowledgeSettings,
   SyncConflictFile,
   SyncConflictSession,
+  SyncNowResult,
   SyncShowResult,
   SyncWorkerResult,
   Mode,
@@ -365,6 +367,8 @@ const searchResultsEl = $("search-results");
 let knowledgeRoot: string | null = null;
 let knowledgeRoots: KnowledgeRootEntry[] = [];
 let workers: SshWorker[] = [];
+/** Jobs that run at once (1-6); kept from the loaded settings so a save never resets it. */
+let maxRunningJobs: number | undefined;
 let editingWorkerId: string | null = null;
 let providerId = "codex";
 let settingsProviderId = "codex";
@@ -2625,7 +2629,12 @@ async function runSyncNow() {
   if (!knowledgeRoot) return;
   syncStatusEl.textContent = "";
   try {
-    const result = await invoke<SyncWorkerResult>("sync_now", { root: knowledgeRoot });
+    const result = await invoke<SyncNowResult>("sync_now", { root: knowledgeRoot });
+    if (isSyncDeferred(result)) {
+      // The library's jobs are still running: the sync runs when they end.
+      syncStatusEl.textContent = syncDeferredText(result.running);
+      return;
+    }
     if (!result.ok && result.action === "conflict") {
       const first = result.files?.[0];
       await openSyncConflictDialog(first);
@@ -2684,14 +2693,24 @@ async function startUpdateWithSelections(
   cancelBtn.disabled = false;
   openInspector();
   try {
-    activeUpdateJobId = await invoke<string>("start_update", {
+    // One job per class; this old screen follows the last one it started.
+    const jobIds = await invoke<string[]>("start_update", {
       root: knowledgeRoot,
       model: modelSel.value,
       provider: providerId,
       selections,
       trigger,
     });
-    logLine(`Job ${activeUpdateJobId} started.`);
+    activeUpdateJobId = jobIds.length > 0 ? jobIds[jobIds.length - 1]! : null;
+    for (const jobId of jobIds) {
+      logLine(`Job ${jobId} started.`);
+    }
+    if (jobIds.length === 0) {
+      logLine("Every class in this Update is already queued; new files will be included.");
+      updateBtn.disabled = false;
+      cancelBtn.disabled = true;
+      refreshUpdateEnabled();
+    }
   } catch (e) {
     logLine(`Update failed to start: ${e}`);
     reviewEl.hidden = false;
@@ -3009,6 +3028,7 @@ async function loadSettings() {
   applyTheme();
   knowledgeRoots = Array.isArray(s.knowledge_roots) ? [...s.knowledge_roots] : [];
   workers = Array.isArray(s.workers) ? [...s.workers] : [];
+  maxRunningJobs = typeof s.max_running_jobs === "number" ? s.max_running_jobs : undefined;
   const activePath = s.active_root ?? s.knowledge_root;
   if (activePath) {
     knowledgeRoot = activePath;
@@ -3056,6 +3076,7 @@ async function persist() {
       skill_grants: skillGrants,
       provider_overrides: providerOverrides,
       workers,
+      ...(maxRunningJobs === undefined ? {} : { max_running_jobs: maxRunningJobs }),
     } satisfies Settings,
   });
 }
@@ -4099,7 +4120,7 @@ cancelReviewBtn.addEventListener("click", () => {
 });
 
 cancelBtn.addEventListener("click", async () => {
-  await invoke("cancel_update");
+  await invoke("cancel_all_jobs");
   logLine("Cancel requested; stopping after the current range or action.");
 });
 

@@ -46,8 +46,22 @@ pub fn open(knowledge_root: &Path) -> Result<Connection, String> {
     }
     let path = db_path(knowledge_root);
     let conn = Connection::open(&path).map_err(|e| e.to_string())?;
+    enable_wal(&conn);
     init_schema(&conn)?;
     Ok(conn)
+}
+
+/// Several jobs write rows and Python indexes into this file at the same time: WAL
+/// lets readers and a writer overlap instead of failing with "database is locked".
+/// rusqlite already waits up to 5000 ms on a busy database. The mode is stored in the
+/// file, so every later connection (Python's too) opens in WAL. A filesystem that
+/// cannot do WAL keeps the old mode; that is logged, not an error.
+fn enable_wal(conn: &Connection) {
+    match conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get::<_, String>(0)) {
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
+        Ok(mode) => eprintln!("could not enable WAL for the job database (journal mode {mode})"),
+        Err(error) => eprintln!("could not enable WAL for the job database: {error}"),
+    }
 }
 
 fn init_schema(conn: &Connection) -> Result<(), String> {
@@ -154,6 +168,53 @@ mod tests {
         assert!(root.is_file());
         assert_eq!(std::fs::read(&root).unwrap(), b"not a folder");
         let _ = std::fs::remove_file(&root);
+    }
+
+    #[test]
+    fn open_puts_the_database_in_wal_mode_and_keeps_it_for_later_connections() {
+        let root = std::env::temp_dir().join(format!("arbor-db-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let conn = open(&root).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        // WAL is a property of the file, so a plain connection (like Python's) sees it too.
+        let plain = Connection::open(db_path(&root)).unwrap();
+        let mode: String = plain
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_connections_write_while_one_holds_a_read_open() {
+        let root = std::env::temp_dir().join(format!("arbor-db-readwrite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let reader = open(&root).unwrap();
+        let writer = open(&root).unwrap();
+        let insert = |id: &str| {
+            writer
+                .execute(
+                    "INSERT INTO jobs (id, knowledge_root, status, trigger_kind, started_at)
+                     VALUES (?1, '/k', 'queued', 'manual', '1')",
+                    [id],
+                )
+                .map(|_| ())
+        };
+        insert("j0").unwrap();
+        // A read that has started holds a shared lock, which would make a
+        // rollback-journal writer wait out the busy timeout and fail to commit.
+        let mut stmt = reader.prepare("SELECT id FROM jobs").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        assert!(rows.next().unwrap().is_some());
+        let started = std::time::Instant::now();
+        insert("j1").unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

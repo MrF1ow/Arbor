@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { courseDisplayName } from "~/domain/course";
+import { courseDisplayName, libraryNameForRoot } from "~/domain/course";
 
 describe("courseDisplayName", () => {
   it("capitalises each hyphen part of a slug", () => {
@@ -23,5 +23,26 @@ describe("courseDisplayName", () => {
     expect(courseDisplayName("intro_to_ai")).toBe("Intro To Ai");
     expect(courseDisplayName("biology")).toBe("Biology");
     expect(courseDisplayName("pre-med")).toBe("Pre Med");
+  });
+});
+
+describe("libraryNameForRoot", () => {
+  const roots = [
+    { path: "/k/fall", name: "Fall", kind: "personal" as const },
+    { path: "/a/notes", name: "Notes", kind: "personal" as const },
+    { path: "/b/notes", name: "Notes", kind: "personal" as const },
+  ];
+
+  it("names a listed library by its name", () => {
+    expect(libraryNameForRoot("/k/fall", roots)).toBe("Fall");
+  });
+
+  it("tells same-named libraries apart by their parent folder", () => {
+    expect(libraryNameForRoot("/a/notes", roots)).toBe("Notes (a)");
+    expect(libraryNameForRoot("/b/notes", roots)).toBe("Notes (b)");
+  });
+
+  it("falls back to the folder name for a library that is not listed", () => {
+    expect(libraryNameForRoot("/elsewhere/Study Group/", roots)).toBe("Study Group");
   });
 });

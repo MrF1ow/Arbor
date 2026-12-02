@@ -28,3 +28,14 @@ def test_index_course_after_write(tmp_path: Path):
     (digests / "2026-08-20.md").write_text("# Bonds\n\nIonic and covalent.\n")
     count = index_course(tmp_path, "Chem")
     assert count == 1
+
+
+def test_open_db_uses_wal_and_a_busy_timeout(tmp_path: Path):
+    from arbor_worker.indexer import open_db
+
+    conn = open_db(tmp_path)
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    finally:
+        conn.close()

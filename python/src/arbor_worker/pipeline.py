@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arbor_worker.alignment import PageRange
-from arbor_worker.cache import CacheDir, ensure_gitignored
+from arbor_worker.cache import CacheDir, LockCancelled, ensure_gitignored
 from arbor_worker.chunk_generate import ChunkCancelled, chunked_generate
 from arbor_worker.course_manifest import CourseManifest, DigestRecord, SourceFingerprintState
 from arbor_worker.course_synthesis import build_course_index, build_course_toc, synthesize_course
@@ -20,7 +20,13 @@ from arbor_worker.hashing import hash_file
 from arbor_worker.page_fingerprints import fingerprint_source
 from arbor_worker.page_markers import PAGE_MARKERS_VERSION
 from arbor_worker.page_markers import PageRange as MarkerPageRange
-from arbor_worker.planning import SelectedSource, apply_selections, build_plan
+from arbor_worker.planning import (
+    SelectedSource,
+    apply_selections,
+    build_plan,
+    drop_already_digested,
+    scope_plan,
+)
 from arbor_worker.prepare import prepare_source, PrepareResult
 from arbor_worker.provider.base import CliProvider
 from arbor_worker.provider.errors import ProviderCancelled, provider_failure_event_fields
@@ -167,15 +173,20 @@ def _digest_one_source(
 
     emitter.stage(course_dir=course_rel, source=sel.path, stage="prepare", status="start")
     source_hash = hash_file(abs_source)
-    prep: PrepareResult = prepare_source(
-        abs_source,
-        sel.source_type,
-        source_hash,
-        cache,
-        settings,
-        on_warning=lambda m: emitter.warning(course_dir=course_rel, message=m),
-        force_images=_needs_image_window(sel),
-    )
+    try:
+        prep: PrepareResult = prepare_source(
+            abs_source,
+            sel.source_type,
+            source_hash,
+            cache,
+            settings,
+            on_warning=lambda m: emitter.warning(course_dir=course_rel, message=m),
+            force_images=_needs_image_window(sel),
+            cancel_check=cancel_check,
+        )
+    except LockCancelled as exc:
+        # Cancelled while waiting behind another job on the same file: nothing written.
+        raise _Cancelled() from exc
     emitter.stage(
         course_dir=course_rel, source=sel.path, stage="prepare",
         status="ok", detail=prep.processing_path,
@@ -303,15 +314,32 @@ def run_update(
     settings: WorkerSettings,
     *,
     selections: dict[str, list[PageRange] | None] | None = None,
+    courses: list[str] | None = None,
     cancel_file: Path | None = None,
     commit: bool = True,
 ) -> RunResult:
+    """Digest pending sources.
+
+    ``courses`` limits the run to those classes: only their sources are
+    considered and only their owed notebooks are rebuilt, so concurrent jobs on
+    different classes never touch each other's files. With ``courses`` and no
+    ``selections`` every pending source in those classes is digested. Without
+    ``courses`` the whole library is in scope, as before.
+    """
     root = Path(root)
     emitter.run_started(root=str(root), model_id=model_id, provider=provider.name)
 
     plan = build_plan(root, settings)
+    if courses:
+        plan = scope_plan(plan, courses)
+    requested = dict(selections or {})
+    remaining, already_digested = drop_already_digested(plan, requested)
+    if already_digested:
+        emitter.emit("skipped_already_digested", paths=already_digested)
     try:
-        selected = apply_selections(plan, selections or {})
+        # Every requested file already digested: nothing was asked for that still
+        # needs doing, which is not the same as "no selection" (= everything).
+        selected = [] if requested and not remaining else apply_selections(plan, remaining)
     except PlanError as e:
         emitter.error(message=str(e))
         emitter.run_done(processed=0, failed=0, skipped=0)
@@ -319,7 +347,7 @@ def run_update(
 
     selected = [sel for sel in selected if sel.ranges]
     if not selected and not plan.synthesis_pending:
-        emitter.nothing_to_process()
+        emitter.nothing_to_process(already_digested=already_digested)
         emitter.run_done(processed=0, failed=0, skipped=0)
         return RunResult(0, 0, 0, None, [])
 
@@ -531,31 +559,41 @@ def run_update(
 
     commit_rev: str | None = None
     if commit_paths:
-        from arbor_worker.sync import derived_gitignore_extras
-
-        ensure_gitignored(
-            root,
-            settings.cache_dir_name,
-            derived_gitignore_extras(settings.cache_dir_name),
-        )
         if commit:
+            from arbor_worker.gitstate import repo_lock
+            from arbor_worker.sync import derived_gitignore_extras, maybe_sync_after_commit
+
+            with repo_lock(root):
+                ensure_gitignored(
+                    root,
+                    settings.cache_dir_name,
+                    derived_gitignore_extras(settings.cache_dir_name),
+                )
             commit_paths.append(Path(".gitignore"))
             message = "digest: " + ", ".join(done_courses)
             try:
                 commit_rev = commit_and_note(root, commit_paths, message, emitter)
                 emitter.committed(commit=commit_rev, courses=done_courses)
-                from arbor_worker.sync import maybe_sync_after_commit
-
                 maybe_sync_after_commit(root, emitter)
-                if done_courses:
-                    from arbor_worker.indexer import index_courses
-
-                    index_courses(root, done_courses)
             except GitStateError as e:
                 emitter.error(message=str(e))
                 emitter.run_done(processed=processed, failed=failed, skipped=skipped)
                 return RunResult(processed, failed, skipped, None, outcomes)
+            if done_courses:
+                # The search index is derived data: after a good commit a failure
+                # here is a warning, not a failed run.
+                try:
+                    from arbor_worker.indexer import index_courses
+
+                    index_courses(root, done_courses)
+                except Exception as e:
+                    emitter.warning(
+                        code="index_failed",
+                        message=f"Search index not updated: {e}",
+                    )
         else:
+            # Rust commits what this run wrote (`commit-written`), which also
+            # writes .gitignore and the index; this run touches neither.
             rel_paths = [p.as_posix() for p in commit_paths]
             emitter.emit("commit_paths", paths=rel_paths)
 

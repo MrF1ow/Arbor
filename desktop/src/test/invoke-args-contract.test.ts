@@ -19,6 +19,16 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
+function rustSourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      return rustSourceFiles(path);
+    }
+    return entry.name.endsWith(".rs") ? [path] : [];
+  });
+}
+
 type Payload = { file: string; command: string; keys: string[] };
 
 /** Every `invoke("cmd", { ...literal payload })` call: the command and the payload's top-level keys. */
@@ -51,6 +61,52 @@ describe("invoke payload keys", () => {
   it("finds a snake_case key in a literal payload (the scanner works)", () => {
     const found = invokePayloads("x.ts", `invoke("set_course_meta", { root, exam_date: d, examDate: d });`);
     expect(found).toEqual([{ file: "x.ts", command: "set_course_meta", keys: ["root", "exam_date", "examDate"] }]);
+  });
+
+  it("sends the job id as jobId to cancel_job, never job_id", () => {
+    const payloads = sourceFiles("src").flatMap((file) => invokePayloads(file, readFileSync(file, "utf8")));
+    const cancelJob = payloads.filter((p) => p.command === "cancel_job");
+    expect(cancelJob.length).toBeGreaterThan(0);
+    expect(cancelJob.map((p) => p.keys)).toEqual(cancelJob.map(() => ["jobId"]));
+  });
+
+  it("types start_update as one job id per class (string[]), never a single id", () => {
+    const call = /invoke(?:<([^>]*)>)?\(\s*"start_update"/g;
+    const calls = sourceFiles("src").flatMap((file) =>
+      [...readFileSync(file, "utf8").matchAll(call)].map((match) => ({ file, type: match[1] ?? "untyped" })),
+    );
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.filter((c) => c.type !== "string[]")).toEqual([]);
+  });
+
+  it("lists every job command in the IPC command type and answers it in the mock handlers", () => {
+    const ipc = readFileSync("src/lib/ipc.ts", "utf8");
+    const mock = readFileSync("src/test/mock-handlers.ts", "utf8");
+    for (const command of [
+      "start_update",
+      "start_study_job",
+      "cancel_job",
+      "cancel_all_jobs",
+      "sync_now",
+      "sync_continue",
+      "sync_abort",
+      "sync_states",
+    ]) {
+      expect(ipc, `${command} missing from the Command type`).toContain(`| "${command}"`);
+      expect(mock, `${command} has no mock handler`).toContain(`case "${command}":`);
+    }
+  });
+
+  it("no source file in the app or the backend still names the old single-job cancel command", () => {
+    // The name is built here so this file does not carry it either.
+    const old = ["cancel", "update"].join("_");
+    const hits = [
+      ...sourceFiles("src"),
+      ...rustSourceFiles("src-tauri/src"),
+      "src/lib/ipc.ts",
+      "src/test/mock-handlers.ts",
+    ].filter((file) => readFileSync(file, "utf8").includes(old));
+    expect(hits).toEqual([]);
   });
 
   it("sends only camelCase keys: Tauri v2 maps command args by camelCase, a snake_case key reaches Rust as None", () => {

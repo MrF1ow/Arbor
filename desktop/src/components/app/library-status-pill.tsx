@@ -2,9 +2,14 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { ChevronDown } from "lucide-react";
 import { toast } from "sonner";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
-import { libraryStatus, type LibraryStatusVariant } from "~/components/app/library-status";
+import {
+  libraryStatus,
+  livePillJobLabel,
+  type LibraryStatusVariant,
+  type PillJob,
+} from "~/components/app/library-status";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -13,6 +18,7 @@ import {
   DropdownMenuTrigger,
 } from "~/components/ui/dropdown-menu";
 import { courseDisplayName, workspaceRootLabel } from "~/domain/course";
+import { jobsStartedLines } from "~/domain/jobs";
 import { VIEWER_WRITE_REASON, viewerBlocksWrite } from "~/domain/library-role";
 import { PROVIDER_FALLBACK, providerBadge, signedOutJobMessage } from "~/domain/provider";
 import { canUseDesktopIpc } from "~/domain/tauri";
@@ -27,7 +33,8 @@ import { usePendingActiveRootSwitch } from "~/lib/queries/active-root";
 import { useAuth } from "~/lib/queries/auth";
 import { useEffectiveProvider } from "~/lib/queries/effective-provider";
 import {
-  useCancelUpdateMutation,
+  useCancelAllJobsMutation,
+  useCancelJobMutation,
   useJobs,
   usePlanUpdateMutation,
   useStartCitationJobMutation,
@@ -39,7 +46,8 @@ import { useProviderUsage } from "~/lib/queries/provider-usage";
 import { useSettings } from "~/lib/queries/settings";
 import { isMacPlatform, modKeyLabel, modShortcut } from "~/lib/shortcuts";
 import { cn } from "~/lib/utils";
-import { useJobStore } from "~/stores/job-store";
+import { liveJobs, standingFailure, useJobStore } from "~/stores/job-store";
+import { conflictedRoots, useSyncUiStore } from "~/stores/sync-ui-store";
 import { useUiStore } from "~/stores/ui-store";
 import { useUpdatePlanStore } from "~/stores/update-plan-store";
 import type { UpdatePlan } from "~/domain/types";
@@ -145,20 +153,21 @@ export function LibraryStatusPill() {
   const [open, setOpen] = useState(false);
   const nowMs = useNow();
 
-  const jobStatus = useJobStore((s) => s.status);
-  const step = useJobStore((s) => s.step);
-  const label = useJobStore((s) => s.label);
-  const progress = useJobStore((s) => s.progress);
-  const jobRoot = useJobStore((s) => s.root);
-  const activeUpdateJobId = useJobStore((s) => s.activeUpdateJobId);
+  const jobsById = useJobStore((s) => s.jobs);
+  const live = useMemo(() => liveJobs({ jobs: jobsById }) as PillJob[], [jobsById]);
   const lastFinishedJobId = useJobStore((s) => s.lastFinishedJobId);
+  const lastFinishedStatus = useJobStore((s) => s.lastFinishedStatus);
+  const lastFinishedRoot = useJobStore((s) => s.lastFinishedRoot);
+  const syncStates = useSyncUiStore((s) => s.syncStates);
+  const conflicted = useMemo(() => conflictedRoots({ syncStates }), [syncStates]);
   const unread = useJobStore((s) => s.unread);
   const appendLog = useJobStore((s) => s.append);
   const toggleLog = useUiStore((s) => s.toggleLog);
 
   const jobs = useJobs(activeRoot);
   const planUpdate = usePlanUpdateMutation(activeRoot);
-  const cancelUpdate = useCancelUpdateMutation();
+  const cancelJob = useCancelJobMutation();
+  const cancelAllJobs = useCancelAllJobsMutation();
   const startCitations = useStartCitationJobMutation(activeRoot);
   const startUpdate = useStartUpdateMutation(activeRoot);
   const pendingFiles = useQuery({
@@ -169,27 +178,47 @@ export function LibraryStatusPill() {
     queryFn: () => invoke<UpdatePlan>("plan_update", { root: activeRoot! }),
   });
 
-  const jobEntry = jobRoot && jobRoot !== activeRoot ? roots.find((r) => r.path === jobRoot) : undefined;
+  // A job's library is named when it is not the one on screen (Q24).
+  const libraryNameOf = (root: string | null): string | null => {
+    const entry = root && root !== activeRoot ? roots.find((r) => r.path === root) : undefined;
+    return entry ? workspaceRootLabel(entry, roots) : null;
+  };
   const latest = jobs.data?.[0] ?? null;
   const lastFinished = lastFinishedJobId ? (jobs.data?.find((j) => j.id === lastFinishedJobId) ?? null) : null;
-  // The store forgets which library a finished job ran in, but the active library's job list
-  // knows its own: a finished job that list (once fresh) lacks was run by another library.
-  const finishedElsewhere =
-    lastFinishedJobId !== null &&
-    jobs.isSuccess &&
-    !jobs.isFetching &&
-    !jobs.data.some((j) => j.id === lastFinishedJobId);
+  // A finished job knows its library; when it did not say, the active library's job list does:
+  // a finished job that list (once fresh) lacks was run by another library.
+  const finishedElsewhere = lastFinishedRoot
+    ? lastFinishedRoot !== activeRoot
+    : lastFinishedJobId !== null &&
+      jobs.isSuccess &&
+      !jobs.isFetching &&
+      !jobs.data.some((j) => j.id === lastFinishedJobId);
+  const failedEntry = activeRoot ? standingFailure({ jobs: jobsById }, activeRoot) : undefined;
+  const standing = failedEntry
+    ? {
+        id: failedEntry.id,
+        kind: failedEntry.kind,
+        skill: jobs.data?.find((j) => j.id === failedEntry.id)?.skill ?? null,
+      }
+    : null;
   const status = libraryStatus({
     desktop: desktopIpc,
     hasRoot: Boolean(activeRoot),
-    jobStatus,
-    step,
-    label,
-    progress,
-    jobLibrary: jobEntry ? workspaceRootLabel(jobEntry, roots) : null,
+    liveJobs: live,
+    libraryNameOf,
+    conflictedRoots: conflicted,
+    lastFinishedStatus,
     lastFinishedJobId,
     finishedElsewhere,
     lastFinishedJob: lastFinished ? { skill: lastFinished.skill } : null,
+    standingFailure: standing,
+    recentJobs: jobs.data?.map((j) => ({
+      id: j.id,
+      status: j.status,
+      started_at: j.started_at,
+      finished_at: j.finished_at,
+      skill: j.skill,
+    })),
     latestJob: latest
       ? {
           id: latest.id,
@@ -223,13 +252,16 @@ export function LibraryStatusPill() {
             appendLog("Select a model in Settings.");
             return;
           }
-          const jobId = await startUpdate.mutateAsync({
+          const jobIds = await startUpdate.mutateAsync({
             model: effective.modelId,
             provider: providerId,
             selections: [],
             trigger: "manual",
           });
-          appendLog(`Job ${jobId} started.`);
+          // One job per class: each one gets its own line.
+          for (const line of jobsStartedLines(jobIds)) {
+            appendLog(line);
+          }
           return;
         }
         appendLog("Nothing to process — everything is up to date.");
@@ -311,7 +343,7 @@ export function LibraryStatusPill() {
 
   const pending = pendingFiles.data?.pending.length ?? null;
   const writeDisabled = viewerBlocked || !activeRoot;
-  const canCancel = jobStatus === "running" && Boolean(activeUpdateJobId);
+  const onlyJob = live.length === 1 ? live[0]! : null;
 
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
@@ -332,10 +364,42 @@ export function LibraryStatusPill() {
           Update knowledge
           {pending ? <span className={HINT}>{pending === 1 ? "1 new file" : `${pending} new files`}</span> : null}
         </DropdownMenuItem>
-        {canCancel ? (
-          <DropdownMenuItem className={ITEM} onClick={() => void cancelUpdate.mutateAsync()}>
-            Cancel update
+        {onlyJob ? (
+          <DropdownMenuItem className={ITEM} onClick={() => void cancelJob.mutateAsync(onlyJob.id)}>
+            {onlyJob.kind === "update" ? "Cancel update" : "Cancel job"}
           </DropdownMenuItem>
+        ) : null}
+        {live.length > 1 ? (
+          <>
+            <DropdownMenuSeparator className="mx-0 my-1" />
+            <p className="px-2 py-1 text-micro text-muted-foreground" data-testid="pill-job-list-heading">
+              Jobs
+            </p>
+            {live.map((job) => {
+              const rowLabel = livePillJobLabel(
+                job,
+                job.root !== null && conflicted.includes(job.root),
+                libraryNameOf(job.root),
+              );
+              return (
+                <DropdownMenuItem
+                  key={job.id}
+                  className={ITEM}
+                  aria-label={`Cancel ${rowLabel}`}
+                  data-testid={`pill-job-${job.id}`}
+                  closeOnClick={false}
+                  onClick={() => void cancelJob.mutateAsync(job.id)}
+                >
+                  <span className="min-w-0 truncate">{rowLabel}</span>
+                  <span className={HINT}>Cancel</span>
+                </DropdownMenuItem>
+              );
+            })}
+            <DropdownMenuItem className={ITEM} onClick={() => void cancelAllJobs.mutateAsync()}>
+              Cancel all
+            </DropdownMenuItem>
+            <DropdownMenuSeparator className="mx-0 my-1" />
+          </>
         ) : null}
         <DropdownMenuItem
           className={ITEM}

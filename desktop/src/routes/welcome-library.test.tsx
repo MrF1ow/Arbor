@@ -19,7 +19,7 @@ import { clearMockIpcLog, getMockIpcCalls, getMockIpcLog } from "~/test/mock-han
 import { FIXTURE_ROOT_FALL } from "~/test/fixtures/data";
 import { installMockIpc } from "~/test/mock-ipc";
 import { renderAppAtRoute, renderWithProviders } from "~/test/render";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { useUiStore } from "~/stores/ui-store";
 import { useUpdatePlanStore } from "~/stores/update-plan-store";
 
@@ -53,15 +53,7 @@ describe("welcome and library flows (PR 6)", () => {
       logHeight: 200,
       lastCourse: null,
     });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     useUpdatePlanStore.setState({ pending: null, open: false, trigger: "manual" });
     vi.spyOn(window, "innerWidth", "get").mockReturnValue(1280);
   });
@@ -361,14 +353,7 @@ describe("update review dialog", () => {
       open: true,
       trigger: "manual",
     });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     useUiStore.setState({ logOpen: false });
   });
 
@@ -450,7 +435,7 @@ describe("update review dialog", () => {
             { path: fixturePendingSources[1].path, ranges: null },
             { path: fixturePendingSources[2].path, ranges: null },
           ]);
-          return "mock-job-from-review";
+          return ["mock-job-from-review", "mock-job-second-class"];
         },
       },
     });
@@ -459,6 +444,10 @@ describe("update review dialog", () => {
       expect(getMockIpcLog()).toContain("start_update");
       expect(useUpdatePlanStore.getState().open).toBe(false);
     });
+    // One log line per class job the Update started, not one joined line.
+    const lines = useJobStore.getState().lines;
+    expect(lines).toContain("Job mock-job-from-review started.");
+    expect(lines).toContain("Job mock-job-second-class started.");
   });
 
   it("start failure keeps the dialog open", async () => {

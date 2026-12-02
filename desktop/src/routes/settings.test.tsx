@@ -16,7 +16,7 @@ import {
   getMockIpcCalls,
   getMockIpcLog,
 } from "~/test/mock-handlers";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { useUiStore } from "~/stores/ui-store";
 import { renderAppAtRoute } from "~/test/render";
 
@@ -73,15 +73,7 @@ describe("settings", () => {
     localStorage.clear();
     useUiStore.persist.clearStorage();
     useUiStore.setState({ appearance: "system" });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     resetAuthRefreshForTests();
     resetEffectiveProviderApplyForTests();
     resetSaveSettingsChainForTests();

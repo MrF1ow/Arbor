@@ -11,9 +11,15 @@ from arbor_worker.alignment import PageRange
 from arbor_worker.auth import AuthResult, check_codex_auth
 from arbor_worker.cache import ensure_gitignored
 from arbor_worker.events import EventEmitter
-from arbor_worker.gitstate import GitStateError, commit_and_note, path_has_pending_changes
+from arbor_worker.gitstate import (
+    GitStateError,
+    clear_sync_owed,
+    commit_and_note,
+    path_has_pending_changes,
+    repo_lock,
+)
 from arbor_worker.provider.base import ProviderRequest
-from arbor_worker.provider.errors import provider_failure_event_fields
+from arbor_worker.provider.errors import ProviderCancelled, provider_failure_event_fields
 from arbor_worker.provider.fake import FakeProvider
 from arbor_worker.provider.registry import PROVIDERS, PROVIDER_ORDER, make_provider
 from arbor_worker.settings import default_settings, load_models, load_settings
@@ -189,6 +195,16 @@ def _resolve_llm_provider(
     return (provider, resolved_model), None
 
 
+def _load_courses(plan_path: str | None) -> list[str] | None:
+    """The classes a plan file limits the run to; None (or empty) means the whole library."""
+    if not plan_path:
+        return None
+    courses = json.loads(Path(plan_path).read_text()).get("courses")
+    if not courses:
+        return None
+    return [str(c) for c in courses]
+
+
 def _load_selections(plan_path: str | None) -> dict[str, list[PageRange] | None]:
     if not plan_path:
         return {}
@@ -248,6 +264,7 @@ def cmd_update(args) -> int:
             emitter,
             settings,
             selections=_load_selections(getattr(args, "plan", None)),
+            courses=_load_courses(getattr(args, "plan", None)),
             cancel_file=cancel_file,
             commit=not args.no_commit,
         )
@@ -272,6 +289,8 @@ def _validate_commit_written_path(root: Path, rel: str) -> Path:
 
 
 def cmd_commit_written(args) -> int:
+    from arbor_worker.sync import derived_gitignore_extras, maybe_sync_after_commit
+
     root = Path(args.root)
     emitter = EventEmitter(sys.stdout)
     try:
@@ -279,21 +298,40 @@ def cmd_commit_written(args) -> int:
     except ValueError as error:
         emitter.error(message=str(error))
         return 1
+    settings = load_settings(root)
     try:
-        commit_and_note(root, rel_paths, args.message, emitter)
+        # A --no-commit job writes no .gitignore: it is written and committed here,
+        # under the same lock as the commit, so concurrent jobs never race on it.
+        with repo_lock(root):
+            ensure_gitignored(
+                root,
+                settings.cache_dir_name,
+                derived_gitignore_extras(settings.cache_dir_name),
+            )
+            gitignore = Path(".gitignore")
+            if gitignore not in rel_paths:
+                rel_paths.append(gitignore)
+            commit_and_note(root, rel_paths, args.message, emitter)
     except GitStateError as error:
         emitter.error(message=str(error))
         return 1
-    from arbor_worker.sync import maybe_sync_after_commit
-
-    maybe_sync_after_commit(root, emitter)
+    if not getattr(args, "no_sync", False):
+        maybe_sync_after_commit(root, emitter)
     if args.index:
-        from arbor_worker.indexer import index_courses
-
-        courses = sorted({p.parts[0] for p in rel_paths if p.parts})
+        courses = sorted({p.parts[0] for p in rel_paths if p.parts and p.parts[0] != ".gitignore"})
         if courses:
-            index_courses(root, courses)
+            _index_courses_or_warn(root, courses, emitter)
     return 0
+
+
+def _index_courses_or_warn(root: Path, courses: list[str], emitter: EventEmitter) -> None:
+    """The search index is derived data: a failure after a good commit is a warning."""
+    from arbor_worker.indexer import index_courses
+
+    try:
+        index_courses(root, courses)
+    except Exception as error:
+        emitter.warning(code="index_failed", message=f"Search index not updated: {error}")
 
 
 def _file_bytes(path: Path) -> bytes | None:
@@ -601,11 +639,12 @@ def cmd_generate(args) -> int:
         write_manifest(manifest_path, manifest)
         from arbor_worker.sync import derived_gitignore_extras
 
-        ensure_gitignored(
-            root,
-            settings.cache_dir_name,
-            derived_gitignore_extras(settings.cache_dir_name),
-        )
+        with repo_lock(root):
+            ensure_gitignored(
+                root,
+                settings.cache_dir_name,
+                derived_gitignore_extras(settings.cache_dir_name),
+            )
         artifact_rel = artifact_path.relative_to(root)
         manifest_rel = manifest_path.relative_to(root)
         commit_rels = [manifest_rel, artifact_rel]
@@ -680,6 +719,13 @@ def cmd_generate(args) -> int:
         return code
     provider, model_id = resolved
 
+    # A study job's per-job cancel file (plan Q16): checked before each provider
+    # call and polled while one runs; a cancelled run writes nothing.
+    cancel_file = Path(args.cancel_file) if getattr(args, "cancel_file", None) else None
+
+    def cancel_requested() -> bool:
+        return cancel_file is not None and cancel_file.exists()
+
     emitter.skill_started(course=args.course, skill=skill.name)
 
     def emit_retry(attempt: int, error: Exception) -> None:
@@ -711,20 +757,24 @@ def cmd_generate(args) -> int:
                 digest_text=skill_input,
             )
 
-        artifacts = [
-            run_skill(
-                provider,
-                ProviderRequest(
-                    prompt=build_generate_prompt(skill_input),
-                    model_id=model_id,
-                    cwd=root,
-                    image_paths=image_paths,
-                ),
-                skill,
-                on_retry=emit_retry,
+        artifacts = []
+        for skill_input in skill_inputs:
+            if cancel_requested():
+                raise ProviderCancelled()
+            artifacts.append(
+                run_skill(
+                    provider,
+                    ProviderRequest(
+                        prompt=build_generate_prompt(skill_input),
+                        model_id=model_id,
+                        cwd=root,
+                        image_paths=image_paths,
+                        cancel_check=cancel_requested if cancel_file is not None else None,
+                    ),
+                    skill,
+                    on_retry=emit_retry,
+                )
             )
-            for skill_input in skill_inputs
-        ]
         if isinstance(skill, FlashcardsSkill):
             artifact = merge_decks(artifacts)
         elif isinstance(skill, QuizSkill):
@@ -758,6 +808,9 @@ def cmd_generate(args) -> int:
                     )
         else:
             artifact = artifacts[0]
+    except ProviderCancelled:
+        emitter.cancelled(course=args.course, skill=skill.name)
+        return 0
     except Exception as error:
         emitter.skill_failed(
             course=args.course,
@@ -894,11 +947,12 @@ def cmd_generate(args) -> int:
         write_manifest(manifest_path, manifest)
     from arbor_worker.sync import derived_gitignore_extras
 
-    ensure_gitignored(
-        root,
-        settings.cache_dir_name,
-        derived_gitignore_extras(settings.cache_dir_name),
-    )
+    with repo_lock(root):
+        ensure_gitignored(
+            root,
+            settings.cache_dir_name,
+            derived_gitignore_extras(settings.cache_dir_name),
+        )
 
     if scoped:
         commit_rels = list(written_rels)
@@ -1521,6 +1575,8 @@ def cmd_sync(args) -> int:
             )
         )
         return 0
+    if getattr(args, "if_enabled", False):
+        return _cmd_sync_if_enabled(root)
     try:
         report = sync_root(root)
     except GitSyncError as error:
@@ -1528,6 +1584,44 @@ def cmd_sync(args) -> int:
         return 1
     print(json.dumps(_sync_report_json(report)))
     return 2 if not report.ok and report.action == "conflict" else 0
+
+
+def _cmd_sync_if_enabled(root: Path) -> int:
+    """`sync --if-enabled`: the desktop's owed sync, with maybe_sync_after_commit's rules.
+
+    Off or no remote is a no-op success that also forgets a sync-owed marker an
+    earlier deferral left, since there is nothing to sync any more; a conflict emits
+    sync_conflict and exits 2; any other failure exits 1 (the desktop shows it as a
+    sync warning, not a job failure). It never defers for running jobs: the desktop
+    calls it once the library is idle.
+    """
+    from arbor_worker.sync import sync_after_commit
+
+    result = sync_after_commit(root, EventEmitter(sys.stdout), defer_while_jobs_run=False)
+    if result.status in ("off", "no_remote"):
+        clear_sync_owed(root)
+        print(json.dumps({"ok": True, "action": "skipped", "reason": result.status}))
+        return 0
+    if result.status == "conflict":
+        return 2
+    if result.status == "failed":
+        print(result.message, file=sys.stderr)
+        return 1
+    print(json.dumps(_sync_report_json(result.report)))
+    return 0
+
+
+def cmd_sync_abort(args) -> int:
+    from arbor_worker.sync import GitSyncError, abort_sync
+
+    root = Path(args.root)
+    try:
+        had_conflict = abort_sync(root)
+    except GitSyncError as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(json.dumps({"ok": True, "action": "aborted", "had_conflict": had_conflict}))
+    return 0
 
 
 def cmd_sync_resolve(args) -> int:

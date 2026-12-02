@@ -689,3 +689,384 @@ def test_viewer_sync_local_state_untracked_not_shown(tmp_path: Path, monkeypatch
     assert _run_git(viewer, "status", "--porcelain").stdout.strip() == ""
     ignore_after_sync = gi.read_text(encoding="utf-8") if gi.is_file() else ""
     assert ignore_after_sync == ignore_before_sync
+
+
+# --- parallel jobs: deferred sync, sync --if-enabled, sync-abort (plan P1) ---
+
+
+def _enable_sync_after_commit(root: Path, enabled: bool = True) -> None:
+    settings = root / ".arbor" / "settings.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps({"sync_after_commit": enabled}) + "\n")
+
+
+def _worker_cli(argv: list[str]) -> tuple[int, str, str]:
+    import contextlib
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+def _events(text: str) -> list[dict]:
+    return [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+
+
+def _bare_head(bare: Path) -> str:
+    return _run_git(bare, "rev-parse", "HEAD").stdout.strip()
+
+
+def _write_jobs_running(root: Path, pid: int) -> Path:
+    locks = root / ".git" / "arbor-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    marker = locks / "jobs-running"
+    marker.write_text(f"{pid}\n")
+    return marker
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    return proc.pid
+
+
+def test_sync_if_enabled_is_a_noop_when_sync_after_commit_is_off(tmp_path: Path):
+    bare, a, _ = _bare_and_clones(tmp_path)
+    (a / "note.md").write_text("local\n")
+    _commit_all(a, "local only")
+    before = _bare_head(bare)
+
+    code, out, err = _worker_cli(["sync", "--root", str(a), "--if-enabled"])
+
+    assert code == 0, err
+    assert json.loads(out.strip().splitlines()[-1])["action"] == "skipped"
+    assert _bare_head(bare) == before
+
+
+def test_sync_if_enabled_is_a_noop_without_a_remote(git_repo: Path):
+    _enable_sync_after_commit(git_repo)
+
+    code, out, err = _worker_cli(["sync", "--root", str(git_repo), "--if-enabled"])
+
+    assert code == 0, err
+    assert json.loads(out.strip().splitlines()[-1])["action"] == "skipped"
+
+
+def test_sync_if_enabled_pushes_when_enabled(tmp_path: Path):
+    bare, a, _ = _bare_and_clones(tmp_path)
+    _enable_sync_after_commit(a)
+    (a / "note.md").write_text("local\n")
+    _commit_all(a, "local commit")
+
+    code, out, err = _worker_cli(["sync", "--root", str(a), "--if-enabled"])
+
+    assert code == 0, err
+    assert "local commit" in _run_git(bare, "log", "--pretty=%s").stdout
+
+
+def test_sync_if_enabled_conflict_emits_sync_conflict_and_exits_two(tmp_path: Path):
+    bare, a, b = _bare_and_clones(tmp_path)
+    path = Path("Biology/digests/leaf.md")
+    for root in (a, b):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("line one\n")
+        _commit_all(root, "leaf")
+        migrate_derived_files(root)
+    sync_root(a)
+    (a / path).write_text("from A\n")
+    _commit_all(a, "A edit")
+    sync_root(a)
+    (b / path).write_text("from B\n")
+    _commit_all(b, "B edit")
+    _enable_sync_after_commit(b)
+
+    code, out, _ = _worker_cli(["sync", "--root", str(b), "--if-enabled"])
+
+    assert code == 2
+    conflict = [e for e in _events(out) if e["type"] == "sync_conflict"]
+    assert conflict and path.as_posix() in conflict[0]["files"]
+    assert (b / ".arbor" / "sync-conflict.json").is_file()
+
+
+def test_sync_if_enabled_completes_on_a_library_with_a_legacy_gitignore(tmp_path: Path):
+    # sync_root -> migrate_derived_files -> commit_batch takes the repo lock twice;
+    # a non re-entrant lock would hang here until the timeout.
+    import sys
+
+    bare, a, _ = _bare_and_clones(tmp_path)
+    (a / ".gitignore").write_text("_arbor_cache/\n")
+    _commit_all(a, "legacy gitignore")
+    _enable_sync_after_commit(a)
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "arbor_worker", "sync", "--root", str(a), "--if-enabled"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    log = _run_git(bare, "log", "--pretty=%s").stdout
+    assert "chore: ignore derived Arbor files" in log
+    assert ".arbor/*.db" in (a / ".gitignore").read_text()
+
+
+def _emitter_buf() -> tuple[object, io.StringIO]:
+    from arbor_worker.events import EventEmitter
+
+    buf = io.StringIO()
+    return EventEmitter(buf), buf
+
+
+def test_maybe_sync_defers_and_marks_sync_owed_with_a_live_jobs_marker(tmp_path: Path):
+    import os
+
+    from arbor_worker.sync import maybe_sync_after_commit
+
+    bare, a, _ = _bare_and_clones(tmp_path)
+    _enable_sync_after_commit(a)
+    (a / "note.md").write_text("local\n")
+    _commit_all(a, "grading commit")
+    _write_jobs_running(a, os.getpid())
+    before = _bare_head(bare)
+    emitter, buf = _emitter_buf()
+
+    maybe_sync_after_commit(a, emitter)
+
+    assert [e["type"] for e in _events(buf.getvalue())] == ["sync_deferred"]
+    assert (a / ".git" / "arbor-locks" / "sync-owed").is_file()
+    assert _bare_head(bare) == before
+
+
+def test_maybe_sync_ignores_a_jobs_marker_with_a_dead_pid(tmp_path: Path):
+    from arbor_worker.sync import maybe_sync_after_commit
+
+    bare, a, _ = _bare_and_clones(tmp_path)
+    _enable_sync_after_commit(a)
+    (a / "note.md").write_text("local\n")
+    _commit_all(a, "after a crash")
+    _write_jobs_running(a, _dead_pid())
+    emitter, buf = _emitter_buf()
+
+    maybe_sync_after_commit(a, emitter)
+
+    assert "sync_deferred" not in [e["type"] for e in _events(buf.getvalue())]
+    assert not (a / ".git" / "arbor-locks" / "sync-owed").exists()
+    assert "after a crash" in _run_git(bare, "log", "--pretty=%s").stdout
+
+
+def test_maybe_sync_pushes_with_a_dirty_tracked_file_and_no_marker(tmp_path: Path):
+    from arbor_worker.sync import maybe_sync_after_commit
+
+    bare, a, _ = _bare_and_clones(tmp_path)
+    _enable_sync_after_commit(a)
+    (a / "tracked.md").write_text("v1\n")
+    _commit_all(a, "tracked")
+    (a / "tracked.md").write_text("v2 edited by the user\n")  # dirty, uncommitted
+    (a / "other.md").write_text("grading\n")
+    _run_git(a, "add", "other.md")
+    _run_git(a, "commit", "-m", "grading commit", "--", "other.md")
+    emitter, buf = _emitter_buf()
+
+    maybe_sync_after_commit(a, emitter)
+
+    types = [e["type"] for e in _events(buf.getvalue())]
+    assert "sync_deferred" not in types and "error" not in types
+    assert "grading commit" in _run_git(bare, "log", "--pretty=%s").stdout
+
+
+def test_a_successful_sync_removes_the_sync_owed_marker(tmp_path: Path):
+    bare, a, _ = _bare_and_clones(tmp_path)
+    locks = a / ".git" / "arbor-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    (locks / "sync-owed").write_text("1\n")
+
+    report = sync_root(a)
+
+    assert report.ok
+    assert not (locks / "sync-owed").exists()
+
+
+def test_sync_abort_clears_the_conflict_session_and_keeps_local_commits(tmp_path: Path):
+    bare, a, b = _bare_and_clones(tmp_path)
+    path = Path("Biology/digests/leaf.md")
+    for root in (a, b):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text("line one\n")
+        _commit_all(root, "leaf")
+        migrate_derived_files(root)
+    sync_root(a)
+    (a / path).write_text("from A\n")
+    _commit_all(a, "A edit")
+    sync_root(a)
+    (b / path).write_text("from B\n")
+    _commit_all(b, "B edit")
+    assert sync_root(b).action == "conflict"
+    session = b / ".arbor" / "sync-conflict.json"
+    assert session.is_file()
+    locks = b / ".git" / "arbor-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    (locks / "sync-owed").write_text("1\n")
+    local_head = _run_git(b, "rev-parse", "HEAD").stdout.strip()
+
+    code, out, err = _worker_cli(["sync-abort", "--root", str(b)])
+
+    assert code == 0, err
+    assert json.loads(out.strip().splitlines()[-1])["ok"] is True
+    assert not session.exists()
+    assert not (locks / "sync-owed").exists()
+    assert _run_git(b, "rev-parse", "HEAD").stdout.strip() == local_head
+    assert (b / path).read_text() == "from B\n"
+    assert not (b / ".git" / "rebase-merge").exists()
+
+
+def test_sync_abort_without_a_conflict_is_a_noop(git_repo: Path):
+    code, out, err = _worker_cli(["sync-abort", "--root", str(git_repo)])
+
+    assert code == 0, err
+    assert json.loads(out.strip().splitlines()[-1])["ok"] is True
+
+
+def test_sync_git_reads_run_with_no_optional_locks(git_repo: Path):
+    seen: list[list[str]] = []
+
+    def spy(argv, **kwargs):
+        seen.append(list(argv))
+        return subprocess.run(argv, **kwargs)
+
+    sync_mod._git(git_repo, ["status", "--porcelain"], runner=spy)
+    sync_mod._git(git_repo, ["ls-files"], runner=spy)
+
+    assert seen and all("--no-optional-locks" in argv for argv in seen)
+
+
+# --- QA F8/F9: the owed-sync marker never strands a commit or outlives its sync ---
+
+
+@pytest.mark.parametrize("last_job_finishes", ["before_the_marker_write", "after_the_marker_write"])
+def test_a_deferred_commit_is_not_stranded_when_the_last_job_finishes_mid_decision(
+    tmp_path: Path, monkeypatch, last_job_finishes: str
+):
+    import os
+
+    bare, a, _ = _bare_and_clones(tmp_path)
+    _enable_sync_after_commit(a)
+    (a / "grade.md").write_text("ui commit\n")
+    _commit_all(a, "ui: grading commit")
+    jobs_marker = _write_jobs_running(a, os.getpid())
+    owed = a / ".git" / "arbor-locks" / "sync-owed"
+    real_mark = sync_mod.mark_sync_owed
+
+    def mark_while_the_last_job_finishes(root: Path) -> None:
+        # The desktop's last job ends: it removes jobs-running, then looks at sync-owed.
+        if last_job_finishes == "before_the_marker_write":
+            jobs_marker.unlink()
+        real_mark(root)
+        if last_job_finishes == "after_the_marker_write":
+            jobs_marker.unlink()
+
+    monkeypatch.setattr(sync_mod, "mark_sync_owed", mark_while_the_last_job_finishes)
+    emitter, _buf = _emitter_buf()
+
+    result = sync_mod.sync_after_commit(a, emitter)
+
+    # No job is left to run the owed sync, so the commit must be pushed now.
+    assert result.status == "synced"
+    assert "ui: grading commit" in _run_git(bare, "log", "--pretty=%s").stdout
+    assert not owed.exists()
+
+
+# --- council C1: the jobs-running check and the sync share one repo_lock hold ---
+
+_COMMITTER_AT_THE_DOOR = """
+import sys
+from pathlib import Path
+
+from arbor_worker import sync as sync_mod
+from arbor_worker.events import EventEmitter
+
+real_remote_url = sync_mod.remote_url
+
+
+def remote_url_then_announce(root, *args, **kwargs):
+    url = real_remote_url(root, *args, **kwargs)
+    print("at-the-door", flush=True)
+    return url
+
+
+# remote_url is the last thing sync_after_commit does before it decides about the jobs marker
+sync_mod.remote_url = remote_url_then_announce
+result = sync_mod.sync_after_commit(Path(sys.argv[1]), EventEmitter(sys.stderr))
+print(result.status, flush=True)
+"""
+
+
+def test_a_committer_waiting_on_the_repo_lock_sees_a_job_marker_written_meanwhile(
+    tmp_path: Path,
+):
+    import os
+    import sys
+    import time
+
+    from arbor_worker.gitstate import repo_lock
+
+    bare, a, _ = _bare_and_clones(tmp_path)
+    _enable_sync_after_commit(a)
+    (a / "grade.md").write_text("ui commit\n")
+    _commit_all(a, "ui: grading commit")
+    before = _bare_head(bare)
+    owed = a / ".git" / "arbor-locks" / "sync-owed"
+
+    # A sync of this library is running (it holds git.lock). A UI committer finishes its
+    # commit and reaches sync_after_commit; it has to wait for that sync.
+    with repo_lock(a):
+        child = subprocess.Popen(
+            [sys.executable, "-c", _COMMITTER_AT_THE_DOOR, str(a)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert child.stdout.readline().strip() == "at-the-door"
+        time.sleep(0.5)  # the committer is now parked on the lock (or past the marker check)
+        # The desktop starts a job: Rust writes jobs-running, then waits for git.lock.
+        _write_jobs_running(a, os.getpid())
+
+    out, err = child.communicate(timeout=60)
+
+    # The marker was written before the committer's check ran, so it must defer: it may not
+    # rebase the library under the job that is starting.
+    assert out.strip().splitlines()[-1] == "deferred", err
+    assert owed.is_file()
+    assert _bare_head(bare) == before
+
+
+def test_sync_if_enabled_clears_a_stale_sync_owed_marker_when_sync_is_off(tmp_path: Path):
+    bare, a, _ = _bare_and_clones(tmp_path)
+    _enable_sync_after_commit(a, False)
+    owed = a / ".git" / "arbor-locks" / "sync-owed"
+    owed.parent.mkdir(parents=True, exist_ok=True)
+    owed.write_text("1\n")  # left by a deferral, before the user turned sync off
+
+    code, out, err = _worker_cli(["sync", "--root", str(a), "--if-enabled"])
+
+    assert code == 0, err
+    assert json.loads(out.strip().splitlines()[-1]) == {
+        "ok": True, "action": "skipped", "reason": "off",
+    }
+    assert not owed.exists()
+
+
+def test_sync_if_enabled_clears_a_stale_sync_owed_marker_without_a_remote(git_repo: Path):
+    _enable_sync_after_commit(git_repo)  # sync on, but this library has no remote
+    owed = git_repo / ".git" / "arbor-locks" / "sync-owed"
+    owed.parent.mkdir(parents=True, exist_ok=True)
+    owed.write_text("1\n")  # left by a deferral, before the remote was removed
+
+    code, out, err = _worker_cli(["sync", "--root", str(git_repo), "--if-enabled"])
+
+    assert code == 0, err
+    assert json.loads(out.strip().splitlines()[-1]) == {
+        "ok": True, "action": "skipped", "reason": "no_remote",
+    }
+    assert not owed.exists()

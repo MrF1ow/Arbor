@@ -146,6 +146,8 @@ export function FlashcardsView({
     jobDisabled,
     launchStudyJob,
   } = useStudyJobLauncher(activeRoot, {
+    skill: "flashcards",
+    course,
     mutateAsync: startJob.mutateAsync,
     isPending: startJob.isPending,
     startedMessage: (jobId) => `Flashcard job ${jobId} started.`,

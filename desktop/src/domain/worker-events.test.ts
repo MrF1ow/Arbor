@@ -101,6 +101,56 @@ describe("formatWorkerEvent", () => {
     );
   });
 
+  it("says which files a queued job skipped because an earlier job already digested them (Q22)", () => {
+    const formatted = formatWorkerEvent({
+      type: "skipped_already_digested",
+      paths: ["Bio/week1.pdf", "Bio/week2.pdf"],
+    });
+    expect(formatted.line).toBe("Skipped (already digested): Bio/week1.pdf, Bio/week2.pdf");
+    expect(formatted.status).toBe("running");
+  });
+
+  it("ends a queued job whose files were all digested with a nothing-to-process line naming them (Q22)", () => {
+    const formatted = formatWorkerEvent({
+      type: "nothing_to_process",
+      already_digested: ["Bio/week1.pdf", "Bio/week2.pdf"],
+    });
+    expect(formatted.line).toBe(
+      "Nothing to process: Bio/week1.pdf, Bio/week2.pdf were already digested",
+    );
+    expect(formatted.status).toBe("done");
+  });
+
+  it("keeps the plain nothing-to-process line when no file was already digested", () => {
+    expect(formatWorkerEvent({ type: "nothing_to_process", already_digested: [] }).line).toBe(
+      "Nothing to process — everything is up to date.",
+    );
+    expect(formatWorkerEvent({ type: "nothing_to_process" }).line).toBe(
+      "Nothing to process — everything is up to date.",
+    );
+  });
+
+  it("reads commit_paths as a commit about to happen, not as a raw event name", () => {
+    const formatted = formatWorkerEvent({
+      type: "commit_paths",
+      paths: ["Bio/digests/a.md", "Bio/arbor-course.json"],
+    });
+    expect(formatted.line).toBe("Committing 2 file(s)");
+    expect(formatted.status).toBe("running");
+  });
+
+  it("tells a deferred sync it waits for the library's jobs (Q29)", () => {
+    expect(
+      formatWorkerEvent({
+        type: "sync_deferred",
+        message: "Sync will run when this library's jobs finish.",
+      }).line,
+    ).toBe("Sync will run when this library's jobs finish.");
+    expect(formatWorkerEvent({ type: "sync_deferred" }).line).toBe(
+      "Sync will run when this library's jobs finish.",
+    );
+  });
+
   it("covers every renderEvent case from legacy", () => {
     for (const ev of EVENT_CASES) {
       const formatted = formatWorkerEvent(ev, "Grok");

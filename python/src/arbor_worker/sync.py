@@ -11,7 +11,17 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from arbor_worker.gitstate import GitStateError, commit_and_note, git_identity_args, git_user_dirname
+from arbor_worker.gitstate import (
+    GitStateError,
+    clear_sync_owed,
+    commit_and_note,
+    git_command,
+    git_identity_args,
+    git_user_dirname,
+    jobs_running,
+    mark_sync_owed,
+    repo_lock,
+)
 from arbor_worker.events import EventEmitter
 
 if TYPE_CHECKING:
@@ -85,10 +95,11 @@ def _git(
     identity: bool = False,
     check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    prefix: list[str] = ["git", "-C", str(root)]
+    # Read-only callers run with --no-optional-locks (plan Q32); see git_command.
+    argv = git_command(root, [])
     if identity:
-        prefix.extend(git_identity_args(root, runner))
-    proc = runner([*prefix, *args], capture_output=True, text=True)
+        argv.extend(git_identity_args(root, runner))
+    proc = runner([*argv, *args], capture_output=True, text=True)
     if check and proc.returncode != 0:
         raise GitSyncError(redact_git_text((proc.stderr or proc.stdout or "").strip()))
     return proc
@@ -376,7 +387,7 @@ def _unmerged_paths(root: Path, runner=subprocess.run) -> list[str]:
 
 def _stage_bytes(root: Path, path: str, stage: int, runner=subprocess.run) -> bytes | None:
     proc = runner(
-        ["git", "-C", str(root), "show", f":{stage}:{path}"],
+        git_command(root, ["show", f":{stage}:{path}"]),
         capture_output=True,
     )
     if proc.returncode != 0:
@@ -543,6 +554,7 @@ def write_last_synced_at(root: Path, runner=subprocess.run) -> str:
 def _record_sync_success(root: Path, report: SyncReport, runner=subprocess.run) -> None:
     if not report.ok:
         return
+    clear_sync_owed(root)
     try:
         write_last_synced_at(root, runner=runner)
     except OSError:
@@ -551,6 +563,11 @@ def _record_sync_success(root: Path, report: SyncReport, runner=subprocess.run) 
 
 def sync_root(root: Path, runner=subprocess.run) -> SyncReport:
     root = Path(root)
+    with repo_lock(root):
+        return _sync_root_locked(root, runner)
+
+
+def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
     if remote_url(root, runner) is None:
         raise GitSyncError("No arbor remote is configured for this Knowledge root.")
 
@@ -767,6 +784,25 @@ def _continue_rebase_or_merge(root: Path, strategy: str, runner=subprocess.run) 
 
 def continue_sync(root: Path, runner=subprocess.run) -> SyncReport:
     root = Path(root)
+    with repo_lock(root):
+        return _continue_sync_locked(root, runner)
+
+
+def abort_sync(root: Path, runner=subprocess.run) -> bool:
+    """Give up on a sync conflict: leave no rebase or merge half done and drop the
+    conflict session. Local commits stay; a sync that was owed is forgotten.
+    Returns whether a conflict session was open (plan Q40).
+    """
+    root = Path(root)
+    with repo_lock(root):
+        had_session = (root / CONFLICT_SESSION).is_file()
+        _abort_any_in_progress(root, runner)
+        _clear_conflict_session(root)
+        clear_sync_owed(root)
+    return had_session
+
+
+def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
     session = _load_conflict_session(root)
     if not session:
         raise GitSyncError("No sync conflict session is open.")
@@ -855,22 +891,61 @@ def continue_sync(root: Path, runner=subprocess.run) -> SyncReport:
     return report
 
 
-def maybe_sync_after_commit(root: Path, emitter: EventEmitterType) -> None:
+@dataclass(frozen=True)
+class AfterCommitSync:
+    # off | no_remote | deferred | synced | conflict | failed
+    status: str
+    report: SyncReport | None = None
+    message: str | None = None
+
+
+def sync_after_commit(
+    root: Path,
+    emitter: EventEmitterType,
+    *,
+    defer_while_jobs_run: bool = True,
+) -> AfterCommitSync:
+    """Sync when the library asks for it after every commit (settings.sync_after_commit).
+
+    While the desktop has a job running in this library a sync would rebase under
+    that job, so it is deferred: sync_deferred is emitted and .git/arbor-locks/
+    sync-owed records that a sync is owed, which the desktop runs once the
+    library's last job ends (plan Q23, Q33, Q42). The desktop's own owed sync
+    passes defer_while_jobs_run=False.
+
+    The jobs-running check, the owed marker and the sync itself all happen under one
+    repo_lock hold. The desktop writes jobs-running and then waits for that same lock
+    before it starts a job, so either this sync finishes before the job starts, or the
+    check here sees the marker and defers (council C1).
+    """
     from arbor_worker.settings import load_settings
 
     settings = load_settings(root)
     if not settings.sync_after_commit:
-        return
+        return AfterCommitSync("off")
     if remote_url(root) is None:
-        return
-    try:
-        report = sync_root(root)
-    except GitSyncError as error:
-        emitter.error(message=str(error))
-        return
-    except GitStateError as error:
-        emitter.error(message=str(error))
-        return
+        return AfterCommitSync("no_remote")
+    with repo_lock(root):
+        if defer_while_jobs_run and jobs_running(root):
+            # Write the marker first, then look at the jobs marker again: the desktop's
+            # last job removes jobs-running and then reads sync-owed, so one of the two
+            # sides always sees the other. If the jobs are gone by now, nobody is left
+            # to run the owed sync, so sync here (a success removes sync-owed).
+            mark_sync_owed(root)
+            deferred = jobs_running(root)
+        else:
+            deferred = False
+        if not deferred:
+            try:
+                report = sync_root(root)
+            except (GitSyncError, GitStateError) as error:
+                return AfterCommitSync("failed", message=str(error))
+    if deferred:
+        emitter.emit(
+            "sync_deferred",
+            message="Sync will run when this library's jobs finish.",
+        )
+        return AfterCommitSync("deferred")
     if not report.ok and report.action == "conflict" and report.files:
         names = ", ".join(report.files)
         emitter.emit(
@@ -878,10 +953,17 @@ def maybe_sync_after_commit(root: Path, emitter: EventEmitterType) -> None:
             files=report.files,
             message=f"Sync conflict in: {names}",
         )
-        return
+        return AfterCommitSync("conflict", report=report)
     if report.ok and report.head_changed:
         emitter.emit(
             "sync_done",
             action=report.action,
             commit=report.commit,
         )
+    return AfterCommitSync("synced", report=report)
+
+
+def maybe_sync_after_commit(root: Path, emitter: EventEmitterType) -> None:
+    result = sync_after_commit(root, emitter)
+    if result.status == "failed":
+        emitter.error(message=result.message)

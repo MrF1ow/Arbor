@@ -7,6 +7,7 @@ from typing import Protocol
 from pydantic import BaseModel, ValidationError
 
 from arbor_worker.provider.base import CliProvider, ProviderRequest
+from arbor_worker.provider.errors import ProviderCancelled
 
 
 class StudySkill(Protocol):
@@ -53,6 +54,8 @@ def run_with_retries(
 ) -> BaseModel:
     last_error: ValueError | None = None
     for attempt in range(attempts):
+        if request.cancel_check is not None and request.cancel_check():
+            raise ProviderCancelled()
         result = provider.run(request)
         try:
             return parse_and_validate(result.markdown, skill)

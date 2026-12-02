@@ -1,8 +1,14 @@
-import { cleanup, screen, waitFor, within } from "@testing-library/react";
+import { emit } from "@tauri-apps/api/event";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { FIXTURE_ROOT_FALL, fixtureKnowledgeSettings, fixtureSettings } from "~/test/fixtures/data";
+import {
+  FIXTURE_ROOT_FALL,
+  FIXTURE_ROOT_SHARED,
+  fixtureKnowledgeSettings,
+  fixtureSettings,
+} from "~/test/fixtures/data";
 import {
   fixtureLibraryShowEditor,
   fixtureLibraryShowOwner,
@@ -16,7 +22,7 @@ import { clearTauriMocks } from "~/test/mock-ipc";
 import * as ipcModule from "~/lib/ipc";
 import { qk } from "~/lib/queries/keys";
 import { resetSaveSettingsChainForTests } from "~/lib/queries/settings";
-import { useSyncUiStore } from "~/stores/sync-ui-store";
+import { resetSyncUiStoreForTests, useSyncUiStore } from "~/stores/sync-ui-store";
 import { useUiStore } from "~/stores/ui-store";
 import { renderAppAtRoute } from "~/test/render";
 import { toast } from "sonner";
@@ -31,7 +37,7 @@ function settingsView() {
 describe("settings sharing (14b)", () => {
   beforeEach(() => {
     resetSaveSettingsChainForTests();
-    useSyncUiStore.setState({ syncConflictOpen: false });
+    resetSyncUiStoreForTests();
     vi.spyOn(window, "innerWidth", "get").mockReturnValue(1280);
   });
 
@@ -185,12 +191,12 @@ describe("settings sharing (14b)", () => {
     });
     await user.click(within(settingsView()).getByRole("button", { name: "Sync now" }));
     await waitFor(() => {
-      expect(useSyncUiStore.getState().syncConflictOpen).toBe(true);
+      expect(useSyncUiStore.getState().syncConflictRoot).toBe(FIXTURE_ROOT_FALL);
     });
   });
 
   it("conflict dialog resolves text with sync_resolve", async () => {
-    useSyncUiStore.setState({ syncConflictOpen: true });
+    useSyncUiStore.getState().openSyncConflict(FIXTURE_ROOT_FALL);
     const user = userEvent.setup();
     await renderAppAtRoute("/settings/sync", {
       read_sync_conflict: () => fixtureSyncConflictSession,
@@ -600,7 +606,7 @@ describe("settings sharing (14b)", () => {
   });
 
   it("conflict resolve theirs and use this text", async () => {
-    useSyncUiStore.setState({ syncConflictOpen: true });
+    useSyncUiStore.getState().openSyncConflict(FIXTURE_ROOT_FALL);
     const user = userEvent.setup();
     await renderAppAtRoute("/settings/sync", {
       read_sync_conflict: () => fixtureSyncConflictSession,
@@ -633,7 +639,7 @@ describe("settings sharing (14b)", () => {
   });
 
   it("conflict binary panel and continue reloads courses", async () => {
-    useSyncUiStore.setState({ syncConflictOpen: true });
+    useSyncUiStore.getState().openSyncConflict(FIXTURE_ROOT_FALL);
     const user = userEvent.setup();
     const { queryClient } = await renderAppAtRoute("/settings/sync", {
       read_sync_conflict: () => fixtureSyncConflictSession,
@@ -647,8 +653,111 @@ describe("settings sharing (14b)", () => {
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
     await user.click(within(dialog).getByRole("button", { name: "Continue sync" }));
     await waitFor(() => {
-      expect(useSyncUiStore.getState().syncConflictOpen).toBe(false);
+      expect(useSyncUiStore.getState().syncConflictRoot).toBeNull();
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: qk.courses(FIXTURE_ROOT_FALL) });
+    });
+  });
+
+  it("Abort sync calls sync_abort for the dialog's library, closes the dialog and says the jobs resumed", async () => {
+    const toastSuccess = vi.spyOn(toast, "success");
+    useSyncUiStore.getState().openSyncConflict(FIXTURE_ROOT_FALL);
+    const user = userEvent.setup();
+    await renderAppAtRoute("/settings/sync", {
+      read_sync_conflict: () => fixtureSyncConflictSession,
+    });
+    const dialog = await screen.findByTestId("sync-conflict-dialog");
+    clearMockIpcLog();
+    await user.click(await within(dialog).findByRole("button", { name: "Abort sync" }));
+
+    await waitFor(() => {
+      expect(getMockIpcCalls().find((c) => c.cmd === "sync_abort")?.args).toEqual({ root: FIXTURE_ROOT_FALL });
+    });
+    await waitFor(() => expect(useSyncUiStore.getState().syncConflictRoot).toBeNull());
+    expect(toastSuccess).toHaveBeenCalledWith("Sync aborted. Jobs resumed.");
+    expect(screen.queryByTestId("sync-conflict-dialog")).not.toBeInTheDocument();
+  });
+
+  it("a conflict dialog opened for another library reads and aborts that library, not the one on screen", async () => {
+    useSyncUiStore.getState().openSyncConflict(FIXTURE_ROOT_SHARED);
+    const user = userEvent.setup();
+    await renderAppAtRoute("/settings/sync", {
+      read_sync_conflict: () => fixtureSyncConflictSession,
+    });
+    const dialog = await screen.findByTestId("sync-conflict-dialog");
+    await waitFor(() => {
+      expect(getMockIpcCalls().find((c) => c.cmd === "read_sync_conflict")?.args).toMatchObject({
+        root: FIXTURE_ROOT_SHARED,
+      });
+    });
+    expect(within(dialog).getByTestId("sync-conflict-library")).toHaveTextContent("Shared · Study group");
+    await user.click(within(dialog).getByRole("button", { name: "Abort sync" }));
+    await waitFor(() => {
+      expect(getMockIpcCalls().find((c) => c.cmd === "sync_abort")?.args).toEqual({ root: FIXTURE_ROOT_SHARED });
+    });
+  });
+
+  it("Sync now while the library's jobs run says the sync will run when they finish and the button reads Sync queued", async () => {
+    const user = userEvent.setup();
+    await renderAppAtRoute("/settings/sync", {
+      sync_now: () => ({ deferred: true, running: 2 }),
+    });
+    const button = await within(settingsView()).findByRole("button", { name: "Sync now" });
+    await user.click(button);
+
+    await waitFor(() => {
+      expect(within(settingsView()).getByTestId("sync-status")).toHaveTextContent(
+        "Sync will run when this library's jobs finish (2 running).",
+      );
+    });
+    const queued = within(settingsView()).getByRole("button", { name: "Sync queued" });
+    expect(queued).toBeDisabled();
+    // Nothing was synced: no "Synced" line, no conflict dialog.
+    expect(within(settingsView()).getByTestId("sync-status")).not.toHaveTextContent(/^Synced/);
+    expect(useSyncUiStore.getState().syncConflictRoot).toBeNull();
+
+    // The jobs end and the owed sync runs: the sync-state event returns the button.
+    await act(async () => {
+      await emit("arbor://sync-state", { root: FIXTURE_ROOT_FALL, state: "idle", running: 0 });
+    });
+    await waitFor(() => {
+      expect(within(settingsView()).getByRole("button", { name: "Sync now" })).toBeEnabled();
+    });
+    expect(within(settingsView()).queryByTestId("sync-status")).not.toBeInTheDocument();
+  });
+
+  it("Sync now refused for a held library shows the refusal text", async () => {
+    const user = userEvent.setup();
+    await renderAppAtRoute("/settings/sync", {
+      sync_now: () => {
+        throw new Error("Sync conflict in Fall 2026: resolve it or abort the sync first.");
+      },
+    });
+    await user.click(await within(settingsView()).findByRole("button", { name: "Sync now" }));
+    await waitFor(() => {
+      expect(within(settingsView()).getByTestId("sync-status")).toHaveTextContent(
+        "Sync conflict in Fall 2026: resolve it or abort the sync first.",
+      );
+    });
+  });
+
+  it("Workers panel shows Jobs running at once and saves max_running_jobs, keeping the other settings", async () => {
+    const user = userEvent.setup();
+    await renderAppAtRoute("/settings/workers");
+    const select = await within(settingsView()).findByRole("combobox", { name: "Jobs running at once" });
+    expect(select).toHaveTextContent("3");
+    await user.click(select);
+    const options = await screen.findAllByRole("option");
+    expect(options.map((o) => o.textContent)).toEqual(["1", "2", "3", "4", "5", "6"]);
+    await user.click(screen.getByRole("option", { name: "5" }));
+
+    await waitFor(() => {
+      const save = getMockIpcCalls().filter((c) => c.cmd === "save_settings").at(-1);
+      const saved = (save?.args as { settings?: Record<string, unknown> })?.settings;
+      expect(saved?.max_running_jobs).toBe(5);
+      expect(saved?.active_root).toBe(FIXTURE_ROOT_FALL);
+    });
+    await waitFor(() => {
+      expect(within(settingsView()).getByRole("combobox", { name: "Jobs running at once" })).toHaveTextContent("5");
     });
   });
 

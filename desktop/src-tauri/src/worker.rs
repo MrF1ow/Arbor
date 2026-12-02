@@ -722,14 +722,25 @@ pub fn run_worker_json(
     run_worker_json_with_deadline(app_dir, sub_args, extra_env, worker_deadline(sub_args))
 }
 
-#[cfg(feature = "desktop-runtime")]
-pub fn cancel_file_path() -> PathBuf {
-    std::env::temp_dir().join("arbor-cancel.flag")
+/// A job id as it appears in a temp file name: only letters, digits, `-` and `_`.
+fn job_file_stem(job_id: &str) -> String {
+    job_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
 }
 
+/// The file whose presence tells one job's worker to stop. One per job, so cancelling
+/// a job never stops another.
 #[cfg(feature = "desktop-runtime")]
-pub fn plan_file_path() -> PathBuf {
-    std::env::temp_dir().join("arbor-plan.json")
+pub fn cancel_file_path(job_id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("arbor-cancel-{}.flag", job_file_stem(job_id)))
+}
+
+/// The plan file one Update job's worker reads (`--plan`).
+#[cfg(feature = "desktop-runtime")]
+pub fn plan_file_path(job_id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("arbor-plan-{}.json", job_file_stem(job_id)))
 }
 
 pub const FROM_TEXT_MAX_CHARS: usize = 20_000;
@@ -901,6 +912,9 @@ pub fn update_sub_args(
         cancel_file.to_string(),
         "--plan".to_string(),
         plan_file.to_string(),
+        // Rust commits what the run wrote (`commit-written`), under the library's one commit
+        // lock, and syncs once when the library's jobs end.
+        "--no-commit".to_string(),
     ]
 }
 
@@ -914,6 +928,7 @@ pub fn generate_sub_args(
     digests: Option<&[String]>,
     remote_full: bool,
     from_text_file: Option<&str>,
+    cancel_file: Option<&str>,
 ) -> Vec<String> {
     let mut sub_args = vec![
         "generate".to_string(),
@@ -923,7 +938,12 @@ pub fn generate_sub_args(
         course.to_string(),
         "--skill".to_string(),
         skill.to_string(),
+        "--no-commit".to_string(),
     ];
+    if let Some(path) = cancel_file {
+        sub_args.push("--cancel-file".to_string());
+        sub_args.push(path.to_string());
+    }
     if force {
         sub_args.push("--force".to_string());
     }
@@ -955,122 +975,732 @@ pub fn generate_sub_args(
     sub_args
 }
 
-#[cfg(feature = "desktop-runtime")]
-pub fn spawn_update_stream(
-    app: tauri::AppHandle,
-    app_dir: PathBuf,
-    root: String,
-    model: String,
-    provider_id: String,
-    cancel_file: PathBuf,
-    plan_file: PathBuf,
-    job_id: String,
-) {
-    let cancel_str = cancel_file.to_string_lossy().into_owned();
-    let plan_str = plan_file.to_string_lossy().into_owned();
-    let sub_args = update_sub_args(&root, &model, &provider_id, &cancel_str, &plan_str);
-    let label = crate::settings::provider_label(effective_provider_id(&provider_id));
-    let settings = crate::settings::load(&app);
-    let store = crate::secrets::OsSecretStore;
-    let env_pairs = crate::secrets::worker_env_for_provider_id(
-        effective_provider_id(&provider_id),
-        &store,
-        &settings,
-    );
-    spawn_worker_stream(
-        app,
-        app_dir,
-        root,
-        sub_args,
-        job_id,
-        "update",
-        label,
-        Some(effective_provider_id(&provider_id).to_string()),
-        env_pairs,
-        None,
-    );
+/// What one worker process did. `exit_code` is the worker's own (-1 when it never ran).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobProcessOutcome {
+    pub exit_code: i32,
+    /// Every path the worker listed in a `commit_paths` event.
+    pub commit_paths: Vec<String>,
+    /// `commit` ran and succeeded.
+    pub committed: bool,
+    /// `commit` ran and failed: the digests are on disk but not in git.
+    pub commit_error: Option<String>,
+    /// The last line the worker printed (or the error line for an early exit).
+    pub terminal_line: String,
+}
+
+fn parse_commit_paths(line: &str, into: &mut Vec<String>) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    if value.get("type").and_then(|t| t.as_str()) != Some("commit_paths") {
+        return;
+    }
+    if let Some(paths) = value.get("paths").and_then(|p| p.as_array()) {
+        into.extend(paths.iter().filter_map(|p| p.as_str().map(str::to_string)));
+    }
+}
+
+/// Run one job's worker to the end: stream every stdout line to `on_line`, collect the
+/// `commit_paths` it announces, and once it has exited call `commit` with them whenever
+/// it announced any, whatever the exit code (a partly failed Update still keeps its good
+/// digests, Q20). A worker that cannot start (uv project missing, spawn failure) still
+/// returns an outcome with an `error` line, so the caller always ends the job.
+pub fn run_job_process(
+    argv: &[String],
+    env: &[(&str, &str)],
+    mut on_line: impl FnMut(&str),
+    mut commit: impl FnMut(&[String]) -> Result<(), String>,
+) -> JobProcessOutcome {
+    let mut early_exit = |message: String| {
+        let line = serde_json::json!({ "type": "error", "message": message }).to_string();
+        on_line(&line);
+        JobProcessOutcome {
+            exit_code: -1,
+            commit_paths: Vec::new(),
+            committed: false,
+            commit_error: None,
+            terminal_line: line,
+        }
+    };
+    if let Some(err) = uv_project_missing_error(argv) {
+        return early_exit(err);
+    }
+    let Some(program) = argv.first() else {
+        return early_exit("failed to launch worker: empty command".to_string());
+    };
+    let mut command = worker_command(program);
+    command
+        .args(&argv[1..])
+        .env("PATH", process_path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::secrets::apply_env_pairs(&mut command, env);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return early_exit(format!("failed to launch worker: {e}")),
+    };
+    // Nothing reads stderr, so drain it: a chatty worker must not block on a full pipe.
+    let stderr_drain = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+        })
+    });
+
+    let mut terminal_line = String::new();
+    let mut commit_paths = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            parse_commit_paths(&line, &mut commit_paths);
+            on_line(&line);
+            terminal_line = line;
+        }
+    }
+    let exit_code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+    if let Some(drain) = stderr_drain {
+        let _ = drain.join();
+    }
+
+    let mut committed = false;
+    let mut commit_error = None;
+    if !commit_paths.is_empty() {
+        match commit(&commit_paths) {
+            Ok(()) => committed = true,
+            Err(e) => commit_error = Some(e),
+        }
+    }
+    JobProcessOutcome {
+        exit_code,
+        commit_paths,
+        committed,
+        commit_error,
+        terminal_line,
+    }
+}
+
+/// Sync outcome as the scheduler needs it, from one `sync` worker call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRun {
+    pub outcome: crate::job_scheduler::SyncOutcome,
+    /// The `sync_conflict` event line to forward to the UI so its dialog opens.
+    pub conflict_line: Option<String>,
+    /// Shown as a sync warning when the sync failed (never a job failure).
+    pub warning: Option<String>,
+    /// A `sync_done` event line to forward when a clean sync changed HEAD (it pulled
+    /// commits), so the UI reloads the library the way it did when the worker synced
+    /// inside the job stream.
+    pub done_line: Option<String>,
+}
+
+/// The worker call that runs a library's owed sync: `Manual` is the unconditional `sync`
+/// (the user pressed Sync now), `Commit` is `sync --if-enabled` (maybe_sync_after_commit rules).
+pub fn owed_sync_args(root: &str, kind: crate::job_scheduler::SyncKind) -> Vec<String> {
+    let mut args = vec!["sync".to_string(), "--root".to_string(), root.to_string()];
+    if kind == crate::job_scheduler::SyncKind::Commit {
+        args.push("--if-enabled".to_string());
+    }
+    args
+}
+
+/// The worker printed a `sync_conflict` event as its result (`sync --if-enabled`, a commit's
+/// sync after it).
+fn is_sync_conflict_event(value: &serde_json::Value) -> bool {
+    value.get("type").and_then(|t| t.as_str()) == Some("sync_conflict")
+}
+
+/// A plain `sync` or `sync-continue` reports its conflict as a failed report.
+fn is_conflict_report(value: &serde_json::Value) -> bool {
+    value.get("ok").and_then(|v| v.as_bool()) == Some(false)
+        && value.get("action").and_then(|v| v.as_str()) == Some("conflict")
+}
+
+/// Whether a worker result reports a sync conflict, in either shape.
+pub fn reports_sync_conflict(value: &serde_json::Value) -> bool {
+    is_sync_conflict_event(value) || is_conflict_report(value)
+}
+
+/// The library root a worker call names with `--root`, if it names one.
+pub fn root_arg<'a>(sub_args: &[&'a str]) -> Option<&'a str> {
+    let at = sub_args.iter().position(|arg| *arg == "--root")?;
+    sub_args.get(at + 1).copied()
+}
+
+/// Read a `sync` / `sync --if-enabled` / `sync-continue` result: exit 2 is a conflict, which
+/// the worker reports as a `sync_conflict` event or as a report with `action: "conflict"`;
+/// any other failure is a warning.
+pub fn classify_sync_result(result: Result<serde_json::Value, String>) -> SyncRun {
+    use crate::job_scheduler::SyncOutcome;
+    let value = match result {
+        Ok(value) => value,
+        Err(message) => {
+            return SyncRun {
+                outcome: SyncOutcome::Failed,
+                conflict_line: None,
+                warning: Some(message),
+                done_line: None,
+            }
+        }
+    };
+    if is_sync_conflict_event(&value) {
+        return SyncRun {
+            outcome: SyncOutcome::Conflict,
+            conflict_line: Some(value.to_string()),
+            warning: None,
+            done_line: None,
+        };
+    }
+    if is_conflict_report(&value) {
+        let files = value.get("files").cloned().unwrap_or(serde_json::json!([]));
+        let names = files
+            .as_array()
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|n| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let line = serde_json::json!({
+            "type": "sync_conflict",
+            "files": files,
+            "message": format!("Sync conflict in: {names}"),
+        })
+        .to_string();
+        return SyncRun {
+            outcome: SyncOutcome::Conflict,
+            conflict_line: Some(line),
+            warning: None,
+            done_line: None,
+        };
+    }
+    let head_changed = value.get("head_changed").and_then(|v| v.as_bool()) == Some(true);
+    let done_line = head_changed.then(|| {
+        serde_json::json!({
+            "type": "sync_done",
+            "action": value.get("action").cloned().unwrap_or(serde_json::Value::Null),
+            "commit": value.get("commit").cloned().unwrap_or(serde_json::Value::Null),
+        })
+        .to_string()
+    });
+    SyncRun {
+        outcome: SyncOutcome::Ok,
+        conflict_line: None,
+        warning: None,
+        done_line,
+    }
 }
 
 #[cfg(feature = "desktop-runtime")]
-pub fn spawn_generate_stream(
+impl crate::jobs::EventSink for tauri::AppHandle {
+    fn send(&self, event: &str, payload: serde_json::Value) {
+        use tauri::Emitter;
+        let _ = self.emit(event, payload);
+    }
+}
+
+/// Start what the scheduler let go: launch each released job and run each owed sync, both
+/// off the scheduler lock.
+#[cfg(feature = "desktop-runtime")]
+pub fn advance(app: &tauri::AppHandle, next: crate::jobs::Next) {
+    for ticket in next.launch {
+        launch_ticket(app.clone(), ticket);
+    }
+    for (root, kind) in next.syncs {
+        spawn_owed_sync(app.clone(), root, kind);
+    }
+}
+
+/// One owed sync, on its own thread: run it, tell the scheduler how it ended (a conflict
+/// keeps the library held), and start whatever that frees.
+#[cfg(feature = "desktop-runtime")]
+fn spawn_owed_sync(app: tauri::AppHandle, root: String, kind: crate::job_scheduler::SyncKind) {
+    use crate::job_scheduler::SyncOutcome;
+    use tauri::{Emitter, Manager};
+    std::thread::spawn(move || {
+        let args = owed_sync_args(&root, kind);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let run = classify_sync_result(crate::commands::run_worker_json_app(&app, &refs));
+        for line in run.conflict_line.iter().chain(run.done_line.iter()) {
+            let _ = app.emit(
+                "arbor://progress",
+                crate::jobs::progress_payload(line, None, &root),
+            );
+        }
+        if run.outcome == SyncOutcome::Failed {
+            let message = run.warning.clone().unwrap_or_else(|| "sync failed".to_string());
+            let _ = app.emit(
+                "arbor://sync-warning",
+                serde_json::json!({ "root": root, "message": message }),
+            );
+        }
+        let next = app.state::<crate::jobs::JobHub>().sync_done(&root, run.outcome, &app);
+        advance(&app, next);
+    });
+}
+
+/// How the UI hears about one job's worker lines, and how the job ends. The one place a
+/// started job finishes: its row, the scheduler slot, `arbor://job-finished`. A job that
+/// never reaches `finish` (a panic, an early return) is ended as failed when this drops,
+/// so no slot leaks and the UI never waits on a job that is gone.
+#[cfg(feature = "desktop-runtime")]
+struct RunningJob {
     app: tauri::AppHandle,
+    ticket: crate::job_scheduler::JobTicket,
+    finished: bool,
+}
+
+#[cfg(feature = "desktop-runtime")]
+impl RunningJob {
+    fn new(app: tauri::AppHandle, ticket: crate::job_scheduler::JobTicket) -> Self {
+        Self {
+            app,
+            ticket,
+            finished: false,
+        }
+    }
+
+    fn root(&self) -> &str {
+        self.ticket.scope.root()
+    }
+
+    /// Record one worker line in the job's log and tell the UI.
+    fn line(&self, line: &str) {
+        use tauri::Emitter;
+        let _ = crate::jobs::append_event(Path::new(self.root()), &self.ticket.id, line);
+        let _ = self.app.emit(
+            "arbor://progress",
+            crate::jobs::progress_payload(line, Some(&self.ticket.id), self.root()),
+        );
+    }
+
+    /// Log a line without telling the UI yet (the exit line waits for the finished row).
+    fn record(&self, line: &str) {
+        let _ = crate::jobs::append_event(Path::new(self.root()), &self.ticket.id, line);
+    }
+
+    fn finish(
+        mut self,
+        status: crate::jobs::JobStatus,
+        exit_code: i32,
+        summary: Option<String>,
+        exit_line: Option<String>,
+    ) {
+        self.complete(status, exit_code, summary, exit_line);
+    }
+
+    fn complete(
+        &mut self,
+        status: crate::jobs::JobStatus,
+        exit_code: i32,
+        summary: Option<String>,
+        exit_line: Option<String>,
+    ) {
+        use tauri::Manager;
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let id = self.ticket.id.clone();
+        let _ = std::fs::remove_file(cancel_file_path(&id));
+        let _ = std::fs::remove_file(plan_file_path(&id));
+        let next = self.app.state::<crate::jobs::JobHub>().complete_job(
+            &self.ticket,
+            status,
+            exit_code,
+            summary.as_deref(),
+            exit_line.as_deref(),
+            &self.app,
+        );
+        notify_terminal(
+            &self.app,
+            crate::jobs::operation_for(self.ticket.kind),
+            status,
+            summary.as_deref(),
+        );
+        advance(&self.app, next);
+    }
+}
+
+#[cfg(feature = "desktop-runtime")]
+impl Drop for RunningJob {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.complete(
+                crate::jobs::JobStatus::Failed,
+                -1,
+                Some("the job ended unexpectedly".to_string()),
+                None,
+            );
+        }
+    }
+}
+
+/// What the worker's lines say about how the job ended, tracked as they stream by.
+#[cfg(feature = "desktop-runtime")]
+#[derive(Default)]
+struct TerminalTracker {
+    status: Option<crate::jobs::JobStatus>,
+    summary: Option<String>,
+    skill_failure: Option<String>,
+}
+
+#[cfg(feature = "desktop-runtime")]
+impl TerminalTracker {
+    fn see(&mut self, line: &str, provider_label: &str, provider_id: Option<&str>) {
+        use crate::jobs::JobStatus;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        if let Some(summary) = crate::jobs::skill_failure_summary(&value) {
+            self.skill_failure = Some(summary);
+        }
+        match value.get("type").and_then(|t| t.as_str()) {
+            Some("cancelled") => self.status = Some(JobStatus::Cancelled),
+            Some("auth_failed") => {
+                self.status = Some(JobStatus::Failed);
+                self.summary = value
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .map(str::to_string)
+                    .or_else(|| Some(format!("{provider_label} is not authenticated")));
+                if let Some(id) = provider_id {
+                    crate::auth_cache::invalidate_auth(id);
+                }
+            }
+            Some("error") => {
+                self.status = Some(JobStatus::Failed);
+                self.summary = value
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(str::to_string);
+            }
+            _ => {}
+        }
+    }
+
+    /// The job's final status and summary once the worker has exited.
+    fn resolve(
+        self,
+        terminal_line: &str,
+        exit_code: i32,
+        provider_label: &str,
+        commit_error: Option<String>,
+    ) -> (crate::jobs::JobStatus, Option<String>) {
+        use crate::jobs::JobStatus;
+        let (status, summary) = match self.status {
+            Some(status) => (status, self.summary),
+            None => crate::jobs::prefer_skill_failure(
+                crate::jobs::resolve_terminal_status(terminal_line, exit_code, provider_label),
+                exit_code,
+                self.skill_failure,
+            ),
+        };
+        match commit_error {
+            // The digests are on disk but not in git: the job cannot report success.
+            Some(error) if status != JobStatus::Failed => (JobStatus::Failed, Some(error)),
+            _ => (status, summary),
+        }
+    }
+}
+
+/// Start a job the scheduler released: take its launch payload, mark the row running, tell
+/// the UI, and run it on its own thread. Every path ends the job exactly once.
+#[cfg(feature = "desktop-runtime")]
+pub fn launch_ticket(app: tauri::AppHandle, ticket: crate::job_scheduler::JobTicket) {
+    // The launch waits for the library's git.lock (council C1), which a sync elsewhere may
+    // hold for as long as a fetch takes. Run it on the job's own thread so that wait never
+    // blocks the caller: `advance` launching other libraries' jobs and their owed syncs, or a
+    // Tauri command (council C3).
+    std::thread::spawn(move || launch_ticket_now(app, ticket));
+}
+
+#[cfg(feature = "desktop-runtime")]
+fn launch_ticket_now(app: tauri::AppHandle, ticket: crate::job_scheduler::JobTicket) {
+    use crate::job_scheduler::LaunchSpec;
+    use tauri::{Emitter, Manager};
+
+    let hub = app.state::<crate::jobs::JobHub>();
+    let running = RunningJob::new(app.clone(), ticket.clone());
+    let Some(spec) = hub.take_spec(&ticket.id) else {
+        running.finish(
+            crate::jobs::JobStatus::Failed,
+            -1,
+            Some("the job's launch details were lost".to_string()),
+            None,
+        );
+        return;
+    };
+    // The hub wrote this library's jobs-running marker when it admitted the job. A UI
+    // committer's sync that began before that marker still holds git.lock and would rebase
+    // under the job, so wait for it to finish (council C1); a committer that comes later sees
+    // the marker and defers. The lock is not kept across the job.
+    // Polled so a Cancel pressed during the wait ends the job here: no worker exists yet to
+    // read the cancel file (council r2).
+    let cancel_file = cancel_file_path(&ticket.id);
+    if !crate::jobs::wait_for_repo_lock_unless(Path::new(running.root()), || cancel_file.exists()) {
+        running.finish(
+            crate::jobs::JobStatus::Cancelled,
+            -1,
+            Some("Cancelled before it started".to_string()),
+            None,
+        );
+        return;
+    }
+    let _ = crate::jobs::mark_started(Path::new(running.root()), &ticket.id);
+    let _ = app.emit(
+        "arbor://job-started",
+        crate::jobs::job_started_payload(&ticket, spec.course()),
+    );
+    let app_dir = crate::commands::repo_dir(&app);
+    match spec {
+        LaunchSpec::Update {
+            root,
+            model,
+            provider,
+            selections,
+            courses,
+            trigger,
+            transport,
+        } => run_update_job(
+            running, app_dir, root, model, provider, selections, courses, trigger, transport,
+        ),
+        LaunchSpec::Study {
+            root,
+            course,
+            skill,
+            force,
+            digests,
+            remote_full,
+            model,
+            provider,
+            from_text_file,
+            transport,
+        } => run_study_job(
+            running,
+            app_dir,
+            root,
+            course,
+            skill,
+            force,
+            digests,
+            remote_full,
+            model,
+            provider,
+            from_text_file,
+            transport,
+        ),
+    }
+}
+
+/// The plan an Update job's worker reads. A manual job keeps the files the user picked; a
+/// folder-watch job plans its files when it starts, so it takes every pending source of its
+/// class (empty selections with `courses`, Q15).
+pub fn update_plan_json(
+    selections: &[crate::job_scheduler::Selection],
+    courses: &[String],
+    plan_at_start: bool,
+) -> String {
+    let selections: &[crate::job_scheduler::Selection] =
+        if plan_at_start { &[] } else { selections };
+    serde_json::json!({ "selections": selections, "courses": courses }).to_string()
+}
+
+#[cfg(feature = "desktop-runtime")]
+fn app_data_dir_of(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+#[cfg(feature = "desktop-runtime")]
+fn provider_env(app: &tauri::AppHandle, provider_id: &str) -> Vec<(String, String)> {
+    let settings = crate::settings::load(app);
+    let store = crate::secrets::OsSecretStore;
+    crate::secrets::worker_env_for_provider_id(
+        effective_provider_id(provider_id),
+        &store,
+        &settings,
+    )
+}
+
+#[cfg(feature = "desktop-runtime")]
+fn run_update_job(
+    running: RunningJob,
+    app_dir: PathBuf,
+    root: String,
+    model: String,
+    provider: String,
+    selections: Vec<crate::job_scheduler::Selection>,
+    courses: Vec<String>,
+    trigger: crate::jobs::JobTrigger,
+    transport: WorkerTransport,
+) {
+    let job_id = running.ticket.id.clone();
+    let remote = matches!(transport, WorkerTransport::Ssh { .. });
+    // A folder-watch job on this computer plans when it starts; a remote one needs its files
+    // named to know which classes to upload.
+    let plan_json = update_plan_json(
+        &selections,
+        &courses,
+        trigger == crate::jobs::JobTrigger::Watch && !remote,
+    );
+    let cancel = cancel_file_path(&job_id);
+    let plan_path = plan_file_path(&job_id);
+    if let Err(error) = std::fs::write(&plan_path, plan_json.as_bytes()) {
+        running.finish(
+            crate::jobs::JobStatus::Failed,
+            -1,
+            Some(format!("could not write the update plan: {error}")),
+            None,
+        );
+        return;
+    }
+    let sub_args = update_sub_args(
+        &root,
+        &model,
+        &provider,
+        &cancel.to_string_lossy(),
+        &plan_path.to_string_lossy(),
+    );
+    let message = format!("digest: {}", courses.join(", "));
+    let label = crate::settings::provider_label(effective_provider_id(&provider));
+    match transport {
+        WorkerTransport::Local => {
+            let env_pairs = provider_env(&running.app, &provider);
+            spawn_local_job(
+                running,
+                app_dir,
+                sub_args,
+                env_pairs,
+                label,
+                effective_provider_id(&provider).to_string(),
+                message,
+                None,
+            );
+        }
+        WorkerTransport::Ssh { .. } => {
+            let app_data = match app_data_dir_of(&running.app) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    running.finish(crate::jobs::JobStatus::Failed, -1, Some(error), None);
+                    return;
+                }
+            };
+            let spec = RemoteJobSpec::update(courses, sub_args, plan_path, message);
+            spawn_remote_job(running, app_dir, app_data, provider, transport, spec, None);
+        }
+    }
+}
+
+#[cfg(feature = "desktop-runtime")]
+fn run_study_job(
+    running: RunningJob,
     app_dir: PathBuf,
     root: String,
     course: String,
     skill: String,
     force: bool,
-    model: Option<String>,
-    provider_id: String,
-    digests: Option<Vec<String>>,
-    from_text_file: Option<PathBuf>,
-    job_id: String,
+    digests: Vec<String>,
+    remote_full: bool,
+    model: String,
+    provider: String,
+    from_text_file: Option<crate::job_scheduler::RemoveOnDrop>,
+    transport: WorkerTransport,
 ) {
-    let digest_refs = digests.as_deref();
-    let from_text_ref = from_text_file
+    let job_id = running.ticket.id.clone();
+    let cancel = cancel_file_path(&job_id);
+    let from_text_arg = from_text_file
         .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
-    let from_text_arg = from_text_ref.as_deref();
-    let sub_args = generate_sub_args(
-        &root,
-        &course,
-        &skill,
-        force,
-        model,
-        &provider_id,
-        digest_refs,
-        false,
-        from_text_arg,
-    );
-    let label = crate::settings::provider_label(effective_provider_id(&provider_id));
-    let settings = crate::settings::load(&app);
-    let store = crate::secrets::OsSecretStore;
-    let env_pairs = crate::secrets::worker_env_for_provider_id(
-        effective_provider_id(&provider_id),
-        &store,
-        &settings,
-    );
-    spawn_worker_stream(
-        app,
-        app_dir,
-        root,
-        sub_args,
-        job_id,
-        "generate",
-        label,
-        Some(effective_provider_id(&provider_id).to_string()),
-        env_pairs,
-        from_text_file,
-    );
-}
-
-#[cfg(feature = "desktop-runtime")]
-struct RemoveOnDrop(PathBuf);
-
-#[cfg(feature = "desktop-runtime")]
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        .map(|file| file.0.to_string_lossy().into_owned());
+    let digest_list = (!digests.is_empty()).then_some(digests);
+    let model = (!model.trim().is_empty()).then_some(model);
+    let label = crate::settings::provider_label(effective_provider_id(&provider));
+    let message = if from_text_arg.is_some() {
+        format!("study: {course} {skill} from chat")
+    } else {
+        format!("study: {course} {skill}")
+    };
+    match transport {
+        WorkerTransport::Local => {
+            let sub_args = generate_sub_args(
+                &root,
+                &course,
+                &skill,
+                force,
+                model,
+                &provider,
+                digest_list.as_deref(),
+                false,
+                from_text_arg.as_deref(),
+                Some(&cancel.to_string_lossy()),
+            );
+            let env_pairs = provider_env(&running.app, &provider);
+            spawn_local_job(
+                running,
+                app_dir,
+                sub_args,
+                env_pairs,
+                label,
+                effective_provider_id(&provider).to_string(),
+                message,
+                from_text_file,
+            );
+        }
+        WorkerTransport::Ssh { .. } => {
+            let app_data = match app_data_dir_of(&running.app) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    running.finish(crate::jobs::JobStatus::Failed, -1, Some(error), None);
+                    return;
+                }
+            };
+            let sub_args = generate_sub_args(
+                &root,
+                &course,
+                &skill,
+                force,
+                model,
+                &provider,
+                digest_list.as_deref(),
+                remote_full,
+                from_text_arg.as_deref(),
+                None,
+            );
+            let spec = RemoteJobSpec::generate(
+                &course,
+                &skill,
+                sub_args,
+                from_text_file.as_ref().map(|file| file.0.clone()),
+            );
+            spawn_remote_job(
+                running,
+                app_dir,
+                app_data,
+                provider,
+                transport,
+                spec,
+                from_text_file,
+            );
+        }
     }
 }
 
+/// A local worker for one job, on its own thread. The worker never commits or syncs: Rust
+/// runs `commit-written --no-sync` for what it wrote (whatever its exit code), and the
+/// library syncs once when its last job ends.
 #[cfg(feature = "desktop-runtime")]
-fn spawn_worker_stream(
-    app: tauri::AppHandle,
+fn spawn_local_job(
+    running: RunningJob,
     app_dir: PathBuf,
-    root: String,
     sub_args: Vec<String>,
-    job_id: String,
-    operation: &'static str,
-    provider_label: String,
-    provider_id: Option<String>,
     env_pairs: Vec<(String, String)>,
-    cleanup_file: Option<PathBuf>,
+    provider_label: String,
+    provider_id: String,
+    commit_message: String,
+    from_text_guard: Option<crate::job_scheduler::RemoveOnDrop>,
 ) {
-    use crate::jobs::{self, SharedCoordinator};
-    use tauri::{Emitter, Manager};
-
-    let knowledge_root = PathBuf::from(&root);
-    let sub_arg_refs = sub_args.iter().map(String::as_str).collect::<Vec<_>>();
+    use tauri::Manager;
+    let sub_arg_refs: Vec<&str> = sub_args.iter().map(String::as_str).collect();
     let sidecar = packaged_sidecar();
     let argv = resolve_worker_argv(
         &|k| std::env::var(k).ok(),
@@ -1078,135 +1708,48 @@ fn spawn_worker_stream(
         &sub_arg_refs,
         sidecar.as_deref(),
     );
-
     std::thread::spawn(move || {
-        let release = |app: &tauri::AppHandle, job_id: &str| {
-            if let Some(state) = app.try_state::<SharedCoordinator>() {
-                if let Ok(mut guard) = state.lock() {
-                    guard.finish(job_id);
-                }
-            }
-        };
-        let _cleanup = cleanup_file
-            .as_ref()
-            .map(|path| RemoveOnDrop(path.clone()));
-        if let Some(err) = uv_project_missing_error(&argv) {
-            let line = serde_json::json!({ "type": "error", "message": err }).to_string();
-            let _ = jobs::append_event(&knowledge_root, &job_id, &line);
-            let _ = jobs::finish_job(
-                &knowledge_root,
-                &job_id,
-                jobs::JobStatus::Failed,
-                -1,
-                Some(err),
-            );
-            let _ = app.emit("arbor://progress", serde_json::json!({ "line": line }));
-            release(&app, &job_id);
-            return;
-        }
-
+        let _from_text = from_text_guard;
+        let root = running.root().to_string();
+        let job_id = running.ticket.id.clone();
         let env_refs: Vec<(&str, &str)> = env_pairs
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let mut command = worker_command(&argv[0]);
-        command
-            .args(&argv[1..])
-            .env("PATH", process_path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        crate::secrets::apply_env_pairs(&mut command, &env_refs);
-        let mut child = match command.spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let line =
-                    format!("{{\"type\":\"error\",\"message\":\"failed to launch worker: {e}\"}}");
-                let _ = jobs::append_event(&knowledge_root, &job_id, &line);
-                let _ = jobs::finish_job(
-                    &knowledge_root,
+        let mut tracker = TerminalTracker::default();
+        let outcome = run_job_process(
+            &argv,
+            &env_refs,
+            |line| {
+                tracker.see(line, &provider_label, Some(&provider_id));
+                running.line(line);
+            },
+            |paths| {
+                run_local_commit_written(
+                    &app_dir,
+                    Path::new(&root),
                     &job_id,
-                    jobs::JobStatus::Failed,
-                    -1,
-                    Some(format!("failed to launch worker: {e}")),
-                );
-                let _ = app.emit("arbor://progress", serde_json::json!({ "line": line }));
-                release(&app, &job_id);
-                return;
-            }
-        };
-
-        let mut last_line = String::new();
-        let mut terminal_status = None::<jobs::JobStatus>;
-        let mut terminal_summary = None::<String>;
-        let mut skill_failure = None::<String>;
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                last_line = line.clone();
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if let Some(summary) = jobs::skill_failure_summary(&value) {
-                        skill_failure = Some(summary);
-                    }
-                    match value.get("type").and_then(|t| t.as_str()) {
-                        Some("cancelled") => terminal_status = Some(jobs::JobStatus::Cancelled),
-                        Some("auth_failed") => {
-                            terminal_status = Some(jobs::JobStatus::Failed);
-                            terminal_summary = value
-                                .get("reason")
-                                .and_then(|r| r.as_str())
-                                .map(str::to_string)
-                                .or_else(|| {
-                                    Some(format!("{provider_label} is not authenticated"))
-                                });
-                            if let Some(ref id) = provider_id {
-                                crate::auth_cache::invalidate_auth(id);
-                            }
-                        }
-                        Some("error") => {
-                            terminal_status = Some(jobs::JobStatus::Failed);
-                            terminal_summary = value
-                                .get("message")
-                                .and_then(|m| m.as_str())
-                                .map(str::to_string);
-                        }
-                        _ => {}
-                    }
-                }
-                let _ = jobs::append_event(&knowledge_root, &job_id, &line);
-                let _ = app.emit("arbor://progress", serde_json::json!({ "line": line }));
-            }
-        }
-
-        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-        let exit_line = format!("{{\"type\":\"worker_exit\",\"code\":{code}}}");
-        let _ = jobs::append_event(&knowledge_root, &job_id, &exit_line);
-        let (status, summary) = terminal_status
-            .map(|s| (s, terminal_summary))
-            .unwrap_or_else(|| {
-                jobs::prefer_skill_failure(
-                    jobs::resolve_terminal_status(&last_line, code, &provider_label),
-                    code,
-                    skill_failure,
-                )
-            });
-        let _ = jobs::finish_job(&knowledge_root, &job_id, status, code, summary.clone());
-        if let Some(ref id) = provider_id {
-            crate::auth_cache::invalidate_if_auth_failure(summary.as_deref(), id);
-        }
-        let _ = app.emit("arbor://progress", serde_json::json!({ "line": exit_line }));
-        release(&app, &job_id);
-        let _ = app.emit(
-            "arbor://job-finished",
-            serde_json::json!({
-                "job_id": job_id,
-                "status": status.as_str(),
-                "summary": summary,
-                "operation": operation,
-                "root": root,
-            }),
+                    &root,
+                    paths,
+                    &commit_message,
+                    true,
+                    &running.app,
+                )?;
+                running.app.state::<crate::jobs::JobHub>().note_commit(&root);
+                Ok(())
+            },
         );
-        notify_terminal(&app, operation, status, summary.as_deref());
+        let code = outcome.exit_code;
+        let exit_line = format!("{{\"type\":\"worker_exit\",\"code\":{code}}}");
+        running.record(&exit_line);
+        let (status, summary) = tracker.resolve(
+            &outcome.terminal_line,
+            code,
+            &provider_label,
+            outcome.commit_error,
+        );
+        crate::auth_cache::invalidate_if_auth_failure(summary.as_deref(), &provider_id);
+        running.finish(status, code, summary, Some(exit_line));
     });
 }
 
@@ -1219,7 +1762,7 @@ pub fn run_remote_worker_lines(
 ) -> Result<(), String> {
     use crate::remote_job::RemoteOps;
     let endpoint = validate_ssh(transport)?;
-    let mut ops = crate::remote_job::SystemRemoteOps::new(endpoint.clone(), app_data_dir)?;
+    let mut ops = crate::remote_job::SystemRemoteOps::new(endpoint.clone(), app_data_dir, None)?;
     let mut tokens = endpoint.worker_tokens;
     tokens.extend_from_slice(request_tokens);
     match ops.run(&tokens, on_line, None) {
@@ -1251,6 +1794,8 @@ pub fn run_remote_check_auth(
     parse_worker_json_output(&stdout, "", None)
 }
 
+/// Commit what a job wrote: `commit-written --no-sync`. Jobs never sync in-process; the
+/// library syncs once when its last job ends. Its output lines join the job's log.
 #[cfg(feature = "desktop-runtime")]
 fn run_local_commit_written(
     app_dir: &Path,
@@ -1265,18 +1810,7 @@ fn run_local_commit_written(
     use crate::jobs;
     use tauri::Emitter;
 
-    let mut sub_args = vec![
-        "commit-written".to_string(),
-        "--root".to_string(),
-        root.to_string(),
-        "--message".to_string(),
-        message.to_string(),
-    ];
-    if index {
-        sub_args.push("--index".to_string());
-    }
-    sub_args.push("--".to_string());
-    sub_args.extend(paths.iter().cloned());
+    let sub_args = commit_written_args(root, message, index, paths);
     let sub_refs: Vec<&str> = sub_args.iter().map(String::as_str).collect();
     let sidecar = packaged_sidecar();
     let argv = resolve_worker_argv(
@@ -1300,7 +1834,10 @@ fn run_local_commit_written(
             continue;
         }
         let _ = jobs::append_event(knowledge_root, job_id, line);
-        let _ = app.emit("arbor://progress", serde_json::json!({ "line": line }));
+        let _ = app.emit(
+            "arbor://progress",
+            jobs::progress_payload(line, Some(job_id), root),
+        );
     }
     if output.status.success() {
         Ok(())
@@ -1315,6 +1852,24 @@ fn run_local_commit_written(
             Err(stderr)
         }
     }
+}
+
+/// The worker call that commits a job's paths without syncing.
+pub fn commit_written_args(root: &str, message: &str, index: bool, paths: &[String]) -> Vec<String> {
+    let mut sub_args = vec![
+        "commit-written".to_string(),
+        "--root".to_string(),
+        root.to_string(),
+        "--message".to_string(),
+        message.to_string(),
+        "--no-sync".to_string(),
+    ];
+    if index {
+        sub_args.push("--index".to_string());
+    }
+    sub_args.push("--".to_string());
+    sub_args.extend(paths.iter().cloned());
+    sub_args
 }
 
 /// What a remote job runs; built by pure constructors so tests can check it.
@@ -1382,189 +1937,89 @@ impl RemoteJobSpec {
     }
 }
 
+/// A remote (SSH) worker for one job, on its own thread: upload the class, run the worker with
+/// `--no-commit`, bring back what it wrote, commit it locally (even after a failed run).
 #[cfg(feature = "desktop-runtime")]
-fn spawn_remote_job_stream(
-    app: tauri::AppHandle,
+fn spawn_remote_job(
+    running: RunningJob,
     app_dir: PathBuf,
     app_data_dir: PathBuf,
-    root: String,
-    job_id: String,
-    operation: &'static str,
     provider_id: String,
-    _provider_label: String,
     transport: WorkerTransport,
     spec: RemoteJobSpec,
+    from_text_file: Option<crate::job_scheduler::RemoveOnDrop>,
 ) {
     use crate::auth_cache;
-    use crate::jobs::{self, JobStatus, SharedCoordinator};
+    use crate::jobs::JobStatus;
     use crate::remote_job::{run_remote_job, SystemRemoteOps};
-    use tauri::{Emitter, Manager};
+    use tauri::Manager;
 
-    let auth_cache_key = auth_cache::auth_cache_key(&transport, &provider_id);
+    let auth_cache_key = auth_cache::auth_cache_key(&transport, &effective_provider_id(&provider_id).to_string());
     std::thread::spawn(move || {
-        let _from_text_cleanup = spec
-            .from_text_file
-            .as_ref()
-            .map(|path| RemoveOnDrop(path.clone()));
-        let release = |app: &tauri::AppHandle, job_id: &str| {
-            if let Some(state) = app.try_state::<SharedCoordinator>() {
-                if let Ok(mut guard) = state.lock() {
-                    guard.finish(job_id);
-                }
-            }
-        };
+        let _from_text = from_text_file;
+        let root = running.root().to_string();
+        let job_id = running.ticket.id.clone();
         let knowledge_root = PathBuf::from(&root);
         let endpoint = match validate_ssh(&transport) {
             Ok(e) => e,
             Err(e) => {
-                let _ = jobs::finish_job(
-                    &knowledge_root,
-                    &job_id,
-                    JobStatus::Failed,
-                    -1,
-                    Some(e.clone()),
-                );
-                release(&app, &job_id);
+                running.finish(JobStatus::Failed, -1, Some(e), None);
                 return;
             }
         };
-        let mut ops = match SystemRemoteOps::new(endpoint.clone(), &app_data_dir) {
+        let mut ops = match SystemRemoteOps::new(endpoint.clone(), &app_data_dir, Some(&job_id)) {
             Ok(o) => o,
             Err(e) => {
-                let _ = jobs::finish_job(
-                    &knowledge_root,
-                    &job_id,
-                    JobStatus::Failed,
-                    -1,
-                    Some(e.clone()),
-                );
-                release(&app, &job_id);
+                running.finish(JobStatus::Failed, -1, Some(e), None);
                 return;
             }
         };
+        // A cancel that landed before the cancel handle existed left its file behind.
+        if cancel_file_path(&job_id).is_file() {
+            let _ = crate::remote_job::RemoteOps::kill(&mut ops);
+        }
         let req = spec.into_request(endpoint, knowledge_root.clone());
-        let app_commit = app.clone();
-        let app_dir_commit = app_dir.clone();
-        let job_id_commit = job_id.clone();
-        let root_commit = root.clone();
-        let emit_app = app.clone();
-        let emit_root = knowledge_root.clone();
-        let emit_job = job_id.clone();
         let auth_key = auth_cache_key.clone();
-        let mut emit_line = move |line: &str| {
+        let mut emit_line = |line: &str| {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
                 if value.get("type").and_then(|t| t.as_str()) == Some("auth_failed") {
                     auth_cache::invalidate_auth_cache_key(&auth_key);
                 }
             }
-            let _ = jobs::append_event(&emit_root, &emit_job, line);
-            let _ = emit_app.emit("arbor://progress", serde_json::json!({ "line": line }));
+            running.line(line);
         };
         let outcome = run_remote_job(
             &mut ops,
             &req,
             &mut |paths, msg, idx| {
                 run_local_commit_written(
-                    &app_dir_commit,
+                    &app_dir,
                     &knowledge_root,
-                    &job_id_commit,
-                    &root_commit,
+                    &job_id,
+                    &root,
                     paths,
                     msg,
                     idx,
-                    &app_commit,
-                )
+                    &running.app,
+                )?;
+                running.app.state::<crate::jobs::JobHub>().note_commit(&root);
+                Ok(())
             },
             Some(&mut emit_line),
         );
 
-        let (status, summary) = if outcome.killed {
+        let (status, summary) = if outcome.killed && outcome.error.is_none() {
             (JobStatus::Cancelled, None)
         } else if let Some(err) = outcome.error {
             (JobStatus::Failed, Some(err))
         } else {
             (JobStatus::Succeeded, None)
         };
-        let code = if status == JobStatus::Failed {
-            -1
-        } else {
-            0
-        };
-        let _ = jobs::finish_job(&knowledge_root, &job_id, status, code, summary.clone());
+        let code = if status == JobStatus::Failed { -1 } else { 0 };
         auth_cache::invalidate_if_auth_failure_for_key(summary.as_deref(), &auth_cache_key);
-        release(&app, &job_id);
-        let _ = app.emit(
-            "arbor://job-finished",
-            serde_json::json!({
-                "job_id": job_id,
-                "status": status.as_str(),
-                "summary": summary,
-                "operation": operation,
-                "root": root,
-            }),
-        );
-        notify_terminal(&app, operation, status, summary.as_deref());
+        drop(ops);
+        running.finish(status, code, summary, None);
     });
-}
-
-#[cfg(feature = "desktop-runtime")]
-pub fn spawn_remote_update_stream(
-    app: tauri::AppHandle,
-    app_dir: PathBuf,
-    app_data_dir: PathBuf,
-    root: String,
-    provider_id: String,
-    job_id: String,
-    transport: WorkerTransport,
-    courses: Vec<String>,
-    remote_tokens: Vec<String>,
-    plan_path: PathBuf,
-    message: String,
-) {
-    let effective = effective_provider_id(&provider_id);
-    let label = crate::settings::provider_label(effective);
-    spawn_remote_job_stream(
-        app,
-        app_dir,
-        app_data_dir,
-        root,
-        job_id,
-        "update",
-        effective.to_string(),
-        label,
-        transport,
-        RemoteJobSpec::update(courses, remote_tokens, plan_path, message),
-    );
-}
-
-#[cfg(feature = "desktop-runtime")]
-pub fn spawn_remote_generate_stream(
-    app: tauri::AppHandle,
-    app_dir: PathBuf,
-    app_data_dir: PathBuf,
-    root: String,
-    provider_id: String,
-    job_id: String,
-    transport: WorkerTransport,
-    course: String,
-    skill: String,
-    remote_tokens: Vec<String>,
-    from_text_path: Option<PathBuf>,
-) {
-    let effective = effective_provider_id(&provider_id);
-    let label = crate::settings::provider_label(effective);
-    spawn_remote_job_stream(
-        app,
-        app_dir,
-        app_data_dir,
-        root,
-        job_id,
-        "generate",
-        effective.to_string(),
-        label,
-        transport,
-        RemoteJobSpec::generate(&course, &skill, remote_tokens, from_text_path),
-    );
 }
 
 #[cfg(feature = "desktop-runtime")]
@@ -1688,6 +2143,49 @@ mod tests {
         }
         let builder = without_test_modules(include_str!("worker.rs"));
         assert!(builder.contains("let mut command = Command::new(program);\n    scrub_agent_env(&mut command);"));
+    }
+
+    #[test]
+    fn launch_ticket_runs_the_lock_wait_off_the_callers_thread() {
+        // council C3: `advance` launches tickets one by one before it spawns owed syncs, and
+        // start_update launches from a Tauri command. The git.lock wait must never run on
+        // those threads, or one library's sync stalls every other library.
+        let production = without_test_modules(include_str!("worker.rs"));
+        let start = production.find("pub fn launch_ticket(").expect("launch_ticket exists");
+        let rest = &production[start..];
+        let body = &rest[..rest.find("\n\u{7d}\n").expect("launch_ticket ends")];
+        assert!(
+            body.contains("std::thread::spawn(move || launch_ticket_now(app, ticket))"),
+            "{body}"
+        );
+        assert!(!body.contains("wait_for_repo_lock"), "{body}");
+        // ...and the wait itself gives up when the job's cancel file appears.
+        let now = production.find("fn launch_ticket_now(").expect("launch_ticket_now exists");
+        let rest = &production[now..];
+        let body = &rest[..rest.find("\n\u{7d}\n").expect("launch_ticket_now ends")];
+        assert!(body.contains("|| cancel_file.exists()"), "{body}");
+        assert!(body.contains("JobStatus::Cancelled"), "{body}");
+    }
+
+    #[test]
+    fn launch_ticket_waits_out_a_running_sync_before_it_starts_the_job() {
+        // launch_ticket needs a running app, so check its order in the source: the hub has
+        // written jobs-running by the time it runs, and the worker may only start after the
+        // library's git.lock has been taken and let go once (council C1; the lock itself is
+        // proved in jobs.rs `launch_waits_for_a_sync_that_holds_the_repo_lock_…`).
+        let production = without_test_modules(include_str!("worker.rs"));
+        let start = production
+            .find("fn launch_ticket_now(")
+            .expect("launch_ticket_now exists");
+        let rest = &production[start..];
+        let body = &rest[..rest.find("\n}\n").expect("launch_ticket ends")];
+        let take = body.find("hub.take_spec(").expect("takes the launch details");
+        let wait = body
+            .find("crate::jobs::wait_for_repo_lock_unless(")
+            .expect("launch_ticket waits for the repo lock");
+        let started = body.find("mark_started(").expect("marks the row started");
+        let run = body.find("run_update_job(").expect("runs the job");
+        assert!(take < wait && wait < started && started < run, "{body}");
     }
 
     #[test]
@@ -1834,6 +2332,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
         assert!(args.ends_with(&["--provider".into(), "fake".into()]));
         assert!(!args.contains(&"--model".to_string()));
@@ -1850,6 +2349,7 @@ mod tests {
             "codex",
             None,
             false,
+            None,
             None,
         );
         assert!(args.contains(&"--force".to_string()));
@@ -1873,6 +2373,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
         assert!(args.ends_with(&["--provider".into(), "fake".into()]));
     }
@@ -1888,6 +2389,7 @@ mod tests {
             "grok",
             None,
             false,
+            None,
             None,
         );
         assert!(args.ends_with(&[
@@ -1941,6 +2443,7 @@ mod tests {
             Some(&digests),
             false,
             None,
+            None,
         );
         assert!(args.contains(&"--digests".to_string()));
         assert!(args.contains(&"Bio/digests/a.md,Bio/digests/b.md".to_string()));
@@ -1975,6 +2478,7 @@ mod tests {
             Some(&digests),
             true,
             None,
+            None,
         );
         assert!(!args.contains(&"--digests".to_string()));
         assert!(!args.contains(&"--full".to_string()));
@@ -1988,6 +2492,7 @@ mod tests {
                 "Bio".to_string(),
                 "--skill".to_string(),
                 "concepts".to_string(),
+                "--no-commit".to_string(),
                 "--provider".to_string(),
                 "fake".to_string(),
             ]
@@ -2023,6 +2528,7 @@ mod tests {
             Some(&forms),
             true,
             None,
+            None,
         );
         assert!(args.contains(&"--full".to_string()));
         assert!(args.contains(&"Bio/digests/a.md,Bio/digests/b.md".to_string()));
@@ -2042,6 +2548,7 @@ mod tests {
             Some(&digests),
             false,
             Some(tmp),
+            None,
         );
         assert!(args.contains(&"--from-text-file".to_string()));
         assert!(args.contains(&tmp.to_string()));
@@ -2570,5 +3077,340 @@ mod tests {
             "high water {}",
             TEST_SPAWN_HIGH_WATER.load(Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn cancel_and_plan_paths_are_per_job() {
+        let a_cancel = cancel_file_path("job-a");
+        let b_cancel = cancel_file_path("job-b");
+        assert_ne!(a_cancel, b_cancel);
+        assert_eq!(
+            a_cancel.file_name().and_then(|n| n.to_str()),
+            Some("arbor-cancel-job-a.flag")
+        );
+        assert_eq!(a_cancel.parent(), Some(std::env::temp_dir().as_path()));
+
+        let a_plan = plan_file_path("job-a");
+        assert_ne!(a_plan, plan_file_path("job-b"));
+        assert_eq!(
+            a_plan.file_name().and_then(|n| n.to_str()),
+            Some("arbor-plan-job-a.json")
+        );
+    }
+
+    #[test]
+    fn update_args_carry_the_per_job_paths_and_leave_the_commit_to_rust() {
+        let cancel = cancel_file_path("job-7").to_string_lossy().into_owned();
+        let plan = plan_file_path("job-7").to_string_lossy().into_owned();
+        let args = update_sub_args("/k", "m", "claude", &cancel, &plan);
+        let after = |flag: &str| {
+            let at = args.iter().position(|a| a == flag).expect(flag);
+            args[at + 1].clone()
+        };
+        assert_eq!(after("--cancel-file"), cancel);
+        assert_eq!(after("--plan"), plan);
+        assert!(args.contains(&"--no-commit".to_string()));
+    }
+
+    #[test]
+    fn generate_args_carry_the_cancel_file_and_leave_the_commit_to_rust() {
+        let args = generate_sub_args(
+            "/k",
+            "Bio",
+            "flashcards",
+            false,
+            Some("m".into()),
+            "claude",
+            None,
+            false,
+            None,
+            Some("/tmp/arbor-cancel-job-9.flag"),
+        );
+        let at = args.iter().position(|a| a == "--cancel-file").expect("cancel flag");
+        assert_eq!(args[at + 1], "/tmp/arbor-cancel-job-9.flag");
+        assert!(args.contains(&"--no-commit".to_string()));
+
+        let without = generate_sub_args(
+            "/k", "Bio", "flashcards", false, None, "claude", None, false, None, None,
+        );
+        assert!(!without.contains(&"--cancel-file".to_string()));
+    }
+
+    #[cfg(unix)]
+    fn job_argv(script: &Path) -> Vec<String> {
+        let path = script.to_string_lossy().into_owned();
+        resolve_worker_argv(
+            &|key| (key == "ARBOR_WORKER_CMD").then(|| path.clone()),
+            "/unused",
+            &["update", "--root", "/k"],
+            None,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_job_process_commits_after_a_nonzero_exit_when_commit_paths_were_emitted() {
+        let script = fake_worker_script(
+            "partial",
+            "echo '{\"type\":\"run_started\"}'\n\
+             echo '{\"type\":\"commit_paths\",\"paths\":[\"Bio/digests/a.md\",\"Bio/arbor-course.json\"]}'\n\
+             echo '{\"type\":\"run_done\"}'\n\
+             exit 1",
+        );
+        let mut lines = Vec::new();
+        let mut committed_with = Vec::new();
+        let outcome = run_job_process(
+            &job_argv(&script),
+            &[],
+            |line| lines.push(line.to_string()),
+            |paths| {
+                committed_with.push(paths.to_vec());
+                Ok(())
+            },
+        );
+        let _ = std::fs::remove_file(script);
+        assert_eq!(outcome.exit_code, 1, "the worker's own exit code is kept");
+        assert_eq!(
+            outcome.commit_paths,
+            vec!["Bio/digests/a.md".to_string(), "Bio/arbor-course.json".to_string()]
+        );
+        assert!(outcome.committed);
+        assert_eq!(outcome.commit_error, None);
+        assert_eq!(
+            committed_with,
+            vec![vec!["Bio/digests/a.md".to_string(), "Bio/arbor-course.json".to_string()]]
+        );
+        assert_eq!(lines.len(), 3, "every worker line reaches on_line");
+        assert_eq!(outcome.terminal_line, r#"{"type":"run_done"}"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_job_process_does_not_commit_without_commit_paths() {
+        let script = fake_worker_script(
+            "nopaths",
+            "echo '{\"type\":\"cancelled\"}'\nexit 0",
+        );
+        let mut commits = 0;
+        let outcome = run_job_process(
+            &job_argv(&script),
+            &[],
+            |_| {},
+            |_| {
+                commits += 1;
+                Ok(())
+            },
+        );
+        let _ = std::fs::remove_file(script);
+        assert_eq!(commits, 0);
+        assert!(!outcome.committed);
+        assert!(outcome.commit_paths.is_empty());
+        assert_eq!(outcome.exit_code, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_job_process_reports_a_failed_commit_without_losing_the_exit_code() {
+        let script = fake_worker_script(
+            "badcommit",
+            "echo '{\"type\":\"commit_paths\",\"paths\":[\"Bio/a.md\"]}'\nexit 0",
+        );
+        let outcome = run_job_process(
+            &job_argv(&script),
+            &[],
+            |_| {},
+            |_| Err("index.lock exists".to_string()),
+        );
+        let _ = std::fs::remove_file(script);
+        assert_eq!(outcome.exit_code, 0);
+        assert!(!outcome.committed);
+        assert_eq!(outcome.commit_error.as_deref(), Some("index.lock exists"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_job_process_passes_extra_env_to_the_worker() {
+        let script = fake_worker_script(
+            "env",
+            "echo \"{\\\"type\\\":\\\"seen\\\",\\\"v\\\":\\\"$ARBOR_JOB_TEST_ENV\\\"}\"",
+        );
+        let mut lines = Vec::new();
+        run_job_process(
+            &job_argv(&script),
+            &[("ARBOR_JOB_TEST_ENV", "42")],
+            |line| lines.push(line.to_string()),
+            |_| Ok(()),
+        );
+        let _ = std::fs::remove_file(script);
+        assert_eq!(lines, vec![r#"{"type":"seen","v":"42"}"#.to_string()]);
+    }
+
+    #[test]
+    fn run_job_process_reports_a_missing_uv_project_as_an_outcome() {
+        // The early exit still returns an outcome, with the error as a worker line, so the
+        // caller ends the job instead of leaving it running.
+        let argv: Vec<String> = ["uv", "run", "--project", "/nonexistent/arbor/python", "arbor-worker", "update"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut lines = Vec::new();
+        let mut commits = 0;
+        let outcome = run_job_process(
+            &argv,
+            &[],
+            |line| lines.push(line.to_string()),
+            |_| {
+                commits += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(commits, 0);
+        assert_eq!(outcome.exit_code, -1);
+        assert!(!outcome.committed);
+        let value: serde_json::Value = serde_json::from_str(&outcome.terminal_line).unwrap();
+        assert_eq!(value["type"], "error");
+        assert!(value["message"].as_str().unwrap().contains("ARBOR_REPO_DIR"));
+        assert_eq!(lines, vec![outcome.terminal_line.clone()]);
+    }
+
+    #[test]
+    fn run_job_process_reports_a_worker_that_cannot_start_as_an_outcome() {
+        let argv = vec!["/nonexistent/arbor-worker-binary".to_string(), "update".to_string()];
+        let mut lines = Vec::new();
+        let outcome = run_job_process(&argv, &[], |line| lines.push(line.to_string()), |_| Ok(()));
+        assert_eq!(outcome.exit_code, -1);
+        let value: serde_json::Value = serde_json::from_str(&outcome.terminal_line).unwrap();
+        assert_eq!(value["type"], "error");
+        assert!(value["message"].as_str().unwrap().starts_with("failed to launch worker"));
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn owed_sync_args_manual_sync_has_no_if_enabled_and_a_commit_sync_has() {
+        use crate::job_scheduler::SyncKind;
+        assert_eq!(
+            owed_sync_args("/k", SyncKind::Manual),
+            vec!["sync", "--root", "/k"]
+        );
+        assert_eq!(
+            owed_sync_args("/k", SyncKind::Commit),
+            vec!["sync", "--root", "/k", "--if-enabled"]
+        );
+    }
+
+    #[test]
+    fn classify_sync_result_forwards_sync_done_only_when_a_clean_sync_changed_head() {
+        use crate::job_scheduler::SyncOutcome;
+
+        let pulled = classify_sync_result(Ok(serde_json::json!({
+            "ok": true, "action": "integrated", "commit": "55f96fc", "head_changed": true
+        })));
+        assert_eq!(pulled.outcome, SyncOutcome::Ok);
+        let line: serde_json::Value =
+            serde_json::from_str(pulled.done_line.as_deref().expect("a pull must reload the library"))
+                .unwrap();
+        assert_eq!(line["type"], "sync_done");
+        assert_eq!(line["action"], "integrated");
+        assert_eq!(line["commit"], "55f96fc");
+
+        let pushed = classify_sync_result(Ok(serde_json::json!({
+            "ok": true, "action": "pushed", "commit": "6d6660d", "head_changed": false
+        })));
+        assert!(pushed.done_line.is_none());
+        let skipped = classify_sync_result(Ok(serde_json::json!({
+            "ok": true, "action": "skipped", "reason": "off"
+        })));
+        assert!(skipped.done_line.is_none());
+        let failed = classify_sync_result(Err("boom".to_string()));
+        assert!(failed.done_line.is_none());
+    }
+
+    #[test]
+    fn classify_sync_result_maps_a_clean_report_a_conflict_event_a_conflict_report_and_an_error() {
+        use crate::job_scheduler::SyncOutcome;
+
+        let clean = classify_sync_result(Ok(serde_json::json!({"ok": true, "action": "pushed"})));
+        assert_eq!(clean.outcome, SyncOutcome::Ok);
+        assert!(clean.conflict_line.is_none() && clean.warning.is_none());
+
+        // `sync --if-enabled` exits 2 after printing the conflict event itself.
+        let event = classify_sync_result(Ok(
+            serde_json::json!({"type": "sync_conflict", "files": ["Bio/course.md"], "message": "m"}),
+        ));
+        assert_eq!(event.outcome, SyncOutcome::Conflict);
+        let line: serde_json::Value = serde_json::from_str(&event.conflict_line.unwrap()).unwrap();
+        assert_eq!(line["type"], "sync_conflict");
+        assert_eq!(line["files"][0], "Bio/course.md");
+
+        // A plain `sync` reports the conflict as a result instead.
+        let report = classify_sync_result(Ok(
+            serde_json::json!({"ok": false, "action": "conflict", "files": ["A.md", "B.md"]}),
+        ));
+        assert_eq!(report.outcome, SyncOutcome::Conflict);
+        let line: serde_json::Value = serde_json::from_str(&report.conflict_line.unwrap()).unwrap();
+        assert_eq!(line["type"], "sync_conflict");
+        assert_eq!(line["message"], "Sync conflict in: A.md, B.md");
+
+        let failed = classify_sync_result(Err("network down".to_string()));
+        assert_eq!(failed.outcome, SyncOutcome::Failed);
+        assert_eq!(failed.warning.as_deref(), Some("network down"));
+        assert!(failed.conflict_line.is_none());
+    }
+
+    #[test]
+    fn reports_sync_conflict_reads_the_conflict_event_and_the_conflict_report_and_nothing_else() {
+        assert!(reports_sync_conflict(&serde_json::json!({"type": "sync_conflict", "files": ["A.md"]})));
+        assert!(reports_sync_conflict(
+            &serde_json::json!({"ok": false, "action": "conflict", "files": ["A.md"]})
+        ));
+        assert!(!reports_sync_conflict(&serde_json::json!({"ok": true, "action": "pushed"})));
+        assert!(!reports_sync_conflict(&serde_json::json!({"ok": true, "action": "conflict"})));
+        assert!(!reports_sync_conflict(&serde_json::json!({"id": "fc-1"})));
+        assert!(!reports_sync_conflict(&serde_json::json!(["conflict"])));
+    }
+
+    #[test]
+    fn root_arg_names_the_library_a_worker_call_runs_in() {
+        assert_eq!(root_arg(&["append-card", "--root", "/k", "--course", "A"]), Some("/k"));
+        assert_eq!(root_arg(&["sync", "--root", "/k"]), Some("/k"));
+        assert_eq!(root_arg(&["list-courses"]), None);
+        assert_eq!(root_arg(&["sync", "--root"]), None, "a flag with no value names nothing");
+        assert_eq!(root_arg(&["x", "--course", "--root"]), None);
+    }
+
+    #[test]
+    fn commit_written_args_always_pass_no_sync_and_list_the_paths_after_the_separator() {
+        let paths = vec!["Bio/digests/a.md".to_string(), "Bio/course.md".to_string()];
+        assert_eq!(
+            commit_written_args("/k", "Update Bio", false, &paths),
+            vec![
+                "commit-written", "--root", "/k", "--message", "Update Bio", "--no-sync", "--",
+                "Bio/digests/a.md", "Bio/course.md",
+            ]
+        );
+        let indexed = commit_written_args("/k", "m", true, &paths);
+        assert!(indexed.contains(&"--no-sync".to_string()));
+        let index_at = indexed.iter().position(|a| a == "--index").unwrap();
+        let separator_at = indexed.iter().position(|a| a == "--").unwrap();
+        assert!(index_at < separator_at, "--index is a flag, not a path");
+    }
+
+    #[test]
+    fn update_plan_json_keeps_picked_files_and_empties_them_for_a_plan_at_start_job() {
+        let picked = vec![crate::job_scheduler::Selection {
+            path: "Bio/a.pdf".to_string(),
+            ranges: None,
+        }];
+        let courses = vec!["Bio".to_string()];
+
+        let manual: serde_json::Value =
+            serde_json::from_str(&update_plan_json(&picked, &courses, false)).unwrap();
+        assert_eq!(manual["selections"][0]["path"], "Bio/a.pdf");
+        assert_eq!(manual["courses"], serde_json::json!(["Bio"]));
+
+        let watch: serde_json::Value =
+            serde_json::from_str(&update_plan_json(&picked, &courses, true)).unwrap();
+        assert_eq!(watch["selections"], serde_json::json!([]));
+        assert_eq!(watch["courses"], serde_json::json!(["Bio"]));
     }
 }
