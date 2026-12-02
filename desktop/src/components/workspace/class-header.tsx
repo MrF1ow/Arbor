@@ -28,7 +28,7 @@ export function ClassHeader({
   onClearScope: () => void;
   /** Before the title (Ask: Show chats while the Chats list is hidden). */
   leading?: ReactNode;
-  /** At the right edge (Ask: the Course select). */
+  /** At the right edge (the Voice prompt button; Ask adds the Course select). */
   trailing?: ReactNode;
 }) {
   const practice = location.mode === "practice";

@@ -11,6 +11,7 @@ import { PreviewBarSlotContext } from "~/components/workspace/preview-bar";
 import { SelectionTray } from "~/components/workspace/selection-tray";
 import { useExamDate } from "~/components/workspace/use-exam-date";
 import { useLectureRows } from "~/components/workspace/use-lecture-rows";
+import { VoicePromptButton } from "~/components/workspace/voice-prompt-button";
 import {
   pickReadTarget,
   showsLectureColumn,
@@ -50,7 +51,7 @@ export function ClassWorkspace({ course }: { course: string }) {
   const { lectures: lecturesParam } = useSearch({ strict: false }) as { lectures?: string };
   const navigate = useNavigate();
 
-  const { rows, reading, loading } = useLectureRows(activeRoot, course);
+  const { rows, digests, reading, loading } = useLectureRows(activeRoot, course);
   const storedTicked = useTickedLectures(activeRoot, course);
   const setScope = useLectureSelectionStore((s) => s.setScope);
   const clear = useLectureSelectionStore((s) => s.clear);
@@ -117,6 +118,8 @@ export function ClassWorkspace({ course }: { course: string }) {
     }
   };
 
+  const voicePrompt = <VoicePromptButton root={activeRoot} course={course} digests={digests} ticked={ticked} />;
+
   const column = (extra?: { className?: string; onNavigate?: () => void; inSheet?: boolean }) => (
     <LectureColumn
       root={activeRoot}
@@ -143,6 +146,7 @@ export function ClassWorkspace({ course }: { course: string }) {
           readSlug={readSlug}
           scope={scopeLabel(rows, ticked)}
           onClearScope={clearScope}
+          trailing={voicePrompt}
         />
       )}
       <div className="flex min-h-0 flex-1">
@@ -162,7 +166,12 @@ export function ClassWorkspace({ course }: { course: string }) {
               scope={null}
               onClearScope={clearScope}
               leading={<ShowChatsButton />}
-              trailing={<AskCourseSelect root={activeRoot} course={course} />}
+              trailing={
+                <>
+                  {voicePrompt}
+                  <AskCourseSelect root={activeRoot} course={course} />
+                </>
+              }
             />
           ) : null}
           {columnMode ? (
@@ -183,6 +192,7 @@ export function ClassWorkspace({ course }: { course: string }) {
                 data-testid="preview-bar-right"
                 className="min-w-0 truncate text-caption text-muted-foreground"
               />
+              {voicePrompt}
             </div>
           ) : null}
           <PreviewBarSlotContext.Provider value={barSlot}>
