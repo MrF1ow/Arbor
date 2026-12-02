@@ -257,7 +257,7 @@ function JobRow({
       <td className="px-3 py-3 align-middle text-caption text-muted-foreground">
         <JobResult job={job} held={held} />
       </td>
-      <td className="px-4 py-2 text-right align-middle">
+      <td className="px-3 py-2 text-right align-middle">
         {job.status === "running" || job.status === "queued" ? (
           <Button
             variant="outline"
@@ -406,7 +406,8 @@ export function JobsView({
                 <col />
                 <col className="w-22" />
                 <col className="w-28" />
-                <col className="w-16" />
+                {/* Wide enough for a row's own Cancel button, which every running or queued row has. */}
+                <col className="w-26" />
               </colgroup>
               <thead>
                 <tr className="sticky top-0 z-dropdown bg-muted">
