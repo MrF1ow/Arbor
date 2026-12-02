@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from arbor_worker.alignment import AlignmentStatus, PageRange, align_fingerprints
@@ -22,6 +22,9 @@ class PendingSource:
     suggested_ranges: list[PageRange]
     alignment_status: AlignmentStatus
     previously_digested: bool
+    # Pages already digested from this exact file (same hash): a queued job whose
+    # selection lies wholly inside them skips it (plan Q22). Not in plan_to_dict.
+    digested_pages: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,10 @@ class UpdatePlan:
     # Courses whose notebook a cancel left unbuilt: Update rebuilds each one
     # even when no source changed (see CourseManifest.synthesis_pending).
     synthesis_pending: list[str] = field(default_factory=list)
+    # Sources found on disk whose digest is current: a queued job whose selection
+    # an earlier job already digested drops them instead of failing (plan Q22).
+    # Not part of plan_to_dict: only run_update reads it.
+    current: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -50,6 +57,7 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
     )
     manifests: dict[str, CourseManifest] = {}
     pending: list[PendingSource] = []
+    current: list[str] = []
 
     for src in sources:
         course_rel = str(src.course_dir)
@@ -62,6 +70,7 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
         abs_path = root / src.path
         source_hash = hash_file(abs_path)
         if manifest.is_current(rel, source_hash):
+            current.append(rel)
             continue
 
         page_count = count_pages(abs_path, src.source_type)
@@ -85,12 +94,30 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
                 suggested_ranges=suggested_ranges,
                 alignment_status=alignment_status,
                 previously_digested=previous is not None,
+                digested_pages=_digested_pages(manifest, rel, source_hash, page_count),
             )
         )
 
     return UpdatePlan(
         pending=pending,
         synthesis_pending=_synthesis_pending_courses(root, settings),
+        current=current,
+    )
+
+
+def scope_plan(plan: UpdatePlan, courses: list[str]) -> UpdatePlan:
+    """The part of a plan that belongs to the given classes.
+
+    A job touches only its own classes: sources and owed notebooks of every other
+    class drop out, so a running job never rebuilds a class another job is
+    working on (plan Q14).
+    """
+    wanted = set(courses)
+    return replace(
+        plan,
+        pending=[p for p in plan.pending if p.course in wanted],
+        synthesis_pending=[c for c in plan.synthesis_pending if c in wanted],
+        current=[c for c in plan.current if c.split("/", 1)[0] in wanted],
     )
 
 
@@ -143,6 +170,61 @@ def plan_to_dict(plan: UpdatePlan) -> dict:
             for p in plan.pending
         ]
     }
+
+
+def drop_already_digested(
+    plan: UpdatePlan,
+    selections: dict[str, list[PageRange] | None],
+) -> tuple[dict[str, list[PageRange] | None], list[str]]:
+    """Split off the selections an earlier job already finished.
+
+    A job that queued behind another may find its work done by the time it runs.
+    A selected file whose digest is current is dropped, and so is a pending file
+    whose every selected range lies in pages already digested from this exact
+    file. Those paths are returned (sorted) beside the selections that remain; a
+    file that is neither pending nor current stays in the selections so
+    apply_selections still rejects it as unknown (plan Q22).
+    """
+    pending = {p.path: p for p in plan.pending}
+    digested: list[str] = []
+    remaining: dict[str, list[PageRange] | None] = {}
+    for path, ranges in selections.items():
+        source = pending.get(path)
+        if source is None:
+            finished = path in plan.current
+        else:
+            finished = bool(ranges) and all(
+                _in_pages(r, source.digested_pages) for r in ranges
+            )
+        if finished:
+            digested.append(path)
+        else:
+            remaining[path] = ranges
+    return remaining, sorted(digested)
+
+
+def _in_pages(page_range: PageRange, pages: frozenset[int]) -> bool:
+    # A reversed range is no range: leave it for apply_selections to reject.
+    return page_range.start <= page_range.end and all(
+        page in pages for page in range(page_range.start, page_range.end + 1)
+    )
+
+
+def _digested_pages(
+    manifest: CourseManifest,
+    rel: str,
+    source_hash: str,
+    page_count: int,
+) -> frozenset[int]:
+    """The pages digested from this exact file; none when the file has changed since."""
+    stored = manifest.get_source(rel)
+    if stored is None or stored.source_hash != source_hash:
+        return frozenset()
+    return frozenset(
+        page
+        for page, fingerprint in enumerate(stored.page_fingerprints[:page_count], start=1)
+        if fingerprint
+    )
 
 
 def apply_selections(

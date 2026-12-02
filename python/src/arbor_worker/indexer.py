@@ -11,6 +11,7 @@ from arbor_worker.schemas.study.quiz import QuizPack
 from arbor_worker.settings import WorkerSettings, default_settings
 
 DB_NAME = "arbor.db"
+BUSY_TIMEOUT_MS = 5000
 TITLE_RE = re.compile(r"^#\s+(.+)", re.MULTILINE)
 PAGE_MARKER_RE = re.compile(r"<!--\s*arbor-pages:(\d+)-(\d+)\s*-->")
 
@@ -25,7 +26,12 @@ def db_path(root: Path) -> Path:
 def open_db(root: Path) -> sqlite3.Connection:
     path = db_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    # Several worker processes (and the desktop's jobs table) share this file:
+    # WAL lets readers and one writer overlap, and a busy writer waits instead of
+    # failing with "database is locked".
+    conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000)
+    conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
         """
         CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(

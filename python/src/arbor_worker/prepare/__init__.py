@@ -35,6 +35,39 @@ def prepare_source(
     runner=None,
     which=None,
     force_images: bool = False,
+    cancel_check=None,
+) -> "PrepareResult":
+    """Prepare a source into _arbor_cache/<hash>/, once per hash at a time.
+
+    The same file in two classes shares one cache directory, so a second job
+    waits for the first, then resumes from its finished cache. While it waits,
+    cancel_check is polled and a cancel raises cache.LockCancelled.
+    """
+    with cache.lock(source_hash, cancel_check):
+        return _prepare_source_locked(
+            source,
+            source_type,
+            source_hash,
+            cache,
+            settings,
+            on_warning=on_warning,
+            runner=runner,
+            which=which,
+            force_images=force_images,
+        )
+
+
+def _prepare_source_locked(
+    source: Path,
+    source_type: str,
+    source_hash: str,
+    cache: CacheDir,
+    settings: WorkerSettings,
+    *,
+    on_warning=None,
+    runner=None,
+    which=None,
+    force_images: bool = False,
 ) -> "PrepareResult":
     import shutil as _shutil
     import subprocess as _subprocess

@@ -284,3 +284,130 @@ def test_commit_and_note_emits_warning_when_fallback_used(tmp_path: Path, monkey
 
     assert rev
     assert emitter.warnings == [{"message": FALLBACK_IDENTITY_NOTICE}]
+
+
+# --- parallel jobs: one lock for every committer (plan P1, Q23, Q31, Q32) ---
+
+_COMMIT_WORKER = """
+import json, sys
+from pathlib import Path
+from arbor_worker.gitstate import commit_batch
+
+root, tag, count = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+failures = []
+for i in range(count):
+    rel = Path(f"{tag}-{i}.txt")
+    (root / rel).write_text(f"{tag} {i}\\n")
+    try:
+        commit_batch(root, [rel], f"digest: {tag} {i}")
+    except Exception as exc:  # the test counts every failure
+        failures.append(str(exc))
+print(json.dumps({"failures": failures}))
+"""
+
+
+def _run_commit_workers(root: Path, tags: list[str], count: int) -> list[str]:
+    import json
+    import sys
+
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _COMMIT_WORKER, str(root), tag, str(count)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for tag in tags
+    ]
+    failures: list[str] = []
+    for proc in procs:
+        out, err = proc.communicate(timeout=240)
+        assert proc.returncode == 0, err
+        failures.extend(json.loads(out.strip().splitlines()[-1])["failures"])
+    return failures
+
+
+def test_thirty_commit_batches_from_two_processes_all_succeed(git_repo: Path):
+    failures = _run_commit_workers(git_repo, ["a", "b"], 15)
+
+    assert failures == []
+    log = subprocess.run(
+        ["git", "-C", str(git_repo), "log", "--format=%s"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert len(log) == 31  # init + 30 digests
+    status = subprocess.run(
+        ["git", "-C", str(git_repo), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert status == ""
+
+
+def test_forty_commit_batches_with_a_concurrent_git_status_reader_all_succeed(
+    git_repo: Path,
+):
+    import threading
+
+    from arbor_worker.gitstate import path_has_pending_changes
+
+    stop = threading.Event()
+    reader_errors: list[str] = []
+
+    def read_status() -> None:
+        while not stop.is_set():
+            try:
+                path_has_pending_changes(git_repo, Path("."))
+            except GitStateError as exc:
+                reader_errors.append(str(exc))
+
+    reader = threading.Thread(target=read_status)
+    reader.start()
+    try:
+        failures = _run_commit_workers(git_repo, ["w"], 40)
+    finally:
+        stop.set()
+        reader.join(timeout=30)
+
+    assert failures == []
+    assert reader_errors == []
+
+
+def test_repo_lock_is_reentrant_within_a_process(git_repo: Path):
+    from arbor_worker.gitstate import repo_lock
+
+    with repo_lock(git_repo):
+        with repo_lock(git_repo):
+            (git_repo / "nested.txt").write_text("x\n")
+            commit_batch(git_repo, [Path("nested.txt")], "digest: nested")
+
+    assert (git_repo / ".git" / "arbor-locks" / "git.lock").is_file()
+
+
+def test_repo_lock_blocks_another_process_until_released(git_repo: Path):
+    import sys
+    import time
+
+    from arbor_worker.gitstate import repo_lock
+
+    script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from arbor_worker.gitstate import repo_lock\n"
+        "t = time.monotonic()\n"
+        "with repo_lock(Path(sys.argv[1])):\n"
+        "    print(round(time.monotonic() - t, 2))\n"
+    )
+    with repo_lock(git_repo):
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script, str(git_repo)],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.6)
+        assert proc.poll() is None
+    out, _ = proc.communicate(timeout=30)
+    assert float(out.strip()) >= 0.5

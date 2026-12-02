@@ -9,7 +9,9 @@ from datetime import datetime
 from pathlib import Path
 
 from arbor_worker import cli
+from arbor_worker import commands as worker_commands
 from arbor_worker.events import parse_lines
+from ui_overhaul_fixtures import FAKE_FLASHCARDS_INTRO_JSON
 
 
 def _write_digest(root: Path, text: str = "# Cells\n\nCells divide.\n") -> Path:
@@ -210,3 +212,99 @@ def test_generate_invalid_json_leaves_prior_artifact_untouched(
     assert [event["type"] for event in events].count("skill_progress") == 2
     assert events[-1]["type"] == "skill_failed"
     assert artifact_path.read_bytes() == prior
+
+
+# --- parallel jobs: study generation is cancellable (plan P1, Q16) ---
+
+_FIXTURE_JSON = '{"skill":"fixture","course":"Biology","ok":true}'
+
+
+def test_generate_cancel_file_present_stops_before_the_first_provider_call(
+    git_repo: Path, monkeypatch, tmp_path: Path
+):
+    _write_digest(git_repo)
+    monkeypatch.setenv("ARBOR_FAKE_MD", _FIXTURE_JSON)
+    cancel = tmp_path / "cancel.flag"
+    cancel.write_text("stop")
+    head = _head(git_repo)
+
+    code, events = _run_generate(git_repo, "--cancel-file", str(cancel))
+
+    types = [e["type"] for e in events]
+    assert code == 0
+    assert "cancelled" in types
+    assert "skill_done" not in types and "skill_failed" not in types
+    assert not (git_repo / "Biology" / "study").exists()
+    assert _head(git_repo) == head
+
+
+def test_generate_cancel_file_stops_between_provider_calls_and_writes_nothing(
+    git_repo: Path, monkeypatch, tmp_path: Path
+):
+    root_digests = git_repo / "Biology" / "digests"
+    root_digests.mkdir(parents=True)
+    (root_digests / "2026-08-15.md").write_text("# Cells\n\nCells divide.\n")
+    (root_digests / "2026-08-16.md").write_text("# Tissue\n\nTissue grows.\n")
+    monkeypatch.setenv("ARBOR_FAKE_MD", FAKE_FLASHCARDS_INTRO_JSON)
+    # Two digests, two batches: the cancel arrives after the first provider call.
+    monkeypatch.setattr(worker_commands, "digest_batches", lambda sections: list(sections))
+    cancel = tmp_path / "cancel.flag"
+    calls: list[int] = []
+    real_run_skill = worker_commands.run_skill
+
+    def run_skill_then_cancel(*args, **kwargs):
+        artifact = real_run_skill(*args, **kwargs)
+        calls.append(1)
+        cancel.write_text("stop")
+        return artifact
+
+    monkeypatch.setattr(worker_commands, "run_skill", run_skill_then_cancel)
+    head = _head(git_repo)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.main(
+            [
+                "generate", "--root", str(git_repo), "--course", "Biology",
+                "--skill", "flashcards", "--provider", "fake",
+                "--cancel-file", str(cancel),
+            ]
+        )
+
+    types = [e["type"] for e in parse_lines(out.getvalue())]
+    assert code == 0
+    assert len(calls) == 1  # the second batch never ran
+    assert "cancelled" in types and "skill_done" not in types
+    assert not (git_repo / "Biology" / "study" / "flashcards.json").exists()
+    assert _head(git_repo) == head
+
+
+def test_generate_cancel_file_ends_a_blocked_provider_call(
+    git_repo: Path, monkeypatch, tmp_path: Path
+):
+    import threading
+    import time
+
+    _write_digest(git_repo)
+    monkeypatch.setenv("ARBOR_FAKE_MD", _FIXTURE_JSON)
+    monkeypatch.setenv("ARBOR_FAKE_BLOCK_ON", "Cells divide")  # holds the call open
+    cancel = tmp_path / "cancel.flag"
+    threading.Timer(0.5, lambda: cancel.write_text("stop")).start()
+    started = time.monotonic()
+
+    code, events = _run_generate(git_repo, "--cancel-file", str(cancel))
+
+    assert code == 0
+    assert time.monotonic() - started < 30  # not the fake provider's 60 s give-up
+    types = [e["type"] for e in events]
+    assert "cancelled" in types and "skill_failed" not in types
+    assert not (git_repo / "Biology" / "study").exists()
+
+
+def test_generate_without_a_cancel_file_is_unchanged(git_repo: Path, monkeypatch):
+    _write_digest(git_repo)
+    monkeypatch.setenv("ARBOR_FAKE_MD", _FIXTURE_JSON)
+
+    code, events = _run_generate(git_repo)
+
+    assert code == 0
+    assert "skill_done" in [e["type"] for e in events]

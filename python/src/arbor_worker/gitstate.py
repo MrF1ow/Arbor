@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -33,12 +37,150 @@ class _Runner(Protocol):
     ) -> subprocess.CompletedProcess: ...
 
 
+def git_command(root: Path, args: list[str]) -> list[str]:
+    """argv for a git call that does not write the repo behind the committers' backs.
+
+    --no-optional-locks is GIT_OPTIONAL_LOCKS=0: `git status` and friends stop
+    taking .git/index.lock to refresh the index, so a reader never makes a
+    concurrent commit fail (plan Q32). Writers (add, commit, rebase) take their
+    locks regardless.
+    """
+    return ["git", "--no-optional-locks", "-C", str(root), *args]
+
+
 def _git(root: Path, args: list[str], runner: _Runner) -> subprocess.CompletedProcess:
     return runner(
-        ["git", "-C", str(root), *args],
+        git_command(root, args),
         capture_output=True,
         text=True,
     )
+
+
+# --- one lock for every committer and sync in a repo (plan Q23, Q31) ---------------
+
+LOCKS_DIRNAME = "arbor-locks"
+REPO_LOCK_NAME = "git.lock"
+JOBS_RUNNING_MARKER = "jobs-running"
+SYNC_OWED_MARKER = "sync-owed"
+
+
+def _git_dir(root: Path) -> Path | None:
+    dot_git = Path(root) / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        # A worktree or submodule checkout: ".git" is a pointer file.
+        text = dot_git.read_text(errors="replace").strip()
+        if text.startswith("gitdir:"):
+            target = Path(text.split(":", 1)[1].strip())
+            return target if target.is_absolute() else (Path(root) / target).resolve()
+    return None
+
+
+def locks_dir(root: Path, *, create: bool = False) -> Path | None:
+    git_dir = _git_dir(root)
+    if git_dir is None:
+        return None
+    d = git_dir / LOCKS_DIRNAME
+    if create:
+        d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+class _RepoLockState:
+    def __init__(self) -> None:
+        self.mutex = threading.RLock()
+        self.depth = 0
+        self.fd: int | None = None
+
+
+_REPO_LOCKS: dict[str, _RepoLockState] = {}
+_REPO_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def repo_lock(root: Path) -> Iterator[None]:
+    """Serialise every commit and sync of one repo, across threads and processes.
+
+    A blocking flock on .git/arbor-locks/git.lock does the cross-process part; a
+    per-repo RLock plus a depth counter makes it re-entrant, so sync_root ->
+    migrate_derived_files -> commit_batch takes the same lock twice without
+    deadlocking. A root with no .git directory is only locked within the process.
+    """
+    root = Path(root)
+    key = str(root.resolve())
+    with _REPO_LOCKS_GUARD:
+        state = _REPO_LOCKS.setdefault(key, _RepoLockState())
+    state.mutex.acquire()
+    try:
+        if state.depth == 0:
+            locks = locks_dir(root, create=True)
+            if locks is not None:
+                fd = os.open(locks / REPO_LOCK_NAME, os.O_CREAT | os.O_RDWR, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                state.fd = fd
+        state.depth += 1
+    except BaseException:
+        state.mutex.release()
+        raise
+    try:
+        yield
+    finally:
+        state.depth -= 1
+        if state.depth == 0 and state.fd is not None:
+            try:
+                fcntl.flock(state.fd, fcntl.LOCK_UN)
+            finally:
+                os.close(state.fd)
+                state.fd = None
+        state.mutex.release()
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def jobs_running(root: Path) -> bool:
+    """True while Arbor's scheduler has a job running in this library.
+
+    The desktop writes its own PID into .git/arbor-locks/jobs-running when the
+    library's first job starts and removes it when the last one ends. A marker
+    left by a crashed app names a dead PID and counts as absent (plan Q34).
+    """
+    locks = locks_dir(root)
+    if locks is None:
+        return False
+    try:
+        text = (locks / JOBS_RUNNING_MARKER).read_text().strip()
+        return _pid_alive(int(text))
+    except (OSError, ValueError):
+        return False
+
+
+def mark_sync_owed(root: Path) -> None:
+    locks = locks_dir(root, create=True)
+    if locks is not None:
+        (locks / SYNC_OWED_MARKER).write_text("1\n")
+
+
+def clear_sync_owed(root: Path) -> None:
+    locks = locks_dir(root)
+    if locks is not None:
+        (locks / SYNC_OWED_MARKER).unlink(missing_ok=True)
 
 
 def _env_author_email_set() -> bool:
@@ -128,32 +270,33 @@ def commit_batch(
         for rel in rel_paths:
             if not _is_viewer_own_progress_path(user_dir, rel):
                 raise LibraryError(VIEWER_WRITE_DENIED)
-    add = _git(root, ["add", "--", *[str(p) for p in rel_paths]], runner)
-    if add.returncode != 0:
-        raise GitStateError(f"git add failed: {(add.stderr or '').strip()}")
-    notice: str | None = None
-    identity = git_identity_args(root, runner)
-    if identity:
-        notice = FALLBACK_IDENTITY_NOTICE
-    path_args = [str(p) for p in rel_paths]
-    commit = runner(
-        [
-            "git",
-            "-C",
-            str(root),
-            *identity,
-            "commit",
-            "-m",
-            message,
-            "--",
-            *path_args,
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if commit.returncode != 0:
-        raise GitStateError(f"git commit failed: {(commit.stderr or '').strip()}")
-    rev = _git(root, ["rev-parse", "--short", "HEAD"], runner)
+    with repo_lock(root):
+        add = _git(root, ["add", "--", *[str(p) for p in rel_paths]], runner)
+        if add.returncode != 0:
+            raise GitStateError(f"git add failed: {(add.stderr or '').strip()}")
+        notice: str | None = None
+        identity = git_identity_args(root, runner)
+        if identity:
+            notice = FALLBACK_IDENTITY_NOTICE
+        path_args = [str(p) for p in rel_paths]
+        commit = runner(
+            [
+                "git",
+                "-C",
+                str(root),
+                *identity,
+                "commit",
+                "-m",
+                message,
+                "--",
+                *path_args,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if commit.returncode != 0:
+            raise GitStateError(f"git commit failed: {(commit.stderr or '').strip()}")
+        rev = _git(root, ["rev-parse", "--short", "HEAD"], runner)
     return CommitResult(rev=rev.stdout.strip(), notice=notice)
 
 

@@ -5,6 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
+from arbor_worker.cache import LockCancelled, lock_dir
 from arbor_worker.chunk_manifest import ChunkManifest
 from arbor_worker.chunking import ChunkPlan, plan_chunks
 from arbor_worker.digest import (
@@ -71,7 +72,49 @@ def chunked_generate(
     page_offset: int = 0,
     total_pages: int | None = None,
 ) -> ChunkedResult:
-    cache_dir = Path(cache_dir)
+    """Digest a window in chunks and synthesise them.
+
+    One chunk run per cache directory at a time: a second job on the same file
+    waits, then reuses the chunks the first one finished. A cancel while it
+    waits raises ChunkCancelled before any chunk work starts.
+    """
+    try:
+        with lock_dir(Path(cache_dir), cancel_requested):
+            return _chunked_generate_locked(
+                provider,
+                source_name=source_name,
+                image_paths=image_paths,
+                model_id=model_id,
+                cwd=cwd,
+                cache_dir=Path(cache_dir),
+                chunk_size=chunk_size,
+                concurrency=concurrency,
+                emitter=emitter,
+                course_dir=course_dir,
+                cancel_requested=cancel_requested,
+                page_offset=page_offset,
+                total_pages=total_pages,
+            )
+    except LockCancelled as exc:
+        raise ChunkCancelled("Chunk generation cancelled while waiting for another job") from exc
+
+
+def _chunked_generate_locked(
+    provider: CliProvider,
+    *,
+    source_name: str,
+    image_paths: list[Path],
+    model_id: str,
+    cwd: Path,
+    cache_dir: Path,
+    chunk_size: int,
+    concurrency: int,
+    emitter,
+    course_dir: str,
+    cancel_requested,
+    page_offset: int = 0,
+    total_pages: int | None = None,
+) -> ChunkedResult:
     plans = plan_chunks(image_paths, chunk_size, page_offset=page_offset)
     plan_by_id = {p.chunk_id: p for p in plans}
     manifest = ChunkManifest.load_or_create(

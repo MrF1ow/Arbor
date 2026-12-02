@@ -145,3 +145,27 @@ def test_run_skill_does_not_retry_provider_error():
 
     assert exc.value.kind == "rate_limited"
     assert provider.calls == 1
+
+
+def test_run_with_retries_stops_before_a_retry_once_cancelled():
+    from arbor_worker.provider.errors import ProviderCancelled
+    from arbor_worker.provider.base import ProviderRequest
+    from arbor_worker.provider.fake import FakeProvider
+    from arbor_worker.skills.base import run_with_retries
+    from arbor_worker.skills.fixture import FixtureSkill
+
+    provider = FakeProvider("not json at all")
+    state = {"cancel": False}
+
+    def on_retry(attempt, error):
+        state["cancel"] = True
+
+    request = ProviderRequest(
+        prompt="p", model_id="m", cwd=Path("."), cancel_check=lambda: state["cancel"]
+    )
+    import pytest
+
+    with pytest.raises(ProviderCancelled):
+        run_with_retries(provider, request, FixtureSkill(), on_retry=on_retry)
+
+    assert len(provider.calls) == 1

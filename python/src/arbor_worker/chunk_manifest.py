@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from arbor_worker.chunking import ChunkPlan
@@ -71,7 +72,9 @@ class ChunkManifest:
 
     def save(self) -> None:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2) + "\n")
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2) + "\n")
+        os.replace(tmp, self.path)  # atomic: a reader never sees half a manifest
 
     def _sorted_chunks(self) -> list[dict]:
         return sorted(self.data["chunks"], key=lambda c: c["index"])

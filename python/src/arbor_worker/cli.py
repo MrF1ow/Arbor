@@ -40,7 +40,14 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--model", required=True, help="Model id passed to the provider.")
     up.add_argument("--provider", default="codex", choices=provider_choices())
     up.add_argument("--cancel-file", default=None, help="If this file appears, stop at the next range or action boundary.")
-    up.add_argument("--plan", default=None, help='JSON file with {"selections": [{"path", "ranges"}]}.')
+    up.add_argument(
+        "--plan",
+        default=None,
+        help=(
+            'JSON file with {"selections": [{"path", "ranges"}], "courses": ["Class"]}. '
+            "courses limits the run to those classes; empty selections then mean every pending source in them."
+        ),
+    )
     up.add_argument(
         "--no-commit",
         action="store_true",
@@ -70,6 +77,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --digests, run a full regeneration limited to those lectures.",
     )
     gen.add_argument(
+        "--cancel-file",
+        default=None,
+        dest="cancel_file",
+        help="If this file appears, stop before the next provider call and write nothing.",
+    )
+    gen.add_argument(
         "--from-text-file",
         default=None,
         dest="from_text_file",
@@ -86,6 +99,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--index",
         action="store_true",
         help="Reindex search for each distinct course in the path list.",
+    )
+    cw.add_argument(
+        "--no-sync",
+        action="store_true",
+        dest="no_sync",
+        help="Commit only: the desktop runs one `sync --if-enabled` when the library's jobs end.",
     )
     cw.add_argument(
         "paths",
@@ -230,6 +249,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print configured remote and shared mode without syncing.",
     )
+    sync.add_argument(
+        "--if-enabled",
+        action="store_true",
+        dest="if_enabled",
+        help=(
+            "Sync only when sync after commit is on and an arbor remote is set "
+            "(a no-op success otherwise); a conflict emits sync_conflict and exits 2."
+        ),
+    )
 
     sr = sub.add_parser("sync-resolve", help="Record a sync conflict resolution.")
     sr.add_argument("--root", required=True, help="Path to the Knowledge git repo.")
@@ -244,6 +272,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sc = sub.add_parser("sync-continue", help="Continue sync after resolving conflicts.")
     sc.add_argument("--root", required=True, help="Path to the Knowledge git repo.")
+
+    sab = sub.add_parser(
+        "sync-abort",
+        help="Abort a sync conflict: drop the conflict session, keep local commits.",
+    )
+    sab.add_argument("--root", required=True, help="Path to the Knowledge git repo.")
 
     lc = sub.add_parser("library-create", help="Create a shared library at a Knowledge root.")
     lc.add_argument("--root", required=True, help="Path to the Knowledge git repo.")
@@ -381,6 +415,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "sync-continue":
         from arbor_worker.commands import cmd_sync_continue
         return cmd_sync_continue(args)
+    if args.command == "sync-abort":
+        from arbor_worker.commands import cmd_sync_abort
+        return cmd_sync_abort(args)
     if args.command == "library-create":
         from arbor_worker.commands import cmd_library_create
         return cmd_library_create(args)
