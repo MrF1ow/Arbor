@@ -72,7 +72,6 @@ pub fn run() {
             commands::provider_secret_status,
             commands::start_update,
             commands::start_study_job,
-            commands::cancel_update,
             commands::cancel_job,
             commands::cancel_all_jobs,
             commands::open_folder,

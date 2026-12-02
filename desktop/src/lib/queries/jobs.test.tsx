@@ -7,16 +7,15 @@ import { qk } from "~/lib/queries/keys";
 import {
   useCancelAllJobsMutation,
   useCancelJobMutation,
-  useCancelUpdateMutation,
   useStartFlashcardJobMutation,
   useStartQuizJobMutation,
   useStartStudyJobMutation,
   useStartUpdateMutation,
 } from "~/lib/queries/jobs";
 import { createAppQueryClient } from "~/lib/query-client";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { FIXTURE_ROOT_FALL } from "~/test/fixtures/data";
-import { getMockIpcCalls } from "~/test/mock-handlers";
+import { clearMockIpcLog, getMockIpcCalls } from "~/test/mock-handlers";
 import { clearTauriMocks, installMockIpc } from "~/test/mock-ipc";
 import { renderWithProviders } from "~/test/render";
 
@@ -113,14 +112,14 @@ const callsTo = (cmd: string) => getMockIpcCalls().filter((c) => c.cmd === cmd);
 
 describe("job mutations", () => {
   beforeEach(() => {
-    useJobStore.setState({ activeJobId: null, activeUpdateJobId: null, status: "idle", lines: [] });
+    resetJobStoreForTests();
   });
 
   afterEach(() => {
     clearTauriMocks();
   });
 
-  it("useStartUpdateMutation starts every job start_update returned, the store follows the last", async () => {
+  it("useStartUpdateMutation tracks every job start_update returned on its own, each waiting for its start event", async () => {
     installMockIpc({ start_update: () => ["job-bio", "job-chem"] });
     const { client, wrapper } = setup();
     const { result } = renderHook(() => useStartUpdateMutation(FIXTURE_ROOT_FALL), { wrapper });
@@ -131,9 +130,10 @@ describe("job mutations", () => {
     });
 
     expect(ids).toEqual(["job-bio", "job-chem"]);
-    expect(useJobStore.getState().activeJobId).toBe("job-chem");
-    expect(useJobStore.getState().activeUpdateJobId).toBe("job-chem");
-    expect(useJobStore.getState().status).toBe("running");
+    const { jobs } = useJobStore.getState();
+    expect(Object.keys(jobs)).toEqual(["job-bio", "job-chem"]);
+    expect(jobs["job-bio"]).toMatchObject({ kind: "update", root: FIXTURE_ROOT_FALL, status: "queued" });
+    expect(jobs["job-chem"]).toMatchObject({ kind: "update", root: FIXTURE_ROOT_FALL, status: "queued" });
     expect(client.getQueryState(qk.jobs(FIXTURE_ROOT_FALL))).toBeUndefined();
   });
 
@@ -144,8 +144,27 @@ describe("job mutations", () => {
 
     await result.current.mutateAsync({ model: "m", selections: [{ path: "Bio/a.pdf" }] });
 
-    expect(useJobStore.getState().activeJobId).toBeNull();
-    expect(useJobStore.getState().status).toBe("idle");
+    expect(useJobStore.getState().jobs).toEqual({});
+  });
+
+  it("a study job is tracked with its class, as a study job, until its start event", async () => {
+    const calls: unknown[] = [];
+    const { Wrapper } = mount(calls);
+    const { result } = renderHook(() => useStartFlashcardJobMutation(ROOT), { wrapper: Wrapper });
+    await act(async () => {
+      await result.current.mutateAsync({
+        course: "cell-biology",
+        force: false,
+        model: "m",
+        provider: "grok",
+      });
+    });
+    expect(useJobStore.getState().jobs["job-1"]).toMatchObject({
+      kind: "study",
+      root: ROOT,
+      course: "cell-biology",
+      status: "queued",
+    });
   });
 
   it("useCancelJobMutation sends the job id as jobId (Tauri maps args by camelCase)", async () => {
@@ -158,17 +177,16 @@ describe("job mutations", () => {
     expect(callsTo("cancel_job").map((c) => c.args)).toEqual([{ jobId: "job-7" }]);
   });
 
-  it("useCancelAllJobsMutation and the old useCancelUpdateMutation both cancel every job", async () => {
+  it("useCancelAllJobsMutation cancels every job with cancel_all_jobs", async () => {
+    clearMockIpcLog();
     installMockIpc();
     const { wrapper } = setup();
     const all = renderHook(() => useCancelAllJobsMutation(), { wrapper });
-    const old = renderHook(() => useCancelUpdateMutation(), { wrapper });
 
     await all.result.current.mutateAsync();
-    await old.result.current.mutateAsync();
 
-    expect(callsTo("cancel_all_jobs")).toHaveLength(2);
-    expect(callsTo("cancel_update")).toHaveLength(0);
+    expect(callsTo("cancel_all_jobs")).toHaveLength(1);
+    expect(callsTo("cancel_job")).toHaveLength(0);
   });
 
   it("the mock start_update answers like the real command: one job id per class picked", async () => {

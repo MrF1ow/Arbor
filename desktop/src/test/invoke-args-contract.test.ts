@@ -19,6 +19,16 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
+function rustSourceFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) {
+      return rustSourceFiles(path);
+    }
+    return entry.name.endsWith(".rs") ? [path] : [];
+  });
+}
+
 type Payload = { file: string; command: string; keys: string[] };
 
 /** Every `invoke("cmd", { ...literal payload })` call: the command and the payload's top-level keys. */
@@ -77,7 +87,6 @@ describe("invoke payload keys", () => {
       "start_study_job",
       "cancel_job",
       "cancel_all_jobs",
-      "cancel_update",
       "sync_now",
       "sync_continue",
       "sync_abort",
@@ -86,6 +95,18 @@ describe("invoke payload keys", () => {
       expect(ipc, `${command} missing from the Command type`).toContain(`| "${command}"`);
       expect(mock, `${command} has no mock handler`).toContain(`case "${command}":`);
     }
+  });
+
+  it("no source file in the app or the backend still names the old single-job cancel command", () => {
+    // The name is built here so this file does not carry it either.
+    const old = ["cancel", "update"].join("_");
+    const hits = [
+      ...sourceFiles("src"),
+      ...rustSourceFiles("src-tauri/src"),
+      "src/lib/ipc.ts",
+      "src/test/mock-handlers.ts",
+    ].filter((file) => readFileSync(file, "utf8").includes(old));
+    expect(hits).toEqual([]);
   });
 
   it("sends only camelCase keys: Tauri v2 maps command args by camelCase, a snake_case key reaches Rust as None", () => {

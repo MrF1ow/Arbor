@@ -17,7 +17,7 @@ import {
   getMockIpcLog,
   resetMockHandlerTimers,
 } from "~/test/mock-handlers";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { classScopeKey, useLectureSelectionStore } from "~/stores/lecture-selection-store";
 import { renderAppAtRoute } from "~/test/render";
 
@@ -85,15 +85,7 @@ describe("graph PR10", { timeout: 20000 }, () => {
       logHeight: 200,
       lastCourse: null,
     });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     clearMockIpcLog();
   });
 
@@ -506,7 +498,7 @@ describe("graph PR10", { timeout: 20000 }, () => {
     expect((call?.args as { course?: string }).course).toBe("cell-biology");
     expect((call?.args as { force?: boolean }).force).toBe(false);
 
-    useJobStore.setState({ status: "idle", activeJobId: null });
+    resetJobStoreForTests();
     clearMockIpcLog();
     await user.click(screen.getByRole("button", { name: /Generate diagrams/i }));
     await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
@@ -535,7 +527,7 @@ describe("graph PR10", { timeout: 20000 }, () => {
     expect((call?.args as { force?: boolean }).force).toBe(true);
     expect((call?.args as { skill?: string }).skill).toBe("concepts");
 
-    useJobStore.setState({ status: "idle", activeJobId: null });
+    resetJobStoreForTests();
     clearMockIpcLog();
     await user.click(screen.getByRole("button", { name: /Refresh diagrams/i }));
     await waitFor(() => expect(getMockIpcCalls().some((c) => c.cmd === "start_study_job")).toBe(true));
@@ -716,8 +708,12 @@ describe("graph PR10", { timeout: 20000 }, () => {
     });
   });
 
-  it("gates refresh concepts and diagram toolbar buttons", async () => {
-    useJobStore.setState({ status: "running" });
+  it("keeps the toolbar buttons enabled while another class's job runs, and gates them without a model or for a viewer", async () => {
+    useJobStore.getState().start("job-chem", {
+      isUpdate: true,
+      root: FIXTURE_ROOT_FALL,
+      course: "organic-chemistry-ii",
+    });
     await renderAppAtRoute("/course/cell-biology/map", {
       read_study_json: (payload) => {
         if (readStudyFile(payload) === "concepts.json") {
@@ -727,13 +723,13 @@ describe("graph PR10", { timeout: 20000 }, () => {
       },
     });
     await waitForGraphReady();
-    expect(screen.getByRole("button", { name: /Refresh concepts/i })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /^Generate diagrams$/i })).toBeDisabled();
-    expect(screen.getByRole("button", { name: /Refresh diagrams/i })).toBeDisabled();
+    expect(screen.getByRole("button", { name: /Refresh concepts/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /^Generate diagrams$/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /Refresh diagrams/i })).toBeEnabled();
 
     cleanup();
     clearTauriMocks();
-    useJobStore.setState({ status: "idle", activeJobId: null });
+    resetJobStoreForTests();
     await renderAppAtRoute("/course/cell-biology/map", {
       get_settings: () => ({ ...fixtureSettings, model_id: null }),
       read_study_json: (payload) => {
@@ -879,8 +875,31 @@ describe("graph PR10", { timeout: 20000 }, () => {
     expect(useUiStore.getState().logOpen).toBe(false);
   });
 
-  it("disables generate while a study job is running", async () => {
-    useJobStore.setState({ status: "running" });
+  it("disables Generate concepts while this class's own concepts job runs", async () => {
+    useJobStore.getState().start("job-concepts-bio", {
+      kind: "study",
+      skill: "concepts",
+      root: FIXTURE_ROOT_FALL,
+      course: "cell-biology",
+    });
+    await renderAppAtRoute("/course/cell-biology/map", {
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "concepts.json") {
+          throw new Error("ENOENT");
+        }
+        return { schema_version: 1, course: readStudyCourse(payload), failures: [] };
+      },
+    });
+    const button = await screen.findByRole("button", { name: /Generate concepts/i }, { timeout: 8000 });
+    expect(button).toBeDisabled();
+  });
+
+  it("keeps Generate concepts enabled while another class's job runs", async () => {
+    useJobStore.getState().start("job-chem", {
+      isUpdate: true,
+      root: FIXTURE_ROOT_FALL,
+      course: "organic-chemistry-ii",
+    });
     await renderAppAtRoute("/course/cell-biology/map", {
       read_study_json: (payload) => {
         if (readStudyFile(payload) === "concepts.json") {
@@ -891,7 +910,7 @@ describe("graph PR10", { timeout: 20000 }, () => {
     });
     await waitFor(
       () => {
-        expect(screen.getByRole("button", { name: /Generate concepts/i })).toBeDisabled();
+        expect(screen.getByRole("button", { name: /Generate concepts/i })).toBeEnabled();
       },
       { timeout: 8000 },
     );

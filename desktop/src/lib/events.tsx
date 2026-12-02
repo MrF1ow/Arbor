@@ -12,22 +12,32 @@ import { PROVIDER_FALLBACK, signedOutJobMessage } from "~/domain/provider";
 import type {
   AuthStatus,
   JobFinished,
+  JobQueuedEvent,
+  JobStartedEvent,
   KnowledgeSettings,
   PendingSource,
   Settings,
+  SyncWarningEvent,
   UpdatePlan,
   WorkerEvent,
 } from "~/domain/types";
 import { fetchAuthStatus } from "~/lib/auth-refresh";
-import { invoke, subscribe } from "~/lib/ipc";
-import { onJobFinished } from "~/lib/job-finished";
+import { invoke, subscribe, type SyncStateRow } from "~/lib/ipc";
+import { mergeLatePending, onJobFinished, type JobFinishedState } from "~/lib/job-finished";
 import { reloadLibraryAfterSync } from "~/lib/library-reload";
 import { useEffectiveProvider } from "~/lib/queries/effective-provider";
 import { startUpdateJobsInStore } from "~/lib/queries/jobs";
 import { qk } from "~/lib/queries/keys";
 import { useSettings } from "~/lib/queries/settings";
-import { applyWorkerEventToJobProgress, useJobStore } from "~/stores/job-store";
-import { useSyncUiStore } from "~/stores/sync-ui-store";
+import { useSyncStatesSync } from "~/lib/queries/sync";
+import {
+  applyWorkerEventToJobProgress,
+  AUTO_TRIGGER,
+  jobForClass,
+  useJobStore,
+  type JobStartOptions,
+} from "~/stores/job-store";
+import { syncStateOf, useSyncUiStore } from "~/stores/sync-ui-store";
 import { useUiStore } from "~/stores/ui-store";
 import { toast } from "sonner";
 import { useUpdatePlanStore, type UpdatePlanTrigger } from "~/stores/update-plan-store";
@@ -44,6 +54,14 @@ export function getSuppressWatchUntilForTests() {
 
 export function resetSuppressWatchForTests() {
   suppressWatchUntil = 0;
+}
+
+/** How long one job's chained follow-up (settings read, study job start) may hold the chain. */
+export const JOB_FOLLOW_UP_TIMEOUT_MS = 60_000;
+let jobFollowUpTimeoutMs = JOB_FOLLOW_UP_TIMEOUT_MS;
+
+export function setJobFollowUpTimeoutForTests(ms: number | null) {
+  jobFollowUpTimeoutMs = ms ?? JOB_FOLLOW_UP_TIMEOUT_MS;
 }
 
 const STUDY_SKILLS = ["flashcards", "quiz", "concepts", "diagrams", "citations"] as const;
@@ -106,15 +124,6 @@ export function handleFilesChanged(
 function providerDisplayLabel(providerId: string): string {
   const row = PROVIDER_FALLBACK.find((p) => p.id === providerId);
   return row?.label ?? providerId;
-}
-
-/**
- * The job store shows one job at a time (the multi-job store replaces it). Lines, steps and
- * progress from any other job must not move what the pill shows for the shown one.
- */
-function isShownJob(jobId: string | null | undefined): boolean {
-  const shown = useJobStore.getState().activeJobId;
-  return jobId == null || shown == null || shown === jobId;
 }
 
 export type PresentUpdatePlanDeps = {
@@ -255,9 +264,7 @@ export function handleWorkerProgressSideEffects(
     jobId?: string | null;
   },
 ) {
-  if (isShownJob(ctx.jobId)) {
-    applyWorkerEventToJobProgress(ev);
-  }
+  applyWorkerEventToJobProgress(ev, ctx.jobId);
   switch (ev.type) {
     case "committed":
     case "sync_done":
@@ -272,12 +279,15 @@ export function handleWorkerProgressSideEffects(
       break;
     case "sync_conflict":
       if (ctx.root) {
-        useSyncUiStore.getState().setSyncConflictOpen(true);
-        void queryClient.invalidateQueries({ queryKey: qk.syncConflict(ctx.root) });
+        // The conflict belongs to the library the event names, which may not be the one on
+        // screen (Q44): its dialog opens, not the active library's.
+        const conflictRoot = ctx.root;
+        useSyncUiStore.getState().openSyncConflict(conflictRoot);
+        void queryClient.invalidateQueries({ queryKey: qk.syncConflict(conflictRoot) });
         toast.error("Sync conflict.", {
           action: {
             label: "Resolve conflicts",
-            onClick: () => useSyncUiStore.getState().setSyncConflictOpen(true),
+            onClick: () => useSyncUiStore.getState().openSyncConflict(conflictRoot),
           },
         });
       }
@@ -293,35 +303,51 @@ type WorkerEventsBridgeContext = {
   providerId: string;
   modelId: string | null;
   queryClient: QueryClient;
-  append: (line: string) => void;
   finish: (payload: JobFinished) => void;
-  setStep: (step: string | null) => void;
-  startJob: (
-    jobId: string,
-    opts?: { isUpdate?: boolean; label?: string; root?: string | null },
-  ) => void;
+  startJob: (jobId: string, opts?: JobStartOptions) => void;
 };
+
+/** One line waiting for the next animation frame, with the job and step it belongs to. */
+type PendingLine = { line: string; jobId: string | null };
+
+function jobStartOptions(
+  event: JobQueuedEvent | JobStartedEvent,
+  status: "queued" | "running",
+): JobStartOptions {
+  return {
+    isUpdate: event.kind === "update",
+    kind: event.kind,
+    root: event.root,
+    course: event.course,
+    status,
+    ...("trigger" in event ? { trigger: event.trigger } : {}),
+    ...(event.kind === "update" ? { label: JOB_START_LABEL.update } : {}),
+  };
+}
 
 export function WorkerEventsBridge() {
   const queryClient = useQueryClient();
   const settings = useSettings();
   const activeRoot = settings.data?.active_root ?? settings.data?.knowledge_root ?? null;
   const effective = useEffectiveProvider(activeRoot);
-  const append = useJobStore((s) => s.append);
   const finish = useJobStore((s) => s.finish);
   const startJob = useJobStore((s) => s.start);
-  const setStep = useJobStore((s) => s.setStep);
-  const jobStateRef = useRef({ pendingAutoQuiz: false });
+  const jobStateRef = useRef<JobFinishedState>({ pendingAutoQuiz: [] });
+  // Each job-finished handler awaits IPC calls between reading `jobStateRef` and writing it back,
+  // so two jobs ending together would start from the same state and the last write would drop
+  // the other's. The handlers run one after another on this chain instead.
+  const jobFinishedChainRef = useRef<Promise<void>>(Promise.resolve());
   const ctxRef = useRef<WorkerEventsBridgeContext>({
     activeRoot: null,
     providerId: "codex",
     modelId: null,
     queryClient,
-    append,
     finish,
-    setStep,
     startJob,
   });
+
+  // The startup `arbor://sync-state` is sent before this window listens; read it instead.
+  useSyncStatesSync(activeRoot);
 
   useEffect(() => {
     ctxRef.current = {
@@ -329,35 +355,43 @@ export function WorkerEventsBridge() {
       providerId: effective.providerId ?? ctxRef.current.providerId,
       modelId: effective.modelId,
       queryClient,
-      append,
       finish,
-      setStep,
       startJob,
     };
   });
 
   useEffect(() => {
-    let pendingLines: string[] = [];
-    let pendingStep: string | null | undefined;
+    let pendingLines: PendingLine[] = [];
+    const pendingSteps = new Map<string, string | null>();
     let flushRaf: number | null = null;
 
     const flushProgressBatch = () => {
       flushRaf = null;
-      const ctx = ctxRef.current;
-      if (pendingLines.length > 0) {
-        useJobStore.getState().appendBatch(pendingLines);
-        pendingLines = [];
+      const store = useJobStore.getState();
+      // Consecutive lines of one job go in together, in the order they arrived.
+      const groups: { jobId: string | null; lines: string[] }[] = [];
+      for (const { line, jobId } of pendingLines) {
+        const last = groups[groups.length - 1];
+        if (last && last.jobId === jobId) {
+          last.lines.push(line);
+        } else {
+          groups.push({ jobId, lines: [line] });
+        }
       }
-      if (pendingStep !== undefined) {
-        ctx.setStep(pendingStep);
-        pendingStep = undefined;
+      pendingLines = [];
+      for (const group of groups) {
+        store.appendBatch(group.lines, group.jobId);
       }
+      for (const [jobId, step] of pendingSteps) {
+        store.setStep(jobId, step);
+      }
+      pendingSteps.clear();
     };
 
-    const queueProgress = (line: string, step: string | null | undefined) => {
-      pendingLines.push(line);
-      if (step !== undefined) {
-        pendingStep = step;
+    const queueProgress = (line: string, jobId: string | null, step: string | null | undefined) => {
+      pendingLines.push({ line, jobId });
+      if (jobId && step !== undefined) {
+        pendingSteps.set(jobId, step);
       }
       if (flushRaf == null) {
         flushRaf = requestAnimationFrame(flushProgressBatch);
@@ -370,11 +404,10 @@ export function WorkerEventsBridge() {
       root?: string | null;
     }>("arbor://progress", (event) => {
       const ctx = ctxRef.current;
-      // The line names the library it came from: a job in another library must refresh that
-      // library, not the one on screen.
+      // The line names the library and job it came from: a job in another library must refresh
+      // that library, not the one on screen, and its steps and lines belong to that job only.
       const root = event.payload.root ?? ctx.activeRoot;
       const jobId = event.payload.job_id ?? null;
-      const shown = isShownJob(jobId);
       try {
         const parsed = JSON.parse(event.payload.line) as WorkerEvent;
         const lastCourse = useUiStore.getState().lastCourse;
@@ -385,9 +418,9 @@ export function WorkerEventsBridge() {
           providerLabel: providerDisplayLabel(ctx.providerId),
           jobId,
         });
-        queueProgress(formatted.line, shown ? formatted.step : undefined);
+        queueProgress(formatted.line, jobId, formatted.step);
       } catch {
-        queueProgress(event.payload.line, shown ? null : undefined);
+        queueProgress(event.payload.line, jobId, null);
       }
     });
 
@@ -400,63 +433,169 @@ export function WorkerEventsBridge() {
   }, []);
 
   useEffect(() => {
+    const refreshJobs = (root: string) => {
+      void queryClient.invalidateQueries({ queryKey: qk.jobs(root) });
+    };
+
+    const disposeQueued = subscribe<JobQueuedEvent>("arbor://job-queued", (event) => {
+      ctxRef.current.startJob(event.payload.job_id, jobStartOptions(event.payload, "queued"));
+      refreshJobs(event.payload.root);
+    });
+
+    const disposeStarted = subscribe<JobStartedEvent>("arbor://job-started", (event) => {
+      ctxRef.current.startJob(event.payload.job_id, jobStartOptions(event.payload, "running"));
+      refreshJobs(event.payload.root);
+    });
+
+    const disposeSyncState = subscribe<SyncStateRow>("arbor://sync-state", (event) => {
+      const { root, state, running } = event.payload;
+      const before = syncStateOf(useSyncUiStore.getState(), root).state;
+      useSyncUiStore.getState().setSyncState(root, state, running);
+      void queryClient.invalidateQueries({ queryKey: qk.sync(root) });
+      if (before !== "idle" && state === "idle") {
+        // A sync that ended (an owed sync after jobs, Continue, Abort) may have pulled commits.
+        const lastCourse = useUiStore.getState().lastCourse;
+        const course = lastCourse && lastCourse.root === root ? lastCourse.course : null;
+        reloadLibraryAfterSync(queryClient, root, course);
+      }
+    });
+
+    const disposeSyncWarning = subscribe<SyncWarningEvent>("arbor://sync-warning", (event) => {
+      const { message } = event.payload;
+      useJobStore.getState().append(`Sync warning: ${message}`);
+      toast.warning(`Sync warning: ${message}`);
+    });
+
     const disposeFinished = subscribe<JobFinished>("arbor://job-finished", (event) => {
       const ctx = ctxRef.current;
-      const updateJobIdBefore = useJobStore.getState().activeUpdateJobId;
-      // Another job ending must not mark the shown, still running job done.
-      if (isShownJob(event.payload.job_id)) {
-        ctx.finish(event.payload);
-      }
+      const entry = useJobStore.getState().jobs[event.payload.job_id];
+      const wasUpdateJob = entry?.kind === "update";
+      const jobCourse = entry?.course ?? null;
+      // Only the job that ended changes: every other job keeps its own status.
+      ctx.finish(event.payload);
       const lastCourse = useUiStore.getState().lastCourse;
       const currentCourse =
         lastCourse && lastCourse.root === ctx.activeRoot ? lastCourse.course : null;
-      void (async () => {
-        jobStateRef.current = await onJobFinished(
+      // Refresh what the job touched now: it reads no chained state, so it never waits behind
+      // another job's follow-up.
+      invalidateAfterJobFinished(
+        ctx.queryClient,
+        event.payload.root || ctx.activeRoot || "",
+        jobCourse ?? currentCourse,
+      );
+      const runFinished = async () => {
+        const startState = jobStateRef.current;
+        let timedOut = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const work = onJobFinished(
           event.payload,
           {
-            activeUpdateJobId: updateJobIdBefore,
+            wasUpdateJob,
+            jobCourse,
             currentCourse,
             activeRoot: ctx.activeRoot,
             getKnowledgeSettings: (root) =>
               invoke("get_knowledge_settings", { root }),
-            invalidateAfterJob: (root, course) =>
-              invalidateAfterJobFinished(ctx.queryClient, root, course),
-            startFlashcardsJob: async (force) => {
-              if (!ctx.activeRoot || !currentCourse || !ctx.modelId) {
-                return;
+            // Already refreshed above, when the event arrived.
+            invalidateAfterJob: () => {},
+            startFlashcardsJob: async (force, course) => {
+              if (!ctx.activeRoot || !ctx.modelId) {
+                return null;
+              }
+              // The user may have queued this class's flashcards while the digest ran (I10), and
+              // the backend does not dedupe study jobs: start none, and let the quiz wait on that
+              // job instead.
+              const live = jobForClass(
+                useJobStore.getState(),
+                ctx.activeRoot,
+                course,
+                "flashcards",
+              );
+              if (live) {
+                return live.id;
               }
               const jobId = await invoke<string>(
                 "start_study_job",
-                flashcardJobArgs(
-                  ctx.activeRoot,
-                  currentCourse,
-                  force,
-                  ctx.modelId,
-                  ctx.providerId,
-                ),
+                flashcardJobArgs(ctx.activeRoot, course, force, ctx.modelId, ctx.providerId),
               );
-              ctx.startJob(jobId, { label: JOB_START_LABEL.flashcards, root: ctx.activeRoot });
+              ctx.startJob(jobId, {
+                label: JOB_START_LABEL.flashcards,
+                skill: "flashcards",
+                // No one started this job: a failed Update stays Failed past it (Q20).
+                trigger: AUTO_TRIGGER,
+                root: ctx.activeRoot,
+                course,
+                status: "queued",
+              });
+              // The quiz waits for this job and no other.
+              return jobId;
             },
-            startQuizJob: async (force) => {
-              if (!ctx.activeRoot || !currentCourse || !ctx.modelId) {
+            startQuizJob: async (force, course) => {
+              if (!ctx.activeRoot || !ctx.modelId) {
+                return;
+              }
+              if (jobForClass(useJobStore.getState(), ctx.activeRoot, course, "quiz")) {
                 return;
               }
               const jobId = await invoke<string>(
                 "start_study_job",
-                quizJobArgs(
-                  ctx.activeRoot,
-                  currentCourse,
-                  force,
-                  ctx.modelId,
-                  ctx.providerId,
-                ),
+                quizJobArgs(ctx.activeRoot, course, force, ctx.modelId, ctx.providerId),
               );
-              ctx.startJob(jobId, { label: JOB_START_LABEL.quiz, root: ctx.activeRoot });
+              ctx.startJob(jobId, {
+                label: JOB_START_LABEL.quiz,
+                skill: "quiz",
+                trigger: AUTO_TRIGGER,
+                root: ctx.activeRoot,
+                course,
+                status: "queued",
+              });
             },
           },
-          jobStateRef.current,
-        );
-      })();
+          startState,
+        ).then((next) => {
+          if (jobStateRef.current === startState) {
+            jobStateRef.current = next;
+            return;
+          }
+          // Others have written state since this follow-up started: a late answer is merged in
+          // while it ran, or it gave up and the chain went on without it. Apply only what this
+          // follow-up changed, so it never overwrites what they wrote (C12, C18).
+          const merged = mergeLatePending(jobStateRef.current, startState, next);
+          jobStateRef.current = merged.state;
+          for (const entry of merged.dropped) {
+            useJobStore
+              .getState()
+              .append(
+                `Auto quiz for ${entry.course} dropped: a newer flashcards job of the class is already waiting for it.`,
+              );
+          }
+        });
+        // A call that never answers (a hung auth check) must not stop every later job's
+        // follow-up: after a bound the chain moves on and that job's result is dropped.
+        const giveUp = new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            useJobStore
+              .getState()
+              .append("Follow-up after a job ended took too long; later jobs go ahead without it.");
+            resolve();
+          }, jobFollowUpTimeoutMs);
+        });
+        work.catch((error) => {
+          if (timedOut) {
+            useJobStore.getState().append(`Follow-up after a job ended failed: ${String(error)}`);
+          }
+        });
+        try {
+          await Promise.race([work, giveUp]);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+      // A failed handler must not stop the ones queued behind it: say so in the log and go on.
+      jobFinishedChainRef.current = jobFinishedChainRef.current.then(runFinished).catch((error) => {
+        useJobStore.getState().append(`Follow-up after a job ended failed: ${String(error)}`);
+      });
     });
 
     const disposeFiles = subscribe<{ root: string }>("arbor://files-changed", (event) => {
@@ -476,6 +615,10 @@ export function WorkerEventsBridge() {
     });
 
     return () => {
+      disposeQueued();
+      disposeStarted();
+      disposeSyncState();
+      disposeSyncWarning();
       disposeFinished();
       disposeFiles();
     };

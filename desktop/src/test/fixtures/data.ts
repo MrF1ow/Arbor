@@ -29,6 +29,7 @@ export const fixtureSettings = {
   skill_grants: [],
   provider_overrides: [],
   workers: [],
+  max_running_jobs: 3,
 };
 
 export const fixtureCourses: Record<string, string[]> = {

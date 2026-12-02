@@ -22,9 +22,10 @@ import {
   useSyncState,
 } from "~/lib/queries/sync";
 import { relativeTime } from "~/domain/jobs";
+import { isSyncDeferred, syncDeferredText } from "~/domain/sync";
 import type { SyncShowResult } from "~/domain/types";
 import { useNow } from "~/hooks/use-now";
-import { useSyncUiStore } from "~/stores/sync-ui-store";
+import { syncStateOf, useSyncUiStore } from "~/stores/sync-ui-store";
 import { FolderOpen } from "lucide-react";
 
 /** `sync_show` also reports when the library last synced (null before the first sync). */
@@ -44,6 +45,9 @@ export function SettingsSyncPanel() {
   const setRemote = useSyncSetRemoteMutation(activeRoot);
   const setShared = useSyncSetSharedMutation(activeRoot);
   const syncNow = useSyncNowMutation(activeRoot);
+  // A sync owed while the library's jobs run: the button says so and the line tells how many run.
+  const owed = useSyncUiStore((s) => (activeRoot ? syncStateOf(s, activeRoot) : null));
+  const syncQueued = owed?.state === "queued";
   const { chooseFolder, isPending: choosingFolder } = useChooseKnowledgeFolder();
 
   const [remoteDraft, setRemoteDraft] = useState("");
@@ -94,12 +98,16 @@ export function SettingsSyncPanel() {
     setStatusLine("");
     try {
       const result = await syncNow.mutateAsync();
+      if (isSyncDeferred(result)) {
+        // The mutation already recorded the owed sync; the line below the button reads it.
+        return;
+      }
       if (!result.ok && result.action === "conflict") {
-        useSyncUiStore.getState().setSyncConflictOpen(true);
+        useSyncUiStore.getState().openSyncConflict(activeRoot);
         toast.error("Sync conflict.", {
           action: {
             label: "Resolve conflicts",
-            onClick: () => useSyncUiStore.getState().setSyncConflictOpen(true),
+            onClick: () => useSyncUiStore.getState().openSyncConflict(activeRoot),
           },
         });
         return;
@@ -195,10 +203,12 @@ export function SettingsSyncPanel() {
               type="button"
               variant="secondary"
               size="sm"
-              disabled={syncNow.isPending}
+              disabled={syncNow.isPending || syncQueued}
               onClick={() => void onSyncNow()}
             >
-              {syncNow.isPending ? (
+              {syncQueued ? (
+                "Sync queued"
+              ) : syncNow.isPending ? (
                 <>
                   <Loader2 className="size-icon-sm animate-spin" aria-hidden />
                   Sync now
@@ -209,9 +219,9 @@ export function SettingsSyncPanel() {
             </Button>
           }
         />
-        {statusLine ? (
+        {statusLine || syncQueued ? (
           <p className="px-4 pb-3 text-sm text-muted-foreground" data-testid="sync-status">
-            {statusLine}
+            {statusLine || syncDeferredText(owed?.running ?? 0)}
           </p>
         ) : null}
       </SettingsGroup>

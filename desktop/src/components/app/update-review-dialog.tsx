@@ -20,6 +20,7 @@ import {
   TableRow,
 } from "~/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "~/components/ui/tooltip";
+import { jobsStartedLines } from "~/domain/jobs";
 import { PROVIDER_FALLBACK, signedOutJobMessage } from "~/domain/provider";
 import {
   alignmentNote,
@@ -178,13 +179,16 @@ function UpdateReviewDialogForm({
     }
     try {
       const selections = selectionsFromRangeValues(pending, rangeValues);
-      const jobId = await startUpdate.mutateAsync({
+      const jobIds = await startUpdate.mutateAsync({
         model: effective.modelId,
         provider: providerId,
         selections,
         trigger,
       });
-      appendLog(`Job ${jobId} started.`);
+      // One job per class: each gets its own line.
+      for (const line of jobsStartedLines(jobIds)) {
+        appendLog(line);
+      }
       skipCancelLogRef.current = true;
       close();
     } catch (error) {

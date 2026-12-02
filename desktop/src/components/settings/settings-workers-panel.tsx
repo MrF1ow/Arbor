@@ -34,6 +34,18 @@ import {
   AlertDialogTitle,
 } from "~/components/ui/alert-dialog";
 
+/** How many jobs run at once across the app: the backend clamps to this range, default 3. */
+const MIN_RUNNING_JOBS = 1;
+const MAX_RUNNING_JOBS = 6;
+const DEFAULT_RUNNING_JOBS = 3;
+const RUNNING_JOBS_ITEMS = Array.from(
+  { length: MAX_RUNNING_JOBS - MIN_RUNNING_JOBS + 1 },
+  (_, index) => {
+    const value = String(MIN_RUNNING_JOBS + index);
+    return { value, label: value };
+  },
+);
+
 /** Select value for "run locally"; Base UI treats "" as no selection. */
 const LOCAL_WORKER_VALUE = "local";
 
@@ -133,6 +145,21 @@ export function SettingsWorkersPanel() {
     }
   };
 
+  const runningJobs = settings.data?.max_running_jobs ?? DEFAULT_RUNNING_JOBS;
+
+  const onMaxRunningJobsChange = async (raw: string | null) => {
+    const next = Number(raw);
+    if (!Number.isInteger(next) || next < MIN_RUNNING_JOBS || next > MAX_RUNNING_JOBS) {
+      return;
+    }
+    try {
+      await persistSettings.mutateAsync((current) => ({ ...current, max_running_jobs: next }));
+      setStatusLine("Saved.");
+    } catch (error) {
+      setStatusLine(String(error));
+    }
+  };
+
   const onRootWorkerChange = async (entryPath: string, workerId: string) => {
     const nextId = workerId.trim() || null;
     try {
@@ -147,6 +174,31 @@ export function SettingsWorkersPanel() {
 
   return (
     <SettingsPage title="Workers" description="Run heavy jobs on another computer over SSH." testId="settings-workers">
+      <SettingsGroup title="Jobs">
+        <SettingRow
+          label="Jobs running at once"
+          description="Digests of different classes and other jobs run side by side, up to this many. The rest wait their turn."
+          control={
+            <Select
+              value={String(runningJobs)}
+              items={RUNNING_JOBS_ITEMS}
+              onValueChange={(value) => void onMaxRunningJobsChange(value)}
+            >
+              <SelectTrigger className="w-20" size="sm" aria-label="Jobs running at once">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {RUNNING_JOBS_ITEMS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          }
+        />
+      </SettingsGroup>
+
       {workers.length > 0 ? (
         <SettingsGroup title="Workers">
           {workers.map((worker) => (

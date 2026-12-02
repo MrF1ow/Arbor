@@ -17,7 +17,7 @@ import {
   resetMockHandlerTimers,
 } from "~/test/mock-handlers";
 import { studySessionKey } from "~/domain/study-session";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { classScopeKey, useLectureSelectionStore } from "~/stores/lecture-selection-store";
 import { useStudySessionStore } from "~/stores/study-session-store";
 import { useUiStore } from "~/stores/ui-store";
@@ -111,15 +111,7 @@ describe("flashcards PR8", { timeout: 20000 }, () => {
       logHeight: 200,
       lastCourse: null,
     });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     clearMockIpcLog();
   });
 
@@ -785,8 +777,13 @@ describe("flashcards PR8", { timeout: 20000 }, () => {
     expect(screen.getByText("Select a model in Settings.")).toBeInTheDocument();
   });
 
-  it("disables generate while a study job is running", async () => {
-    useJobStore.setState({ status: "running" });
+  it("keeps Generate enabled and starts the job while another class's job runs", async () => {
+    const user = userEvent.setup();
+    useJobStore.getState().start("job-chem", {
+      isUpdate: true,
+      root: FIXTURE_ROOT_FALL,
+      course: "organic-chemistry-ii",
+    });
     await renderAppAtRoute("/course/cell-biology/practice/cards", {
       read_study_json: (payload) => {
         if (readStudyFile(payload) === "flashcards.json") {
@@ -797,10 +794,61 @@ describe("flashcards PR8", { timeout: 20000 }, () => {
     });
     await waitFor(
       () => {
-        expect(screen.getByRole("button", { name: /^Generate$/i })).toBeDisabled();
+        expect(screen.getByRole("button", { name: /^Generate$/i })).toBeEnabled();
       },
       { timeout: 8000 },
     );
+    await user.click(screen.getByRole("button", { name: /^Generate$/i }));
+    await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
+    expect(getMockIpcCalls().find((c) => c.cmd === "start_study_job")?.args).toMatchObject({
+      course: "cell-biology",
+      skill: "flashcards",
+    });
+  });
+
+  it("disables Generate while this class's own flashcards job runs or waits, so a click cannot queue a second one", async () => {
+    // Ported from council probe C3 (P4 r1, C9): the button was enabled and queued a duplicate job.
+    useJobStore.getState().start("job-fc-bio", {
+      kind: "study",
+      label: "Generating flashcards",
+      skill: "flashcards",
+      root: FIXTURE_ROOT_FALL,
+      course: "cell-biology",
+      status: "running",
+    });
+    await renderAppAtRoute("/course/cell-biology/practice/cards", {
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "flashcards.json") {
+          throw new Error("ENOENT");
+        }
+        return { schema_version: 1, course: readStudyCourse(payload), failures: [] };
+      },
+    });
+    const button = await screen.findByRole("button", { name: /^Generate$/i }, { timeout: 8000 });
+    expect(button).toBeDisabled();
+    expect(getMockIpcLog()).not.toContain("start_study_job");
+
+    // A job of the same skill that still waits for its slot counts the same.
+    act(() => {
+      useJobStore.getState().finish({
+        job_id: "job-fc-bio",
+        status: "succeeded",
+        summary: null,
+        operation: "generate",
+        root: FIXTURE_ROOT_FALL,
+      });
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Generate$/i })).toBeEnabled());
+    act(() => {
+      useJobStore.getState().start("job-fc-bio-2", {
+        kind: "study",
+        skill: "flashcards",
+        root: FIXTURE_ROOT_FALL,
+        course: "cell-biology",
+        status: "queued",
+      });
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Generate$/i })).toBeDisabled());
   });
 
   it("shows empty state when deck course mismatches route", async () => {
@@ -1216,15 +1264,7 @@ describe("flashcards scoped to the ticked lectures", { timeout: 20000 }, () => {
     useStudySessionStore.persist.clearStorage();
     useStudySessionStore.setState({ sessions: {} });
     useLectureSelectionStore.setState({ byClass: {} });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     clearMockIpcLog();
   });
 

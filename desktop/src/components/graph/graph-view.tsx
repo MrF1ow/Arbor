@@ -73,6 +73,8 @@ export function GraphView({
   const startDiagramJob = useStartDiagramJobMutation(activeRoot);
 
   const conceptLauncher = useStudyJobLauncher(activeRoot, {
+    skill: "concepts",
+    course,
     mutateAsync: startConceptJob.mutateAsync,
     isPending: startConceptJob.isPending,
     startedMessage: (jobId) => `Concept job ${jobId} started.`,
@@ -80,6 +82,8 @@ export function GraphView({
   });
 
   const diagramLauncher = useStudyJobLauncher(activeRoot, {
+    skill: "diagrams",
+    course,
     mutateAsync: startDiagramJob.mutateAsync,
     isPending: startDiagramJob.isPending,
     startedMessage: (jobId) => `Diagram job ${jobId} started.`,

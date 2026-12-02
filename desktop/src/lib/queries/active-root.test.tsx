@@ -12,7 +12,7 @@ import {
   useSwitchActiveRootMutation,
 } from "~/lib/queries/active-root";
 import { qk } from "~/lib/queries/keys";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { FIXTURE_ROOT_FALL, FIXTURE_ROOT_SHARED, fixtureSettings } from "~/test/fixtures/data";
 import { clearMockIpcLog, getMockIpcCalls, getMockIpcLog } from "~/test/mock-handlers";
 import { installMockIpc } from "~/test/mock-ipc";
@@ -29,14 +29,8 @@ describe("active root mutations", () => {
   });
 
   it("useSwitchActiveRootMutation is a no-op when root is already active", async () => {
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      lines: ["keep-me"],
-      unread: 0,
-    });
+    resetJobStoreForTests();
+    useJobStore.setState({ lines: ["keep-me"] });
     clearMockIpcLog();
     installMockIpc({
       get_settings: () => fixtureSettings,

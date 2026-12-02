@@ -31,3 +31,13 @@ export function workspaceRootLabel(entry: KnowledgeRootEntry, all: KnowledgeRoot
   const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
   return parent ? `${entry.name} (${parent})` : entry.name;
 }
+
+/** The name of the library at `root`: its list name, else its folder name (a library not yet listed). */
+export function libraryNameForRoot(root: string, all: KnowledgeRootEntry[]): string {
+  const entry = all.find((e) => e.path === root);
+  if (entry) {
+    return workspaceRootLabel(entry, all);
+  }
+  const folder = root.replace(/\/+$/, "").split("/").pop();
+  return folder || root;
+}

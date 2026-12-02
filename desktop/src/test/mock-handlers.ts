@@ -117,6 +117,40 @@ const updateJobTimers: ReturnType<typeof setTimeout>[] = [];
 let mockEventsEnabled = true;
 let mockUpdateJobRunning = false;
 
+/**
+ * When and how the mock's jobs end. Without a plan `start_update` ends every class together
+ * after a short run and `start_study_job` answers with a fixed id and emits nothing, which hides
+ * the orderings the real scheduler produces: classes ending apart or together, and a job that
+ * ends before its start call has answered.
+ */
+export type MockJobPlan = {
+  /**
+   * Milliseconds from a job's start until it ends, by class (`"*"` for any class not named).
+   * An Update's classes can end together or apart; the default is a short run.
+   */
+  endAfterMs?: Record<string, number>;
+  /**
+   * Emit `arbor://job-finished` for each job before the start call answers, as a worker that
+   * fails at once does: the job never announced a start, its end reaches the window first and
+   * the answer carrying the job ids comes after.
+   */
+  endBeforeReturn?: boolean;
+};
+
+let mockUpdatePlan: MockJobPlan | null = null;
+let mockStudyPlan: MockJobPlan | null = null;
+let mockStudyJobCounter = 0;
+
+/**
+ * Plan how the mock's Update jobs (`update`) and study jobs (`study`) end. Study jobs given a
+ * plan get a fresh id per call and emit their own start and finish; without one they keep the
+ * fixed `mock-study-job` id and no events. {@link resetMockHandlerTimers} clears both plans.
+ */
+export function seedMockJobPlans(plans: { update?: MockJobPlan; study?: MockJobPlan }) {
+  mockUpdatePlan = plans.update ?? null;
+  mockStudyPlan = plans.study ?? null;
+}
+
 const mockKnowledgeSearchHits: SearchHit[] = [
   {
     course: "cell-biology",
@@ -189,6 +223,9 @@ export function resetMockHandlerTimers() {
   }
   updateJobTimers.length = 0;
   mockUpdateJobRunning = false;
+  mockUpdatePlan = null;
+  mockStudyPlan = null;
+  mockStudyJobCounter = 0;
   mockEventsEnabled = true;
   resetMockSettingsForTests();
 }
@@ -680,7 +717,10 @@ function mockClassOf(selection: unknown): string | null {
  * appear; one job when no file names a class. The first class keeps the stable id
  * `mock-update-job` that older tests read.
  */
-function simulateUpdateJobs(root: string, selections: unknown): string[] {
+function simulateUpdateJobs(
+  root: string,
+  selections: unknown,
+): string[] | Promise<string[]> {
   const picked = Array.isArray(selections) ? selections : [];
   const classes = [...new Set(picked.map(mockClassOf).filter((c): c is string => c !== null))];
   const jobIds =
@@ -689,12 +729,23 @@ function simulateUpdateJobs(root: string, selections: unknown): string[] {
       : classes.map((course, index) =>
           index === 0 ? "mock-update-job" : `mock-update-job-${course}`,
         );
+  const plan = mockUpdatePlan;
+  if (plan?.endBeforeReturn) {
+    // The jobs end before the answer: their ends are delivered first, then the ids come back.
+    return Promise.all(jobIds.map((jobId) => emitMockJobFinished(jobId, root, "update"))).then(
+      () => jobIds,
+    );
+  }
   mockUpdateJobRunning = true;
+  let ending = jobIds.length;
   scheduleMockEvent(200, () => {
     if (!mockEventsEnabled) {
       return;
     }
-    for (const jobId of jobIds) {
+    for (const [index, jobId] of jobIds.entries()) {
+      const course = classes[index] ?? null;
+      // The scheduler releases a job with job-started, which is what turns its row from queued to running.
+      void emitMockJobStarted(jobId, root, course, "update");
       void emit("arbor://progress", {
         line: JSON.stringify({ type: "run_started", model_id: "grok-4.7" }),
         job_id: jobId,
@@ -711,28 +762,84 @@ function simulateUpdateJobs(root: string, selections: unknown): string[] {
         root,
       }).catch(() => undefined);
     }
-    scheduleMockEvent(2800, () => {
-      if (!mockEventsEnabled) {
-        return;
-      }
-      for (const jobId of jobIds) {
-        void emit("arbor://progress", {
-          line: JSON.stringify({ type: "run_done", processed: 1, failed: 0, skipped: 0 }),
-          job_id: jobId,
-          root,
-        }).catch(() => undefined);
-        void emit("arbor://job-finished", {
-          job_id: jobId,
-          status: "succeeded",
-          summary: null,
-          operation: "update",
-          root,
-        }).catch(() => undefined);
-      }
-      mockUpdateJobRunning = false;
-    });
+    // Each class ends on its own clock: together by default (one tick), apart when the plan says
+    // so. Classes with the same delay end in the same tick, as two workers ending together do.
+    const byDelay = new Map<number, string[]>();
+    for (const [index, jobId] of jobIds.entries()) {
+      const delay = mockEndAfterMs(plan, classes[index] ?? null, 2800);
+      byDelay.set(delay, [...(byDelay.get(delay) ?? []), jobId]);
+    }
+    for (const [delay, endingNow] of byDelay) {
+      scheduleMockEvent(delay, () => {
+        for (const jobId of endingNow) {
+          void emit("arbor://progress", {
+            line: JSON.stringify({ type: "run_done", processed: 1, failed: 0, skipped: 0 }),
+            job_id: jobId,
+            root,
+          }).catch(() => undefined);
+          void emitMockJobFinished(jobId, root, "update");
+        }
+        ending -= endingNow.length;
+        if (ending === 0) {
+          mockUpdateJobRunning = false;
+        }
+      });
+    }
   });
   return jobIds;
+}
+
+/** Ms until a job of `course` ends, from the plan: its own entry, else `"*"`, else `fallback`. */
+function mockEndAfterMs(plan: MockJobPlan | null, course: string | null, fallback: number): number {
+  return plan?.endAfterMs?.[course ?? ""] ?? plan?.endAfterMs?.["*"] ?? fallback;
+}
+
+function emitMockJobStarted(
+  jobId: string,
+  root: string,
+  course: string | null,
+  kind: "update" | "study",
+): Promise<void> {
+  return emit("arbor://job-started", { job_id: jobId, root, course, kind }).catch(() => undefined);
+}
+
+function emitMockJobFinished(
+  jobId: string,
+  root: string,
+  operation: "update" | "generate",
+): Promise<void> {
+  return emit("arbor://job-finished", {
+    job_id: jobId,
+    status: "succeeded",
+    summary: null,
+    operation,
+    root,
+  }).catch(() => undefined);
+}
+
+/**
+ * Like the real `start_study_job` once a plan is seeded: a fresh id per call, then its own
+ * job-started and job-finished (or only the finish, before the answer, with `endBeforeReturn`). Without a plan it answers a fixed id and emits nothing.
+ */
+function simulateStudyJob(payload: Record<string, unknown>): string | Promise<string> {
+  const plan = mockStudyPlan;
+  if (!plan) {
+    return "mock-study-job";
+  }
+  mockStudyJobCounter += 1;
+  const root = String(payload.root ?? FIXTURE_ROOT_FALL);
+  const course = typeof payload.course === "string" ? payload.course : null;
+  const jobId = `mock-study-${String(payload.skill ?? "study")}-${course ?? "library"}-${mockStudyJobCounter}`;
+  if (plan.endBeforeReturn) {
+    return emitMockJobFinished(jobId, root, "generate").then(() => jobId);
+  }
+  scheduleMockEvent(20, () => {
+    void emitMockJobStarted(jobId, root, course, "study");
+    scheduleMockEvent(mockEndAfterMs(plan, course, 100), () => {
+      void emitMockJobFinished(jobId, root, "generate");
+    });
+  });
+  return jobId;
 }
 
 export function createMockHandler(
@@ -1238,7 +1345,7 @@ export function createMockHandler(
       case "search_knowledge":
         return mockSearchHits(payload);
       case "start_study_job":
-        return "mock-study-job";
+        return simulateStudyJob(payload);
       case "import_sources": {
         const paths = payload.paths;
         if (Array.isArray(paths)) {
@@ -1261,8 +1368,6 @@ export function createMockHandler(
       case "cancel_job":
       case "cancel_all_jobs":
         return null;
-      case "cancel_update":
-        return { pending: [] };
       case "plan_update":
         return { pending: isMockMode() ? mockPendingSources() : [] };
       case "start_update":

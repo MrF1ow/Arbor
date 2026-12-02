@@ -69,6 +69,8 @@ export interface Settings {
   skill_grants?: SkillGrant[];
   provider_overrides?: ProviderOverride[];
   workers?: SshWorker[];
+  /** Jobs that run at once across the app, 1-6 (Rust clamps it; absent from older settings files). */
+  max_running_jobs?: number;
 }
 
 export type LibraryRole = "owner" | "editor" | "viewer";
@@ -144,6 +146,15 @@ export interface SyncWorkerResult {
   files?: string[];
   head_changed?: boolean;
 }
+
+/** `sync_now` while the library's jobs run or wait: the sync is owed and runs when they end (Q29). */
+export interface SyncDeferredResult {
+  deferred: true;
+  running: number;
+}
+
+/** What `sync_now` answers: the sync's report, or a deferral. A refusal rejects the call instead. */
+export type SyncNowResult = SyncWorkerResult | SyncDeferredResult;
 
 export interface SyncConflictFile {
   path: string;
@@ -318,6 +329,29 @@ export interface JobFinished {
   root: string;
 }
 
+/** `arbor://job-queued`: a job the scheduler holds back. */
+export interface JobQueuedEvent {
+  job_id: string;
+  root: string;
+  course: string | null;
+  kind: "update" | "study";
+  trigger: string;
+}
+
+/** `arbor://job-started`: a job's worker is about to run. */
+export interface JobStartedEvent {
+  job_id: string;
+  root: string;
+  course: string | null;
+  kind: "update" | "study";
+}
+
+/** `arbor://sync-warning`: a sync that failed without failing any job. */
+export interface SyncWarningEvent {
+  root: string;
+  message: string;
+}
+
 export type StudyRecommendItem = {
   kind: string;
   label: string;
@@ -387,6 +421,10 @@ export interface WorkerEvent {
   files?: string[];
   kind?: string;
   exit_code?: number;
+  /** `skipped_already_digested.paths` and `commit_paths.paths`. */
+  paths?: string[];
+  /** `nothing_to_process.already_digested`: the selected files an earlier job already digested. */
+  already_digested?: string[];
 }
 
 /** `study_progress stats`: quiz and card accuracy by week. */

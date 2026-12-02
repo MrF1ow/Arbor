@@ -41,7 +41,7 @@ import {
   resetChatLiveStoreForTests,
 } from "~/stores/chat-live-store";
 import { resetChatDraftsStoreForTests, useChatDraftsStore } from "~/stores/chat-drafts-store";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { classScopeKey, useLectureSelectionStore } from "~/stores/lecture-selection-store";
 import { useSelectionStore } from "~/stores/selection-store";
 import { useUiStore } from "~/stores/ui-store";
@@ -152,15 +152,7 @@ describe("chat threads", { timeout: 30000 }, () => {
       chatThreadsOpen: true,
       lastCourse: null,
     });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     clearMockIpcLog();
     resetMockChatHistoryForTests();
   });
@@ -386,7 +378,7 @@ describe("chat threads", { timeout: 30000 }, () => {
     });
     clearMockIpcLog();
     resetAuthRefreshForTests();
-    useJobStore.setState({ status: "idle", activeJobId: null, lines: [] });
+    resetJobStoreForTests();
     const generateBtn = screen.getByRole("button", { name: "Generate study artifact" });
     await waitFor(() => expect(generateBtn).not.toBeDisabled(), { timeout: 8000 });
     await user.click(generateBtn);
@@ -909,7 +901,7 @@ describe("chat threads", { timeout: 30000 }, () => {
     await waitForChatShell();
     clearMockIpcLog();
     resetAuthRefreshForTests();
-    useJobStore.setState({ status: "idle", activeJobId: null, lines: [] });
+    resetJobStoreForTests();
     const generateBtn = screen.getByRole("button", { name: "Generate study artifact" });
     await waitFor(() => expect(generateBtn).not.toBeDisabled(), { timeout: 8000 });
     await user.click(generateBtn);
@@ -1462,15 +1454,7 @@ describe("Ask in the class workspace", { timeout: 30000 }, () => {
     localStorage.clear();
     useUiStore.persist.clearStorage();
     useUiStore.setState({ chatThreadsOpen: true, lastCourse: null });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     useLectureSelectionStore.setState({ byClass: {} });
     useSelectionStore.getState().clearSelection();
     clearMockIpcLog();

@@ -20,8 +20,8 @@ import * as ipcModule from "~/lib/ipc";
 import { fetchAuthStatus, resetAuthRefreshForTests } from "~/lib/auth-refresh";
 import { qk } from "~/lib/queries/keys";
 import { formatWorkerEvent } from "~/domain/worker-events";
-import { useJobStore } from "~/stores/job-store";
-import { useSyncUiStore } from "~/stores/sync-ui-store";
+import { resetJobStoreForTests, runningJobs, useJobStore } from "~/stores/job-store";
+import { resetSyncUiStoreForTests, syncStateOf, useSyncUiStore } from "~/stores/sync-ui-store";
 import { useUiStore } from "~/stores/ui-store";
 import { useUpdatePlanStore } from "~/stores/update-plan-store";
 import { FIXTURE_ROOT_FALL, fixtureSettings } from "~/test/fixtures/data";
@@ -42,15 +42,9 @@ describe("events", () => {
   beforeEach(() => {
     resetSuppressWatchForTests();
     resetAuthRefreshForTests();
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     useUpdatePlanStore.setState({ pending: null, open: false });
-    useSyncUiStore.setState({ syncConflictOpen: false });
+    resetSyncUiStoreForTests();
   });
 
   afterEach(() => {
@@ -93,13 +87,15 @@ describe("events", () => {
     expect(spy).toHaveBeenCalledWith({ queryKey: qk.today() });
   });
 
-  it("planned and source_started drive the job store's Updating N of M", () => {
+  it("planned and source_started drive that job's Updating N of M and no other job's", () => {
     const client = new QueryClient();
     useJobStore.getState().start("update-1", { isUpdate: true, root: "/mock/a" });
-    const ctx = { root: "/mock/a", course: null, providerLabel: "Grok" };
+    useJobStore.getState().start("update-2", { isUpdate: true, root: "/mock/a" });
+    const ctx = { root: "/mock/a", course: null, providerLabel: "Grok", jobId: "update-1" };
     handleWorkerProgressSideEffects(client, { type: "planned", total: 3 }, ctx);
     handleWorkerProgressSideEffects(client, { type: "source_started", index: 2, total: 3 }, ctx);
-    expect(useJobStore.getState().progress).toEqual({ index: 2, total: 3 });
+    expect(useJobStore.getState().jobs["update-1"]?.progress).toEqual({ index: 2, total: 3 });
+    expect(useJobStore.getState().jobs["update-2"]?.progress).toBeNull();
   });
 
   it("respects suppressWatch window for files-changed", () => {
@@ -132,7 +128,8 @@ describe("events", () => {
         root: "/mock/a",
       },
       {
-        activeUpdateJobId: "update-1",
+        wasUpdateJob: true,
+        jobCourse: "cell-biology",
         currentCourse: "cell-biology",
         activeRoot: "/mock/a",
         getKnowledgeSettings: async () => ({
@@ -146,9 +143,9 @@ describe("events", () => {
         startFlashcardsJob: startFlashcards,
         startQuizJob: startQuiz,
       },
-      { pendingAutoQuiz: false },
+      { pendingAutoQuiz: [] },
     );
-    expect(startQuiz).toHaveBeenCalled();
+    expect(startQuiz).toHaveBeenCalledWith(false, "cell-biology");
   });
 
   it("WorkerEventsBridge invokes start_study_job once under StrictMode after job-finished", async () => {
@@ -156,7 +153,11 @@ describe("events", () => {
     useUiStore.setState({
       lastCourse: { root: FIXTURE_ROOT_FALL, course: "cell-biology" },
     });
-    useJobStore.setState({ activeUpdateJobId: "update-1" });
+    useJobStore.getState().start("update-1", {
+      isUpdate: true,
+      root: FIXTURE_ROOT_FALL,
+      course: "cell-biology",
+    });
     renderWithProviders(
       <StrictMode>
         <></>
@@ -413,7 +414,7 @@ describe("events", () => {
     expect(startUpdate).toHaveBeenCalledOnce();
   });
 
-  it("a watch update that start_update split into several class jobs starts each one in the store", async () => {
+  it("a watch update that start_update split into several class jobs tracks each one in the store", async () => {
     const pending = [
       {
         path: "/tmp/a.pdf",
@@ -425,9 +426,6 @@ describe("events", () => {
         previously_digested: false,
       },
     ];
-    const followed: Array<string | null> = [];
-    const unsubscribe = useJobStore.subscribe((state) => followed.push(state.activeJobId));
-    // (a plain log line also notifies subscribers; only the job ids matter here)
     await handleWatchTriggered(FIXTURE_ROOT_FALL, FIXTURE_ROOT_FALL, {
       getKnowledgeSettings: async () => ({
         delete_sources_after_digest: false,
@@ -445,13 +443,13 @@ describe("events", () => {
       providerId: "grok",
       modelId: "grok-4.7",
     });
-    unsubscribe();
-    expect(followed.filter((id) => id !== null)).toEqual(["job-bio", "job-chem"]);
-    expect(useJobStore.getState().activeJobId).toBe("job-chem");
-    expect(useJobStore.getState().status).toBe("running");
+    const { jobs } = useJobStore.getState();
+    expect(Object.keys(jobs)).toEqual(["job-bio", "job-chem"]);
+    expect(jobs["job-bio"]).toMatchObject({ kind: "update", root: FIXTURE_ROOT_FALL });
+    expect(jobs["job-chem"]).toMatchObject({ kind: "update", root: FIXTURE_ROOT_FALL });
   });
 
-  it("a watch update that start_update skipped (already queued) starts nothing in the store", async () => {
+  it("a watch update that start_update skipped (already queued) tracks nothing in the store", async () => {
     await handleWatchTriggered(FIXTURE_ROOT_FALL, FIXTURE_ROOT_FALL, {
       getKnowledgeSettings: async () => ({
         delete_sources_after_digest: false,
@@ -481,12 +479,11 @@ describe("events", () => {
       providerId: "grok",
       modelId: "grok-4.7",
     });
-    expect(useJobStore.getState().activeJobId).toBeNull();
-    expect(useJobStore.getState().status).toBe("idle");
+    expect(useJobStore.getState().jobs).toEqual({});
   });
 
-  it("WorkerEventsBridge keeps the shown job running when a different job finishes", async () => {
-    renderWithProviders(<></>, {
+  async function readyBridge() {
+    const rendered = renderWithProviders(<></>, {
       fixtures: {
         get_knowledge_settings: () => ({
           delete_sources_after_digest: false,
@@ -498,29 +495,101 @@ describe("events", () => {
       },
     });
     await waitForWorkerEventsBridge();
-    useJobStore.getState().start("job-shown", { isUpdate: true, label: "Updating", root: FIXTURE_ROOT_FALL });
+    return rendered;
+  }
 
-    await emit("arbor://job-finished", {
-      job_id: "job-other",
-      status: "succeeded",
-      summary: null,
-      operation: "update",
+  function finishedPayload(jobId: string, root = FIXTURE_ROOT_FALL, status = "succeeded") {
+    return { job_id: jobId, status, summary: null, operation: "update", root };
+  }
+
+  it("WorkerEventsBridge tracks two jobs and lets the second finish first without touching the first", async () => {
+    await readyBridge();
+    useJobStore.getState().start("job-bio", { isUpdate: true, root: FIXTURE_ROOT_FALL, course: "Bio" });
+    useJobStore.getState().start("job-chem", { isUpdate: true, root: FIXTURE_ROOT_FALL, course: "Chem" });
+
+    await emit("arbor://job-finished", finishedPayload("job-chem"));
+    await waitFor(() => expect(useJobStore.getState().jobs["job-chem"]?.status).toBe("done"));
+    expect(useJobStore.getState().jobs["job-bio"]?.status).toBe("running");
+    expect(runningJobs(useJobStore.getState()).map((j) => j.id)).toEqual(["job-bio"]);
+
+    await emit("arbor://job-finished", finishedPayload("job-bio", FIXTURE_ROOT_FALL, "failed"));
+    await waitFor(() => expect(useJobStore.getState().jobs["job-bio"]?.status).toBe("failed"));
+    expect(useJobStore.getState().jobs["job-chem"]?.status).toBe("done");
+    expect(runningJobs(useJobStore.getState())).toEqual([]);
+  });
+
+  it("WorkerEventsBridge routes progress lines, steps and Updating N of M by job_id", async () => {
+    await readyBridge();
+    useJobStore.getState().start("job-bio", { isUpdate: true, root: FIXTURE_ROOT_FALL, course: "Bio" });
+    useJobStore.getState().start("job-chem", { isUpdate: true, root: FIXTURE_ROOT_FALL, course: "Chem" });
+
+    await emit("arbor://progress", {
+      line: JSON.stringify({ type: "course_started", course_dir: "Bio", sources: 2 }),
+      job_id: "job-bio",
+      root: FIXTURE_ROOT_FALL,
+    });
+    await emit("arbor://progress", {
+      line: JSON.stringify({ type: "source_started", source: "week1.pdf", index: 2, total: 5, ranges: [] }),
+      job_id: "job-chem",
+      root: FIXTURE_ROOT_FALL,
+    });
+    await emit("arbor://progress", {
+      line: JSON.stringify({ type: "source_started", source: "week1.pdf", index: 1, total: 2, ranges: [] }),
+      job_id: "job-bio",
       root: FIXTURE_ROOT_FALL,
     });
 
-    await waitFor(() => expect(getMockIpcLog()).toContain("get_knowledge_settings"));
-    expect(useJobStore.getState().activeJobId).toBe("job-shown");
-    expect(useJobStore.getState().status).toBe("running");
+    await waitFor(() => expect(useJobStore.getState().jobs["job-chem"]?.lines.length).toBe(1));
+    const { jobs } = useJobStore.getState();
+    expect(jobs["job-bio"]?.progress).toEqual({ index: 1, total: 2 });
+    expect(jobs["job-chem"]?.progress).toEqual({ index: 2, total: 5 });
+    expect(jobs["job-bio"]?.lines.some((l) => l.includes("■ Bio"))).toBe(true);
+    expect(jobs["job-chem"]?.lines.some((l) => l.includes("■ Bio"))).toBe(false);
+    expect(jobs["job-chem"]?.lines.some((l) => l.includes("week1.pdf"))).toBe(true);
+    // The shared log carries both jobs' lines.
+    const shared = useJobStore.getState().lines.join("\n");
+    expect(shared).toContain("■ Bio");
+    expect(shared).toContain("week1.pdf");
+  });
 
-    await emit("arbor://job-finished", {
-      job_id: "job-shown",
-      status: "succeeded",
-      summary: null,
-      operation: "update",
+  it("WorkerEventsBridge shows a queued job from arbor://job-queued and runs it on arbor://job-started", async () => {
+    await readyBridge();
+    await emit("arbor://job-queued", {
+      job_id: "job-wait",
       root: FIXTURE_ROOT_FALL,
+      course: "Bio",
+      kind: "update",
+      trigger: "manual",
     });
-    await waitFor(() => expect(useJobStore.getState().status).toBe("done"));
-    expect(useJobStore.getState().activeJobId).toBeNull();
+    await waitFor(() => expect(useJobStore.getState().jobs["job-wait"]?.status).toBe("queued"));
+    expect(useJobStore.getState().jobs["job-wait"]).toMatchObject({
+      root: FIXTURE_ROOT_FALL,
+      course: "Bio",
+      kind: "update",
+      trigger: "manual",
+    });
+
+    await emit("arbor://job-started", {
+      job_id: "job-wait",
+      root: FIXTURE_ROOT_FALL,
+      course: "Bio",
+      kind: "update",
+    });
+    await waitFor(() => expect(useJobStore.getState().jobs["job-wait"]?.status).toBe("running"));
+  });
+
+  it("WorkerEventsBridge ends a queued job a cancel dropped before it ever started", async () => {
+    await readyBridge();
+    await emit("arbor://job-queued", {
+      job_id: "job-dropped",
+      root: FIXTURE_ROOT_FALL,
+      course: "Bio",
+      kind: "update",
+      trigger: "manual",
+    });
+    await waitFor(() => expect(useJobStore.getState().jobs["job-dropped"]?.status).toBe("queued"));
+    await emit("arbor://job-finished", finishedPayload("job-dropped", FIXTURE_ROOT_FALL, "cancelled"));
+    await waitFor(() => expect(useJobStore.getState().jobs["job-dropped"]?.status).toBe("cancelled"));
   });
 
   it("WorkerEventsBridge refreshes the library a progress event names, not the one on screen", async () => {
@@ -539,14 +608,93 @@ describe("events", () => {
     );
   });
 
-  it("progress sync_conflict opens sync dialog flag", () => {
+  it("progress sync_conflict opens the sync dialog for the event's library", () => {
     const client = new QueryClient();
     handleWorkerProgressSideEffects(
       client,
       { type: "sync_conflict", message: "conflict" },
       { root: FIXTURE_ROOT_FALL, course: null, providerLabel: "Grok" },
     );
-    expect(useSyncUiStore.getState().syncConflictOpen).toBe(true);
+    expect(useSyncUiStore.getState().syncConflictRoot).toBe(FIXTURE_ROOT_FALL);
+  });
+
+  it("a sync_conflict from a library that is not the active one opens that library's dialog (Q44)", async () => {
+    const { queryClient } = await readyBridge();
+    const spy = vi.spyOn(queryClient, "invalidateQueries");
+    await emit("arbor://progress", {
+      line: JSON.stringify({ type: "sync_conflict", message: "Sync conflict in: a.md" }),
+      job_id: "job-elsewhere",
+      root: "/library/elsewhere",
+    });
+    await waitFor(() =>
+      expect(useSyncUiStore.getState().syncConflictRoot).toBe("/library/elsewhere"),
+    );
+    expect(useSyncUiStore.getState().syncConflictRoot).not.toBe(FIXTURE_ROOT_FALL);
+    expect(spy).toHaveBeenCalledWith({ queryKey: qk.syncConflict("/library/elsewhere") });
+    expect(spy).not.toHaveBeenCalledWith({ queryKey: qk.syncConflict(FIXTURE_ROOT_FALL) });
+  });
+
+  it("a committed event from a library that is not the active one reloads that library, not the one on screen", async () => {
+    const { queryClient } = await readyBridge();
+    const spy = vi.spyOn(queryClient, "invalidateQueries");
+    await emit("arbor://progress", {
+      line: JSON.stringify({ type: "committed", commit: "abc", courses: ["Bio"] }),
+      job_id: "job-elsewhere",
+      root: "/library/elsewhere",
+    });
+    await waitFor(() =>
+      expect(spy).toHaveBeenCalledWith({ queryKey: qk.library("/library/elsewhere") }),
+    );
+    expect(spy).not.toHaveBeenCalledWith({ queryKey: qk.library(FIXTURE_ROOT_FALL) });
+  });
+
+  it("arbor://sync-state keeps each library's state, and a library going idle reloads what its sync pulled", async () => {
+    const { queryClient } = await readyBridge();
+    const spy = vi.spyOn(queryClient, "invalidateQueries");
+
+    await emit("arbor://sync-state", { root: "/library/elsewhere", state: "conflict", running: 0 });
+    await emit("arbor://sync-state", { root: FIXTURE_ROOT_FALL, state: "queued", running: 2 });
+    await waitFor(() =>
+      expect(syncStateOf(useSyncUiStore.getState(), "/library/elsewhere").state).toBe("conflict"),
+    );
+    expect(syncStateOf(useSyncUiStore.getState(), FIXTURE_ROOT_FALL)).toEqual({
+      state: "queued",
+      running: 2,
+    });
+
+    await emit("arbor://sync-state", { root: FIXTURE_ROOT_FALL, state: "syncing", running: 0 });
+    await emit("arbor://sync-state", { root: FIXTURE_ROOT_FALL, state: "idle", running: 0 });
+    await waitFor(() => expect(syncStateOf(useSyncUiStore.getState(), FIXTURE_ROOT_FALL).state).toBe("idle"));
+    expect(spy).toHaveBeenCalledWith({ queryKey: qk.library(FIXTURE_ROOT_FALL) });
+    // The other library is still held.
+    expect(syncStateOf(useSyncUiStore.getState(), "/library/elsewhere").state).toBe("conflict");
+  });
+
+  it("the bridge reads sync_states at start, so a library held for a conflict before the window listened is known", async () => {
+    renderWithProviders(<></>, {
+      fixtures: {
+        sync_states: () => [{ root: "/library/elsewhere", state: "conflict", running: 0 }],
+      },
+    });
+    await waitFor(() =>
+      expect(syncStateOf(useSyncUiStore.getState(), "/library/elsewhere").state).toBe("conflict"),
+    );
+  });
+
+  it("arbor://sync-warning writes a log line and a warning toast naming the library", async () => {
+    const { toast } = await import("sonner");
+    const warnSpy = vi.spyOn(toast, "warning");
+    await readyBridge();
+    await emit("arbor://sync-warning", {
+      root: FIXTURE_ROOT_FALL,
+      message: "Could not reach the remote.",
+    });
+    await waitFor(() =>
+      expect(useJobStore.getState().lines.some((l) => l.includes("Could not reach the remote."))).toBe(
+        true,
+      ),
+    );
+    expect(warnSpy).toHaveBeenCalled();
   });
 
   it("progress sync_conflict shows resolve toast action", async () => {

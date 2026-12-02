@@ -12,7 +12,7 @@ import { FIXTURE_ROOT_FALL, FIXTURE_ROOT_SHARED, fixtureSettings } from "~/test/
 import { clearMockIpcLog, getMockIpcLog } from "~/test/mock-handlers";
 import { clearTauriMocks } from "~/test/mock-ipc";
 import { renderAppAtRoute } from "~/test/render";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests } from "~/stores/job-store";
 import { classScopeKey, useLectureSelectionStore } from "~/stores/lecture-selection-store";
 import { studySessionKey } from "~/domain/study-session";
 import { useStudySessionStore } from "~/stores/study-session-store";
@@ -165,7 +165,7 @@ describe("Today (the / route)", () => {
     localStorage.clear();
     useUiStore.persist.clearStorage();
     useUiStore.setState({ sidebarOpen: true, sidebarTouched: true, lastCourse: null });
-    useJobStore.setState({ status: "idle", step: null, label: null, root: null, progress: null });
+    resetJobStoreForTests();
     clearMockIpcLog();
     useStudySessionStore.setState({ sessions: {} });
     resetStudyWriteQueueForTests();

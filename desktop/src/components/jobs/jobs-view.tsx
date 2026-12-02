@@ -21,23 +21,27 @@ import { useNow } from "~/hooks/use-now";
 import { useChooseKnowledgeFolder } from "~/lib/hooks/use-choose-knowledge-folder";
 import { invoke } from "~/lib/ipc";
 import { pickActiveRoot } from "~/lib/knowledge-root";
-import { useCancelUpdateMutation, useJobEvents, useJobs } from "~/lib/queries/jobs";
+import { useCancelJobMutation, useJobEvents, useJobs } from "~/lib/queries/jobs";
 import { qk } from "~/lib/queries/keys";
 import { useOpenClass } from "~/lib/open-class";
 import { useSettings } from "~/lib/queries/settings";
 import { cn } from "~/lib/utils";
 import { useJobStore } from "~/stores/job-store";
+import { JOB_WAITING_FOR_CONFLICT } from "~/domain/sync";
+import { syncStateOf, useSyncUiStore } from "~/stores/sync-ui-store";
 
-type StatusFilter = "all" | "running" | "failed" | "succeeded";
+type StatusFilter = "all" | "queued" | "running" | "failed" | "succeeded";
 
 const FILTERS: { key: StatusFilter; label: string }[] = [
   { key: "all", label: "All" },
+  { key: "queued", label: "Queued" },
   { key: "running", label: "Running" },
   { key: "failed", label: "Failed" },
   { key: "succeeded", label: "Succeeded" },
 ];
 
 const STATUS_LABEL: Record<string, string> = {
+  queued: "Queued",
   running: "Running",
   failed: "Failed",
   succeeded: "Succeeded",
@@ -45,6 +49,7 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 const STATUS_TAG_CLASS: Record<string, string> = {
+  queued: "bg-muted text-muted-foreground",
   running: "bg-muted text-muted-foreground",
   failed: "bg-destructive-surface text-destructive",
   succeeded: "bg-accent text-success",
@@ -112,12 +117,11 @@ function StatusTag({ status }: { status: string }) {
   );
 }
 
-/** The running job's bar: the update run's position when known, else a pulse. */
+/** The running job's bar: that job's own position in its update run when known, else a pulse. */
 function RunBar({ jobId }: { jobId: string }) {
-  const activeJobId = useJobStore((s) => s.activeJobId);
-  const progress = useJobStore((s) => s.progress);
+  const progress = useJobStore((s) => s.jobs[jobId]?.progress ?? null);
   const share =
-    activeJobId === jobId && progress && progress.total > 0
+    progress && progress.total > 0
       ? Math.min(1, Math.max(0, progress.index / progress.total))
       : null;
   return (
@@ -137,9 +141,13 @@ function RunBar({ jobId }: { jobId: string }) {
   );
 }
 
-function JobResult({ job }: { job: JobSummary }) {
+function JobResult({ job, held }: { job: JobSummary; held: boolean }) {
   if (job.status === "running") {
     return <RunBar jobId={job.id} />;
+  }
+  if (job.status === "queued") {
+    // A job whose library is held for a sync conflict says so; any other waits its turn.
+    return <span>{held ? JOB_WAITING_FOR_CONFLICT : "Queued"}</span>;
   }
   if (job.status === "failed") {
     return (
@@ -181,7 +189,7 @@ function JobRow({
   scope,
   selected,
   nowMs,
-  canCancel,
+  held,
   onSelect,
   onOpenClass,
 }: {
@@ -189,11 +197,12 @@ function JobRow({
   scope: string;
   selected: boolean;
   nowMs: number;
-  canCancel: boolean;
+  /** The job's library is held for a sync conflict. */
+  held: boolean;
   onSelect: () => void;
   onOpenClass: (course: string) => void;
 }) {
-  const cancelUpdate = useCancelUpdateMutation();
+  const cancelJob = useCancelJobMutation();
   const title = jobTitle(job.trigger_kind, job.skill);
   return (
     <tr
@@ -246,16 +255,17 @@ function JobRow({
         </LazyTooltip>
       </td>
       <td className="px-3 py-3 align-middle text-caption text-muted-foreground">
-        <JobResult job={job} />
+        <JobResult job={job} held={held} />
       </td>
       <td className="px-4 py-2 text-right align-middle">
-        {job.status === "running" && canCancel ? (
+        {job.status === "running" || job.status === "queued" ? (
           <Button
             variant="outline"
             size="sm"
             onClick={(event) => {
               event.stopPropagation();
-              void cancelUpdate.mutateAsync();
+              // Only this row's job: the other jobs keep running.
+              void cancelJob.mutateAsync(job.id);
             }}
           >
             Cancel
@@ -289,7 +299,7 @@ export function JobsView({
   const settings = useSettings();
   const activeRoot = pickActiveRoot(settings.data);
   const jobsQuery = useJobs(activeRoot);
-  const activeUpdateJobId = useJobStore((s) => s.activeUpdateJobId);
+  const syncStates = useSyncUiStore((s) => s.syncStates);
   const { chooseFolder, isPending: choosingFolder } = useChooseKnowledgeFolder();
   const openClass = useOpenClass();
   const nowMs = useNow();
@@ -422,7 +432,7 @@ export function JobsView({
                     scope={scopeOf(job)}
                     selected={job.id === selectedId}
                     nowMs={nowMs}
-                    canCancel={job.id === activeUpdateJobId}
+                    held={activeRoot !== null && syncStateOf({ syncStates }, activeRoot).state === "conflict"}
                     onSelect={() => {
                       onJobParamSync(job.id);
                       showLog();

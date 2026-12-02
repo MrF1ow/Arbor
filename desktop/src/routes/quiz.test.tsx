@@ -15,7 +15,7 @@ import {
   resetMockHandlerTimers,
 } from "~/test/mock-handlers";
 import { studySessionKey } from "~/domain/study-session";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests, useJobStore } from "~/stores/job-store";
 import { classScopeKey, useLectureSelectionStore } from "~/stores/lecture-selection-store";
 import { useStudySessionStore } from "~/stores/study-session-store";
 import { useUiStore } from "~/stores/ui-store";
@@ -104,15 +104,7 @@ describe("quiz PR9", { timeout: 20000 }, () => {
       logHeight: 200,
       lastCourse: null,
     });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     clearMockIpcLog();
   });
 
@@ -529,8 +521,13 @@ describe("quiz PR9", { timeout: 20000 }, () => {
     expect(screen.getByText("Select a model in Settings.")).toBeInTheDocument();
   });
 
-  it("disables generate while a study job is running", async () => {
-    useJobStore.setState({ status: "running" });
+  it("keeps Generate enabled and starts the job while another class's job runs", async () => {
+    const user = userEvent.setup();
+    useJobStore.getState().start("job-chem", {
+      isUpdate: true,
+      root: FIXTURE_ROOT_FALL,
+      course: "organic-chemistry-ii",
+    });
     await renderAppAtRoute("/course/cell-biology/practice/quiz", {
       read_study_json: (payload) => {
         if (readStudyFile(payload) === "quiz.json") {
@@ -542,10 +539,53 @@ describe("quiz PR9", { timeout: 20000 }, () => {
     });
     await waitFor(
       () => {
-        expect(screen.getByRole("button", { name: /^Generate$/i })).toBeDisabled();
+        expect(screen.getByRole("button", { name: /^Generate$/i })).toBeEnabled();
       },
       { timeout: 8000 },
     );
+    await user.click(screen.getByRole("button", { name: /^Generate$/i }));
+    await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
+    expect(getMockIpcCalls().find((c) => c.cmd === "start_study_job")?.args).toMatchObject({
+      course: "cell-biology",
+      skill: "quiz",
+    });
+  });
+
+  it("disables Generate while this class's own quiz job runs, but not for its flashcards job", async () => {
+    useJobStore.getState().start("job-fc-bio", {
+      kind: "study",
+      skill: "flashcards",
+      root: FIXTURE_ROOT_FALL,
+      course: "cell-biology",
+    });
+    useJobStore.getState().start("job-quiz-bio", {
+      kind: "study",
+      skill: "quiz",
+      root: FIXTURE_ROOT_FALL,
+      course: "cell-biology",
+    });
+    await renderAppAtRoute("/course/cell-biology/practice/quiz", {
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "quiz.json") {
+          throw new Error("ENOENT");
+        }
+        return { schema_version: 1, course: readStudyCourse(payload), failures: [] };
+      },
+      read_quiz_progress: () => ({}),
+    });
+    const button = await screen.findByRole("button", { name: /^Generate$/i }, { timeout: 8000 });
+    expect(button).toBeDisabled();
+    act(() => {
+      useJobStore.getState().finish({
+        job_id: "job-quiz-bio",
+        status: "succeeded",
+        summary: null,
+        operation: "generate",
+        root: FIXTURE_ROOT_FALL,
+      });
+    });
+    // Its flashcards job still runs, which is another skill.
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Generate$/i })).toBeEnabled());
   });
 
   it("never flashes empty state while quiz data is loading", async () => {
@@ -963,15 +1003,7 @@ describe("quiz scoped to the ticked lectures", { timeout: 20000 }, () => {
     useStudySessionStore.persist.clearStorage();
     useStudySessionStore.setState({ sessions: {} });
     useLectureSelectionStore.setState({ byClass: {} });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      step: null,
-      label: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     clearMockIpcLog();
   });
 

@@ -5,7 +5,7 @@ import { clearTauriMocks } from "~/test/mock-ipc";
 
 import { createAppQueryClient } from "~/lib/query-client";
 import { useImportSourcesMutation } from "~/lib/queries/library";
-import { useJobStore } from "~/stores/job-store";
+import { resetJobStoreForTests } from "~/stores/job-store";
 import { useUpdatePlanStore } from "~/stores/update-plan-store";
 import { FIXTURE_ROOT_FALL } from "~/test/fixtures/data";
 import { clearMockIpcLog, getMockIpcLog } from "~/test/mock-handlers";
@@ -15,13 +15,7 @@ describe("library mutations", () => {
   afterEach(() => {
     clearTauriMocks();
     useUpdatePlanStore.setState({ pending: null, open: false });
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      status: "idle",
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
   });
 
   it("useImportSourcesMutation plans update after import", async () => {

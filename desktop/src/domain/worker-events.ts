@@ -29,9 +29,24 @@ export function formatWorkerEvent(ev: WorkerEvent, providerLabel = "Provider"): 
       line = `Run started (model ${ev.model_id ?? ""})`;
       step = "run";
       break;
-    case "nothing_to_process":
-      line = "Nothing to process — everything is up to date.";
+    case "nothing_to_process": {
+      // A queued job whose files an earlier job already digested ends with nothing left to do (Q22).
+      const digested = ev.already_digested ?? [];
+      line =
+        digested.length > 0
+          ? `Nothing to process: ${digested.join(", ")} were already digested`
+          : "Nothing to process — everything is up to date.";
       status = "done";
+      break;
+    }
+    case "skipped_already_digested":
+      line = `Skipped (already digested): ${(ev.paths ?? []).join(", ")}`;
+      break;
+    case "commit_paths":
+      line = `Committing ${(ev.paths ?? []).length} file(s)`;
+      break;
+    case "sync_deferred":
+      line = ev.message ?? "Sync will run when this library's jobs finish.";
       break;
     case "planned":
       line = `Planned ${(ev as WorkerEvent & { total?: number }).total ?? 0} source(s)`;

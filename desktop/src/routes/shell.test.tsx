@@ -1,6 +1,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTauriMocks } from "~/test/mock-ipc";
 
@@ -8,7 +9,12 @@ import { FIXTURE_ROOT_FALL, FIXTURE_ROOT_SHARED, fixtureSettings } from "~/test/
 import { clearMockIpcLog, getMockIpcCalls, getMockIpcLog } from "~/test/mock-handlers";
 import { renderAppAtRoute } from "~/test/render";
 import type { TodayPayload, TodayCourseRow } from "~/domain/today";
-import { resetJobStoreForRootSwitch, useJobStore } from "~/stores/job-store";
+import {
+  applyWorkerEventToJobProgress,
+  resetJobStoreForRootSwitch,
+  resetJobStoreForTests,
+  useJobStore,
+} from "~/stores/job-store";
 import { useUiStore } from "~/stores/ui-store";
 import { useUpdatePlanStore } from "~/stores/update-plan-store";
 
@@ -43,6 +49,25 @@ const TWO_LIBRARIES_TODAY = (args: unknown) => {
     : todayPayload([todayRow("cell-biology", 14), todayRow("organic-chemistry-ii", 5)]);
 };
 
+/** An Update the scheduler runs now, as the events of a real job would leave the store. */
+function runUpdate(jobId: string, root: string, progress?: { index: number; total: number }, step?: string) {
+  const store = useJobStore.getState();
+  store.start(jobId, { isUpdate: true, root, course: "cell-biology" });
+  if (progress) {
+    applyWorkerEventToJobProgress({ type: "source_started", ...progress }, jobId);
+  }
+  if (step) {
+    store.setStep(jobId, step);
+  }
+}
+
+/** A job that ends failed: the finish a `job-finished` event makes. */
+function failJob(jobId: string, root: string = FIXTURE_ROOT_FALL) {
+  const store = useJobStore.getState();
+  store.start(jobId, { isUpdate: true, root, course: "cell-biology" });
+  store.finish({ job_id: jobId, status: "failed", summary: null, operation: "update", root });
+}
+
 async function openLibraryMenu(user: ReturnType<typeof userEvent.setup>) {
   await user.click(await screen.findByTestId("library-status-pill"));
   return screen.findByRole("menu");
@@ -67,19 +92,7 @@ describe("app shell", () => {
       lastCourse: null,
     });
     useUpdatePlanStore.getState().close();
-    useJobStore.setState({
-      activeJobId: null,
-      activeUpdateJobId: null,
-      lastFinishedJobId: null,
-      lastFinishedStatus: null,
-      status: "idle",
-      step: null,
-      label: null,
-      root: null,
-      progress: null,
-      lines: [],
-      unread: 0,
-    });
+    resetJobStoreForTests();
     vi.spyOn(window, "innerWidth", "get").mockReturnValue(1280);
   });
 
@@ -265,13 +278,40 @@ describe("app shell", () => {
     const user = userEvent.setup();
     await renderAppAtRoute("/course/cell-biology/overview");
     await waitForCourseOverview();
-    useJobStore.setState({ status: "running" });
-    useJobStore.setState({ status: "failed" });
+    act(() => failJob("job-failed-toast"));
     await waitFor(() => expect(screen.getAllByText(/Last job failed/i).length).toBeGreaterThan(0));
     expect(useUiStore.getState().logOpen).toBe(false);
     const viewLogButtons = screen.getAllByRole("button", { name: /View log/i });
     await user.click(viewLogButtons[viewLogButtons.length - 1]!);
     await waitFor(() => expect(useUiStore.getState().logOpen).toBe(true));
+  });
+
+  it("toasts once for each failed job, whichever library it ran in, and not for one that succeeded", async () => {
+    const toastError = vi.spyOn(toast, "error");
+    await renderAppAtRoute("/course/cell-biology/overview");
+    await waitForCourseOverview();
+
+    act(() => failJob("job-failed-a"));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(1));
+    act(() => failJob("job-failed-b", FIXTURE_ROOT_SHARED));
+    await waitFor(() => expect(toastError).toHaveBeenCalledTimes(2));
+    expect(toastError).toHaveBeenLastCalledWith("Last job failed", expect.anything());
+
+    act(() => {
+      const store = useJobStore.getState();
+      store.start("job-ok", { isUpdate: true, root: FIXTURE_ROOT_FALL });
+      store.finish({
+        job_id: "job-ok",
+        status: "succeeded",
+        summary: null,
+        operation: "update",
+        root: FIXTURE_ROOT_FALL,
+      });
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(toastError).toHaveBeenCalledTimes(2);
   });
 
   it("reflects flashcards route from Mod+2", async () => {
@@ -470,12 +510,7 @@ describe("app shell", () => {
       await renderAppAtRoute("/course/cell-biology/overview");
       await waitForCourseOverview();
       act(() => {
-        useJobStore.setState({
-          status: "running",
-          root: FIXTURE_ROOT_FALL,
-          progress: { index: 2, total: 3 },
-          step: "Membrane transport",
-        });
+        runUpdate("job-run", FIXTURE_ROOT_FALL, { index: 2, total: 3 }, "Membrane transport");
       });
       expect(screen.getByTestId("library-status-pill")).toHaveTextContent(
         "Updating 2 of 3 · Membrane transport",
@@ -486,11 +521,7 @@ describe("app shell", () => {
       await renderAppAtRoute("/course/cell-biology/overview");
       await waitForCourseOverview();
       act(() => {
-        useJobStore.setState({
-          status: "running",
-          root: FIXTURE_ROOT_SHARED,
-          progress: { index: 2, total: 3 },
-        });
+        runUpdate("job-run", FIXTURE_ROOT_SHARED, { index: 2, total: 3 });
       });
       expect(screen.getByTestId("library-status-pill")).toHaveTextContent(
         "Shared · Study group · Updating 2 of 3",
@@ -536,7 +567,7 @@ describe("app shell", () => {
       await renderAppAtRoute("/course/cell-biology/overview");
       await waitForCourseOverview();
       act(() => {
-        useJobStore.setState({ status: "failed", lastFinishedJobId: "job-failed-1" });
+        failJob("job-failed-1");
       });
       await waitFor(() => {
         expect(screen.getByTestId("library-status-pill")).toHaveTextContent("Last update failed");
@@ -553,6 +584,13 @@ describe("app shell", () => {
         "Shared · Study group · Generating flashcards",
       );
       act(() => {
+        useJobStore.getState().finish({
+          job_id: "job-sh-1",
+          status: "succeeded",
+          summary: null,
+          operation: "generate",
+          root: FIXTURE_ROOT_SHARED,
+        });
         useJobStore.getState().start("job-sh-2", { isUpdate: true, root: FIXTURE_ROOT_SHARED });
       });
       expect(screen.getByTestId("library-status-pill")).toHaveTextContent("Shared · Study group · Running");
@@ -601,7 +639,7 @@ describe("app shell", () => {
       });
       await waitForCourseOverview();
       act(() => {
-        useJobStore.setState({ status: "failed", lastFinishedJobId: "job-failed-1" });
+        failJob("job-failed-1");
       });
       await waitFor(() => {
         expect(screen.getByTestId("library-status-pill")).toHaveTextContent("Last update failed");
@@ -719,7 +757,7 @@ describe("app shell", () => {
       const { router } = await renderAppAtRoute("/course/cell-biology/overview");
       await waitForCourseOverview();
       act(() => {
-        useJobStore.setState({ status: "failed", lastFinishedJobId: "job-failed-1" });
+        failJob("job-failed-1");
       });
       const menu = await openLibraryMenu(user);
       await user.click(within(menu).getByRole("menuitem", { name: /All jobs/i }));

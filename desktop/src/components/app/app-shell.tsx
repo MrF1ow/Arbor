@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 
 import { AppSidebar } from "~/components/app/app-sidebar";
 import { JobFailureToast } from "~/components/app/job-failure-toast";
+import { SyncConflictBanner } from "~/components/app/sync-conflict-banner";
 import { ShellContextProvider } from "~/components/app/shell-context";
 import { TopBar } from "~/components/app/top-bar";
 import { SidebarInset, SidebarProvider } from "~/components/ui/sidebar";
@@ -90,6 +91,7 @@ export function AppShell() {
         <AppSidebar />
         <SidebarInset className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="relative flex min-h-0 flex-1 flex-col">
+            <SyncConflictBanner />
             <ShellContextProvider value={{ onOpenSearch: () => onSearchOpenChange(true) }}>
               <Outlet />
             </ShellContextProvider>

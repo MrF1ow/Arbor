@@ -31,7 +31,6 @@ export type Command =
   | "append_chat_thread_lines"
   | "cancel_all_jobs"
   | "cancel_job"
-  | "cancel_update"
   | "check_auth"
   | "create_chat_thread"
   | "delete_all_chat_threads"

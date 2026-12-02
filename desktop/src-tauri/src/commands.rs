@@ -2293,7 +2293,6 @@ mod tests {
             "commands::start_study_job",
             "commands::cancel_job",
             "commands::cancel_all_jobs",
-            "commands::cancel_update",
             "commands::sync_now",
             "commands::sync_continue",
             "commands::sync_abort",
@@ -2301,6 +2300,21 @@ mod tests {
         ] {
             assert!(lib.contains(&format!("{command},")), "{command} is not registered");
         }
+    }
+
+    #[test]
+    fn the_old_single_cancel_command_is_gone() {
+        // The old name of `cancel_all_jobs` was kept until the UI moved to `cancel_job`. The UI
+        // has moved: neither the handler list nor commands.rs may carry it. The name is built
+        // here so this file does not carry it either.
+        let old = ["cancel", "update"].join("_");
+        let lib = include_str!("lib.rs");
+        let commands = include_str!("commands.rs");
+        assert!(!lib.contains(&old), "lib.rs still registers {old}");
+        assert!(
+            !commands.contains(&format!("fn {old}")),
+            "commands.rs still defines {old}"
+        );
     }
 
     #[test]
@@ -4080,13 +4094,6 @@ pub async fn cancel_all_jobs(app: tauri::AppHandle) -> Result<(), String> {
         Ok(())
     })
     .await
-}
-
-/// The old name of `cancel_all_jobs`, kept so callers outside this phase still build; the
-/// multi-job UI moves to `cancel_job` and deletes it.
-#[tauri::command]
-pub async fn cancel_update(app: tauri::AppHandle) -> Result<(), String> {
-    cancel_all_jobs(app).await
 }
 
 #[tauri::command]

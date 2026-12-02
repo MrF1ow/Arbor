@@ -152,13 +152,20 @@ export function ChatView({
 
   const startFlashcards = useStartFlashcardJobMutation(activeRoot);
   const startQuiz = useStartQuizJobMutation(activeRoot);
+  // A library-wide chat launches for whichever class an answer cites: `busyFor` answers per
+  // class there, so its launchers are given no class of their own.
+  const buttonCourse = library ? null : course;
   const flashcardLauncher = useStudyJobLauncher(activeRoot, {
+    skill: "flashcards",
+    course: buttonCourse,
     mutateAsync: startFlashcards.mutateAsync,
     isPending: startFlashcards.isPending,
     startedMessage: (jobId) => `Flashcard job ${jobId} started.`,
     failedMessage: "Flashcard generation failed to start",
   });
   const quizLauncher = useStudyJobLauncher(activeRoot, {
+    skill: "quiz",
+    course: buttonCourse,
     mutateAsync: startQuiz.mutateAsync,
     isPending: startQuiz.isPending,
     startedMessage: (jobId) => `Quiz job ${jobId} started.`,
@@ -621,12 +628,19 @@ export function ChatView({
     return courses.size === 1 ? [...courses][0]! : null;
   };
   const answerActions: AnswerActions = {
-    canStudy: (line) =>
-      Boolean(line.content?.trim()) &&
-      anchorsFor(line).length > 0 &&
-      studyCourseFor(line) !== null &&
-      !flashcardLauncher.jobDisabled &&
-      !quizLauncher.jobDisabled,
+    canStudy: (line) => {
+      const studyCourse = studyCourseFor(line);
+      return (
+        Boolean(line.content?.trim()) &&
+        anchorsFor(line).length > 0 &&
+        studyCourse !== null &&
+        !flashcardLauncher.jobDisabled &&
+        !quizLauncher.jobDisabled &&
+        // The class's own queued or running job for the skill: a click would only duplicate it.
+        !flashcardLauncher.busyFor(studyCourse) &&
+        !quizLauncher.busyFor(studyCourse)
+      );
+    },
     onStudy: (kind, line) => {
       const studyCourse = studyCourseFor(line);
       if (!studyCourse) {

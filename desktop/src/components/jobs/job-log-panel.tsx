@@ -32,6 +32,8 @@ export async function copyLogLines(lines: LogLine[]): Promise<void> {
   }
 }
 
+const NO_LINES: string[] = [];
+
 /** Lines appended to the store after `cursor` (exclusive prefix). */
 export function liveTailFromStore(storeLines: string[], cursor: number): string[] {
   return storeLines.slice(Math.max(0, cursor));
@@ -89,40 +91,43 @@ export function JobLogPanel({
   eventsDataUpdatedAt?: number;
   className?: string;
 }) {
-  const activeJobId = useJobStore((s) => s.activeJobId);
-  const storeLines = useJobStore((s) => s.lines);
+  // The panel tails this job's own lines, so another job running at the same time never leaks in.
+  const jobId = job?.id ?? null;
+  const entry = useJobStore((s) => (jobId ? s.jobs[jobId] : undefined));
+  const jobLive = entry?.status === "running" || entry?.status === "queued";
+  const storeLines = entry?.lines ?? NO_LINES;
 
   const [lineCursor, setLineCursor] = useState(0);
   const [tailJobId, setTailJobId] = useState<string | null>(null);
   const [showPostFinishTail, setShowPostFinishTail] = useState(false);
-  const prevActiveJobIdRef = useRef<string | null>(null);
+  const prevLiveJobIdRef = useRef<string | null>(null);
   const activeTailInitializedRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (activeJobId && job?.id === activeJobId) {
-      setTailJobId(activeJobId);
-      if (activeTailInitializedRef.current !== activeJobId) {
-        activeTailInitializedRef.current = activeJobId;
-        setLineCursor(useJobStore.getState().lines.length);
+    if (jobId && jobLive) {
+      setTailJobId(jobId);
+      if (activeTailInitializedRef.current !== jobId) {
+        activeTailInitializedRef.current = jobId;
+        setLineCursor(useJobStore.getState().jobs[jobId]?.lines.length ?? 0);
       }
       setShowPostFinishTail(false);
     }
-    if (!activeJobId) {
+    if (!jobLive) {
       activeTailInitializedRef.current = null;
     }
-    const prevActive = prevActiveJobIdRef.current;
-    if (prevActive && !activeJobId && job?.id === prevActive) {
+    const prevLive = prevLiveJobIdRef.current;
+    if (prevLive && !jobLive && jobId === prevLive) {
       setShowPostFinishTail(true);
-      setTailJobId(prevActive);
+      setTailJobId(prevLive);
     }
-    prevActiveJobIdRef.current = activeJobId;
-  }, [activeJobId, job?.id]);
+    prevLiveJobIdRef.current = jobLive ? jobId : null;
+  }, [jobLive, jobId]);
 
   useEffect(() => {
     if (!job?.id || events === undefined) {
       return;
     }
-    setLineCursor(useJobStore.getState().lines.length);
+    setLineCursor(useJobStore.getState().jobs[job.id]?.lines.length ?? 0);
     if (showPostFinishTail && tailJobId === job.id && !eventsFetching) {
       setShowPostFinishTail(false);
     }
@@ -132,7 +137,7 @@ export function JobLogPanel({
   let liveTail: string[] = [];
   if (job && tailJobId === job.id) {
     const delta = liveTailFromStore(storeLines, lineCursor);
-    if (activeJobId === job.id || showPostFinishTail) {
+    if (jobLive || showPostFinishTail) {
       liveTail = delta;
     }
   }

@@ -11,6 +11,10 @@ import { invoke, type StudyJobScope } from "~/lib/ipc";
 import { qk } from "~/lib/queries/keys";
 import { useJobStore } from "~/stores/job-store";
 
+/** The skills `start_study_job` runs; each has its start label in `JOB_START_LABEL`. */
+const STUDY_SKILLS = ["flashcards", "quiz", "concepts", "diagrams", "citations"] as const;
+export type StudySkill = (typeof STUDY_SKILLS)[number];
+
 type StudyJobInput = StudyJobScope & {
   course: string;
   force: boolean;
@@ -26,13 +30,24 @@ function scopeArgs(input: StudyJobScope): StudyJobScope {
   };
 }
 
+/**
+ * Track a job the app just started. Its status is "queued" until `arbor://job-started` says
+ * the scheduler released it: the answer of `start_update` or `start_study_job` is only an id,
+ * and a job may wait for its class, a free slot or a sync.
+ */
 function afterStudyJobStarted(
   queryClient: QueryClient,
   root: string | null,
   jobId: string,
-  label?: string,
+  skill: StudySkill | undefined,
+  course?: string,
 ) {
-  useJobStore.getState().start(jobId, { ...(label ? { label } : {}), root });
+  useJobStore.getState().start(jobId, {
+    ...(skill ? { label: JOB_START_LABEL[skill], skill } : {}),
+    ...(course ? { course } : {}),
+    root,
+    status: "queued",
+  });
   if (root) {
     void queryClient.invalidateQueries({ queryKey: qk.jobs(root) });
   }
@@ -73,12 +88,17 @@ export function usePlanUpdateMutation(root: string | null) {
 
 /**
  * An Update starts one job per class, so `start_update` hands back a list of job ids (empty
- * when a folder-watch update found every class already queued). The job store still follows
- * one job: the last one started. The multi-job store replaces this.
+ * when a folder-watch update found every class already queued). Each one is tracked on its
+ * own; `arbor://job-queued` and `arbor://job-started` say which run and which wait.
  */
 export function startUpdateJobsInStore(jobIds: string[], root: string | null) {
   for (const jobId of jobIds) {
-    useJobStore.getState().start(jobId, { isUpdate: true, label: JOB_START_LABEL.update, root });
+    useJobStore.getState().start(jobId, {
+      isUpdate: true,
+      label: JOB_START_LABEL.update,
+      root,
+      status: "queued",
+    });
   }
 }
 
@@ -109,26 +129,16 @@ export function useCancelAllJobsMutation() {
   });
 }
 
-/** The old single-job Cancel: it now cancels every job, as `cancel_update` does in Rust. */
-export function useCancelUpdateMutation() {
-  return useCancelAllJobsMutation();
-}
-
 export function useStartStudyJobMutation(root: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (args: Record<string, unknown>) =>
       invoke<string>("start_study_job", args),
     onSuccess: (jobId, args) => {
-      const skill = typeof args.skill === "string" ? args.skill : "";
-      const labelBySkill: Record<string, string> = {
-        flashcards: JOB_START_LABEL.flashcards,
-        quiz: JOB_START_LABEL.quiz,
-        concepts: JOB_START_LABEL.concepts,
-        diagrams: JOB_START_LABEL.diagrams,
-        citations: JOB_START_LABEL.citations,
-      };
-      afterStudyJobStarted(queryClient, root, jobId, labelBySkill[skill]);
+      const requested = typeof args.skill === "string" ? args.skill : "";
+      const skill = STUDY_SKILLS.find((known) => known === requested);
+      const course = typeof args.course === "string" ? args.course : undefined;
+      afterStudyJobStarted(queryClient, root, jobId, skill, course);
     },
   });
 }
@@ -144,8 +154,8 @@ export function useStartFlashcardJobMutation(root: string | null) {
           ...scopeArgs(input),
         },
       ),
-    onSuccess: (jobId) =>
-      afterStudyJobStarted(queryClient, root, jobId, JOB_START_LABEL.flashcards),
+    onSuccess: (jobId, input) =>
+      afterStudyJobStarted(queryClient, root, jobId, "flashcards", input.course),
   });
 }
 
@@ -160,7 +170,8 @@ export function useStartQuizJobMutation(root: string | null) {
           ...scopeArgs(input),
         },
       ),
-    onSuccess: (jobId) => afterStudyJobStarted(queryClient, root, jobId, JOB_START_LABEL.quiz),
+    onSuccess: (jobId, input) =>
+      afterStudyJobStarted(queryClient, root, jobId, "quiz", input.course),
   });
 }
 
@@ -175,8 +186,8 @@ export function useStartConceptJobMutation(root: string | null) {
           ...scopeArgs(input),
         },
       ),
-    onSuccess: (jobId) =>
-      afterStudyJobStarted(queryClient, root, jobId, JOB_START_LABEL.concepts),
+    onSuccess: (jobId, input) =>
+      afterStudyJobStarted(queryClient, root, jobId, "concepts", input.course),
   });
 }
 
@@ -191,8 +202,8 @@ export function useStartDiagramJobMutation(root: string | null) {
           ...scopeArgs(input),
         },
       ),
-    onSuccess: (jobId) =>
-      afterStudyJobStarted(queryClient, root, jobId, JOB_START_LABEL.diagrams),
+    onSuccess: (jobId, input) =>
+      afterStudyJobStarted(queryClient, root, jobId, "diagrams", input.course),
   });
 }
 
@@ -207,8 +218,8 @@ export function useStartCitationJobMutation(root: string | null) {
           ...scopeArgs(input),
         },
       ),
-    onSuccess: (jobId) =>
-      afterStudyJobStarted(queryClient, root, jobId, JOB_START_LABEL.citations),
+    onSuccess: (jobId, input) =>
+      afterStudyJobStarted(queryClient, root, jobId, "citations", input.course),
   });
 }
 
