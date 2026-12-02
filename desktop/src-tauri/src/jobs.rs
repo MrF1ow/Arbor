@@ -6,6 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobStatus {
+    /// Waiting in the scheduler's queue; no worker process yet.
+    Queued,
     Running,
     Succeeded,
     Failed,
@@ -15,6 +17,7 @@ pub enum JobStatus {
 impl JobStatus {
     pub fn as_str(self) -> &'static str {
         match self {
+            JobStatus::Queued => "queued",
             JobStatus::Running => "running",
             JobStatus::Succeeded => "succeeded",
             JobStatus::Failed => "failed",
@@ -182,7 +185,7 @@ impl JobCoordinator {
     }
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -205,11 +208,27 @@ pub fn ensure_db(knowledge_root: &Path) -> Result<(), String> {
     db::open(knowledge_root).map(|_| ())
 }
 
+/// A row for a job that is starting right now.
 pub fn create_job(
     knowledge_root: &Path,
     trigger: JobTrigger,
     model_id: &str,
     plan_json: &str,
+) -> Result<String, String> {
+    create_job_with_status(knowledge_root, trigger, model_id, plan_json, JobStatus::Running)
+}
+
+/// A row for a job in `status`: `Queued` when the scheduler could not start it yet,
+/// `Running` when it starts at once. A queued row's `started_at` is its selection time
+/// until `mark_started` resets it.
+// Used by the scheduler wiring in the next phase.
+#[allow(dead_code)]
+pub fn create_job_with_status(
+    knowledge_root: &Path,
+    trigger: JobTrigger,
+    model_id: &str,
+    plan_json: &str,
+    status: JobStatus,
 ) -> Result<String, String> {
     let conn = db::open(knowledge_root)?;
     let id = new_job_id();
@@ -220,7 +239,7 @@ pub fn create_job(
         params![
             id,
             knowledge_root.to_string_lossy(),
-            JobStatus::Running.as_str(),
+            status.as_str(),
             trigger.as_str(),
             model_id,
             plan_json,
@@ -229,6 +248,26 @@ pub fn create_job(
     )
     .map_err(|e| e.to_string())?;
     Ok(id)
+}
+
+/// A queued job's worker is about to launch: the row becomes `running` and its
+/// `started_at` becomes now. A row that is no longer `queued` (already finished or
+/// cancelled) is left as it is.
+// Used by the scheduler wiring in the next phase.
+#[allow(dead_code)]
+pub fn mark_started(knowledge_root: &Path, job_id: &str) -> Result<(), String> {
+    let conn = db::open(knowledge_root)?;
+    conn.execute(
+        "UPDATE jobs SET status = ?1, started_at = ?2 WHERE id = ?3 AND status = ?4",
+        params![
+            JobStatus::Running.as_str(),
+            now_stamp(),
+            job_id,
+            JobStatus::Queued.as_str(),
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub fn append_event(knowledge_root: &Path, job_id: &str, line: &str) -> Result<(), String> {
@@ -286,44 +325,77 @@ fn has_cancelled_event(conn: &Connection, job_id: &str) -> bool {
     found
 }
 
-/// End every `running` row left by an app that closed: those started before this
-/// process (`app_started_at`, epoch seconds) other than the active job. A row whose
-/// events include `cancelled` ends Cancelled, any other Failed, both with
-/// "Arbor closed before this job finished". Returns how many rows it ended.
+/// Shown as the summary of a queued job that never started because the app closed.
+pub const ARBOR_CLOSED_NOT_STARTED_SUMMARY: &str = "Not started: Arbor was closed";
+
+/// End every `running` or `queued` row left by an app that closed: those started
+/// before this process (`app_started_at`, epoch seconds) other than the active job.
+/// A `running` row whose events include `cancelled` ends Cancelled, any other Failed,
+/// both with "Arbor closed before this job finished". A `queued` row never started: it
+/// ends Cancelled with "Not started: Arbor was closed". Returns how many rows it ended.
 pub fn reconcile_stale_jobs(
     conn: &Connection,
     active_job_id: Option<&str>,
     app_started_at: i64,
 ) -> usize {
-    let stale: Vec<String> = match conn
+    let running: Vec<String> = active_job_id.map(str::to_string).into_iter().collect();
+    reconcile_stale_jobs_live(conn, &running, &[], app_started_at)
+}
+
+/// `reconcile_stale_jobs` for a scheduler that can run several jobs at once: every id
+/// in `running_ids` or `queued_ids` is still owned by this process and is left alone.
+pub fn reconcile_stale_jobs_live(
+    conn: &Connection,
+    running_ids: &[String],
+    queued_ids: &[String],
+    app_started_at: i64,
+) -> usize {
+    let stale: Vec<(String, String)> = match conn
         .prepare(
-            "SELECT id FROM jobs WHERE status = 'running' AND CAST(started_at AS INTEGER) < ?1",
+            "SELECT id, status FROM jobs
+             WHERE status IN ('running', 'queued') AND CAST(started_at AS INTEGER) < ?1",
         )
         .and_then(|mut stmt| {
-            stmt.query_map(params![app_started_at], |row| row.get::<_, String>(0))
-                .map(|rows| rows.flatten().collect())
+            stmt.query_map(params![app_started_at], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map(|rows| rows.flatten().collect())
         }) {
-        Ok(ids) => ids,
+        Ok(rows) => rows,
         Err(error) => {
             eprintln!("could not look for stale jobs: {error}");
             return 0;
         }
     };
     let mut ended = 0;
-    for id in stale {
-        if active_job_id == Some(id.as_str()) {
+    for (id, status) in stale {
+        if running_ids.contains(&id) || queued_ids.contains(&id) {
             continue;
         }
-        let status = if has_cancelled_event(conn, &id) {
-            JobStatus::Cancelled
+        let result = if status == JobStatus::Queued.as_str() {
+            conn.execute(
+                "UPDATE jobs SET status = ?1, finished_at = ?2, error_summary = ?3
+                 WHERE id = ?4 AND status = 'queued'",
+                params![
+                    JobStatus::Cancelled.as_str(),
+                    now_stamp(),
+                    ARBOR_CLOSED_NOT_STARTED_SUMMARY,
+                    id
+                ],
+            )
         } else {
-            JobStatus::Failed
+            let ended_as = if has_cancelled_event(conn, &id) {
+                JobStatus::Cancelled
+            } else {
+                JobStatus::Failed
+            };
+            conn.execute(
+                "UPDATE jobs SET status = ?1, finished_at = ?2, error_summary = ?3
+                 WHERE id = ?4 AND status = 'running'",
+                params![ended_as.as_str(), now_stamp(), ARBOR_CLOSED_SUMMARY, id],
+            )
         };
-        match conn.execute(
-            "UPDATE jobs SET status = ?1, finished_at = ?2, error_summary = ?3
-             WHERE id = ?4 AND status = 'running'",
-            params![status.as_str(), now_stamp(), ARBOR_CLOSED_SUMMARY, id],
-        ) {
+        match result {
             Ok(changed) => ended += changed,
             Err(error) => eprintln!("could not end stale job {id}: {error}"),
         }
@@ -339,6 +411,24 @@ pub fn reconcile_library(
 ) -> Result<usize, String> {
     let conn = db::open(knowledge_root)?;
     Ok(reconcile_stale_jobs(&conn, active_job_id, app_started_at))
+}
+
+/// `reconcile_library` for the scheduler: its running and queued job ids are spared.
+// Used by the scheduler wiring in the next phase.
+#[allow(dead_code)]
+pub fn reconcile_library_live(
+    knowledge_root: &Path,
+    running_ids: &[String],
+    queued_ids: &[String],
+    app_started_at: i64,
+) -> Result<usize, String> {
+    let conn = db::open(knowledge_root)?;
+    Ok(reconcile_stale_jobs_live(
+        &conn,
+        running_ids,
+        queued_ids,
+        app_started_at,
+    ))
 }
 
 pub fn list_jobs(knowledge_root: &Path, limit: u32) -> Result<Vec<JobSummary>, String> {
@@ -795,6 +885,182 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         assert!(c.app_started_at() <= now && c.app_started_at() > now - 60);
+    }
+
+    /// A job row waiting in the queue, as left behind by an app that closed.
+    fn stale_queued_job(root: &Path, started_at: &str) -> String {
+        let id = create_job_with_status(
+            root,
+            JobTrigger::Manual,
+            "m",
+            r#"{"selections":[]}"#,
+            JobStatus::Queued,
+        )
+        .unwrap();
+        db::open(root)
+            .unwrap()
+            .execute(
+                "UPDATE jobs SET started_at = ?1 WHERE id = ?2",
+                params![started_at, id],
+            )
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn queued_status_is_named_queued() {
+        assert_eq!(JobStatus::Queued.as_str(), "queued");
+    }
+
+    #[test]
+    fn create_job_keeps_writing_running_rows_and_the_status_variant_writes_queued_ones() {
+        let root = temp_root("queued-rows");
+        let running = create_job(&root, JobTrigger::Manual, "m", r#"{"selections":[]}"#).unwrap();
+        let queued = create_job_with_status(
+            &root,
+            JobTrigger::Study,
+            "m",
+            r#"{"course":"Biology","skill":"quiz","force":false}"#,
+            JobStatus::Queued,
+        )
+        .unwrap();
+        let direct = create_job_with_status(
+            &root,
+            JobTrigger::Watch,
+            "m",
+            r#"{"selections":[]}"#,
+            JobStatus::Running,
+        )
+        .unwrap();
+
+        assert_eq!(job_by_id(&root, &running).status, "running");
+        let row = job_by_id(&root, &queued);
+        assert_eq!(row.status, "queued");
+        assert_eq!(row.trigger_kind, "study");
+        assert_eq!(row.skill.as_deref(), Some("quiz"));
+        assert_eq!(row.finished_at, None);
+        assert_eq!(job_by_id(&root, &direct).status, "running");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mark_started_turns_a_queued_row_running_and_resets_started_at() {
+        let root = temp_root("mark-started");
+        let id = stale_queued_job(&root, "1000");
+
+        mark_started(&root, &id).unwrap();
+
+        let row = job_by_id(&root, &id);
+        assert_eq!(row.status, "running");
+        assert!(
+            row.started_at.parse::<i64>().unwrap() > 1000,
+            "started_at should be reset to now, got {}",
+            row.started_at
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mark_started_does_not_revive_a_finished_row() {
+        let root = temp_root("mark-started-finished");
+        let id = stale_queued_job(&root, "1000");
+        finish_job(&root, &id, JobStatus::Cancelled, 0, None).unwrap();
+
+        mark_started(&root, &id).unwrap();
+
+        let row = job_by_id(&root, &id);
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(row.started_at, "1000");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_ends_a_stale_queued_row_as_cancelled_with_the_not_started_summary() {
+        let root = temp_root("reconcile-queued");
+        let id = stale_queued_job(&root, "1000");
+        let conn = db::open(&root).unwrap();
+
+        assert_eq!(reconcile_stale_jobs(&conn, None, 2000), 1);
+
+        let row = job_by_id(&root, &id);
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(row.error_summary.as_deref(), Some("Not started: Arbor was closed"));
+        assert!(row.finished_at.is_some());
+        assert_eq!(row.exit_code, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_ends_a_running_row_and_a_queued_row_each_with_its_own_summary() {
+        let root = temp_root("reconcile-both");
+        let running = stale_job(&root, "1000", &[r#"{"type":"run_started"}"#]);
+        let queued = stale_queued_job(&root, "1100");
+        let conn = db::open(&root).unwrap();
+
+        assert_eq!(reconcile_stale_jobs(&conn, None, 2000), 2);
+
+        assert_eq!(job_by_id(&root, &running).status, "failed");
+        assert_eq!(
+            job_by_id(&root, &running).error_summary.as_deref(),
+            Some("Arbor closed before this job finished")
+        );
+        assert_eq!(job_by_id(&root, &queued).status, "cancelled");
+        assert_eq!(
+            job_by_id(&root, &queued).error_summary.as_deref(),
+            Some("Not started: Arbor was closed")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_live_spares_every_running_and_queued_id_the_scheduler_still_owns() {
+        let root = temp_root("reconcile-live");
+        let running = stale_job(&root, "1000", &[]);
+        let queued = stale_queued_job(&root, "1100");
+        let gone_running = stale_job(&root, "1200", &[]);
+        let gone_queued = stale_queued_job(&root, "1300");
+        let newer_queued = stale_queued_job(&root, "2500");
+        let conn = db::open(&root).unwrap();
+
+        let ended = reconcile_stale_jobs_live(
+            &conn,
+            &[running.clone()],
+            &[queued.clone()],
+            2000,
+        );
+
+        assert_eq!(ended, 2);
+        assert_eq!(job_by_id(&root, &running).status, "running");
+        assert_eq!(job_by_id(&root, &queued).status, "queued");
+        assert_eq!(job_by_id(&root, &gone_running).status, "failed");
+        assert_eq!(job_by_id(&root, &gone_queued).status, "cancelled");
+        assert_eq!(job_by_id(&root, &newer_queued).status, "queued");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_library_live_ends_stale_rows_for_one_library_root() {
+        let root = temp_root("reconcile-library-live");
+        let queued = stale_queued_job(&root, "1000");
+        let kept = stale_queued_job(&root, "1100");
+
+        let ended = reconcile_library_live(&root, &[], &[kept.clone()], 2000).unwrap();
+
+        assert_eq!(ended, 1);
+        assert_eq!(job_by_id(&root, &queued).status, "cancelled");
+        assert_eq!(job_by_id(&root, &kept).status, "queued");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconcile_library_keeps_its_signature_and_also_cancels_stale_queued_rows() {
+        let root = temp_root("reconcile-library-queued");
+        let id = stale_queued_job(&root, "1000");
+
+        assert_eq!(reconcile_library(&root, None, 2000).unwrap(), 1);
+
+        assert_eq!(job_by_id(&root, &id).status, "cancelled");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

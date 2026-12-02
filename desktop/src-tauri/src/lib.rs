@@ -6,6 +6,7 @@ mod commands;
 mod course_meta;
 mod dictation;
 mod db;
+mod job_scheduler;
 mod jobs;
 mod secrets;
 pub mod linux_graphics;
