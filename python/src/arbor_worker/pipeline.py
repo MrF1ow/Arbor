@@ -275,6 +275,13 @@ def _digest_one_source(
                 )
                 raise
 
+            if action.kind != "create" and action.digest_file:
+                # A lecture someone renamed keeps that title when its digest is rebuilt.
+                from arbor_worker.lecture_rename import set_markdown_title, title_override
+
+                renamed = title_override(root, course_rel, action.digest_file)
+                if renamed:
+                    markdown = set_markdown_title(markdown, renamed)
             now = datetime.now(timezone.utc)
             if action.kind == "create" or digest_abs is None:
                 digest_abs = next_digest_path(course_abs, settings.digests_dirname, now)

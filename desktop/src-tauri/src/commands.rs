@@ -1834,6 +1834,65 @@ pub async fn append_card(
     .await
 }
 
+fn rename_lecture_blocked(job_running: bool) -> Option<String> {
+    // An Update holds the class manifest in memory and saves it at the end, which would put the
+    // old source name back and make the renamed file look new.
+    if job_running {
+        return Some("A job is running in this library. Rename the lecture when it finishes.".into());
+    }
+    None
+}
+
+fn build_rename_lecture_argv(
+    root: &str,
+    course: &str,
+    digest: &str,
+    title: &str,
+) -> Result<Vec<String>, String> {
+    validate_path_component(course, "course name")?;
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("The title can't be empty.".into());
+    }
+    Ok(vec![
+        "rename-lecture".into(),
+        "--root".into(),
+        root.into(),
+        "--course".into(),
+        course.into(),
+        "--digest".into(),
+        digest.into(),
+        "--title".into(),
+        title.into(),
+    ])
+}
+
+/// Rename a lecture: the digest's `# title` and, when the lecture owns it, its source file.
+/// The dated digest file keeps its name, so progress, chats and citations stay attached.
+#[tauri::command]
+pub async fn rename_lecture(
+    app: tauri::AppHandle,
+    root: String,
+    course: String,
+    digest: String,
+    title: String,
+) -> Result<serde_json::Value, String> {
+    spawn_blocking_cmd(move || {
+        // Any running or queued job in the library, not just this class: a job's commit and
+        // this rename's commit share the repo.
+        let busy = app
+            .state::<JobHub>()
+            .read(|scheduler| scheduler.is_active_for(&root, None));
+        if let Some(message) = rename_lecture_blocked(busy) {
+            return Err(message);
+        }
+        let argv = build_rename_lecture_argv(&root, &course, &digest, &title)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        run_worker_json_app(&app, &refs)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn write_quiz_progress(
     root: String,
@@ -2315,6 +2374,27 @@ mod tests {
             !commands.contains(&format!("fn {old}")),
             "commands.rs still defines {old}"
         );
+    }
+
+    #[test]
+    fn rename_lecture_blocked_while_a_job_runs() {
+        assert!(super::rename_lecture_blocked(true).is_some());
+        assert!(super::rename_lecture_blocked(false).is_none());
+    }
+
+    #[test]
+    fn rename_lecture_argv_validates_and_trims() {
+        let argv =
+            super::build_rename_lecture_argv("/k", "Bio", "Bio/digests/a.md", "  New  ").unwrap();
+        assert_eq!(
+            argv,
+            [
+                "rename-lecture", "--root", "/k", "--course", "Bio", "--digest",
+                "Bio/digests/a.md", "--title", "New"
+            ]
+        );
+        assert!(super::build_rename_lecture_argv("/k", "../Bio", "a", "x").is_err());
+        assert!(super::build_rename_lecture_argv("/k", "Bio", "a", "   ").is_err());
     }
 
     #[test]

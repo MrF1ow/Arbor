@@ -317,6 +317,17 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    lr = sub.add_parser("rename-lecture", help="Rename a lecture's title and its source file.")
+    lr.add_argument("--root", required=True, help="Path to the Knowledge root.")
+    lr.add_argument("--course", required=True, help="Course directory name.")
+    lr.add_argument("--digest", required=True, help="digests/x.md or Course/digests/x.md.")
+    lr.add_argument("--title", required=True, help="The new lecture title.")
+    lr.add_argument(
+        "--keep-source-name",
+        action="store_true",
+        help="Change only the title; leave the source file's name alone.",
+    )
+
     si = sub.add_parser("skill-install", help="Install a skill package from a pinned git commit.")
     si.add_argument("--git", required=True, dest="git", help="Git URL or local repository path.")
     si.add_argument("--commit", required=True, help="Full 40-character lowercase commit SHA.")
@@ -439,6 +450,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "course-meta":
         from arbor_worker.commands import cmd_course_meta
         return cmd_course_meta(args)
+    if args.command == "rename-lecture":
+        from arbor_worker.commands import cmd_rename_lecture
+        return cmd_rename_lecture(args)
     if args.command == "skill-index":
         from arbor_worker.skillpkg.index import cmd_skill_index
         return cmd_skill_index(args)

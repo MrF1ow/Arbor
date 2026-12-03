@@ -90,6 +90,47 @@ export function useImportSourcesMutation(root: string | null) {
   });
 }
 
+export type RenameLectureResult = {
+  digest: string;
+  title: string;
+  source_path: string | null;
+  source_renamed: boolean;
+  commit: string | null;
+  warning: string | null;
+};
+
+/**
+ * Rename a lecture: its title and, when the lecture is the only one made from it, its source
+ * file. The digest path stays put, so nothing keyed on it (progress, chats, selection) moves.
+ */
+export function useRenameLectureMutation(root: string | null, course: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { digest: string; title: string }) => {
+      // The source file moves inside the class folder; that is not a new file to digest.
+      suppressWatch(5000);
+      return invoke<RenameLectureResult>("rename_lecture", {
+        root: root!,
+        course,
+        digest: input.digest,
+        title: input.title,
+      });
+    },
+    onSuccess: (result) => {
+      if (!root) {
+        return;
+      }
+      if (result.warning) {
+        toast.warning(`Renamed, but not committed yet: ${result.warning}`);
+      }
+      void queryClient.invalidateQueries({ queryKey: qk.digests(root, course) });
+      void queryClient.invalidateQueries({ queryKey: qk.markdown(root, result.digest) });
+      void queryClient.invalidateQueries({ queryKey: qk.courseOverview(root, course) });
+      void queryClient.invalidateQueries({ queryKey: ["search", root] });
+    },
+  });
+}
+
 export function useInitKnowledgeRepoMutation() {
   return useMutation({
     mutationFn: (path: string) => invoke<boolean>("init_knowledge_repo", { path }),

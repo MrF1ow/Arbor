@@ -390,6 +390,8 @@ pub fn worker_deadline(sub_args: &[&str]) -> Duration {
         "sync" if sub_args.iter().any(|arg| *arg == "--show") => Duration::from_secs(30),
         "sync" => Duration::from_secs(120),
         "reindex" => Duration::from_secs(300),
+        // Renames files, commits, then reindexes the class.
+        "rename-lecture" => Duration::from_secs(120),
         "skill-install" | "skill-run" => Duration::from_secs(300),
         _ => Duration::from_secs(30),
     }
