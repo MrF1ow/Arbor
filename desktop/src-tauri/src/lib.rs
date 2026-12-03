@@ -1,3 +1,4 @@
+mod app_update;
 mod auth_cache;
 mod usage_cache;
 mod usage_log;
@@ -37,6 +38,7 @@ pub fn run() {
         .manage(JobHub::new(settings::DEFAULT_MAX_RUNNING_JOBS as usize))
         .manage(watch_state)
         .manage(worker_pool.clone())
+        .manage(app_update::AppUpdateState::default())
         .setup({
             let worker_pool = worker_pool.clone();
             move |app| {
@@ -57,7 +59,12 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
+            app_update::app_update_status,
+            app_update::app_update_check,
+            app_update::app_update_download,
+            app_update::app_update_install,
             commands::check_auth,
             commands::read_provider_usage,
             usage_log::usage_summary,

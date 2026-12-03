@@ -44,14 +44,46 @@ jobs:
         env:
           CI: true
           APPLE_SIGNING_IDENTITY: "-"
-        run: npx tauri build --bundles dmg --config src-tauri/tauri.bundle.json
+          # Signs Arbor.app.tar.gz for the in-app updater (public key: tauri.conf.json).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --bundles app,dmg --config src-tauri/tauri.bundle.json --config src-tauri/tauri.updater.json
 
       - name: Smoke test DMG bundle
         run: bash scripts/smoke-macos-bundle.sh desktop/src-tauri/target/release/bundle/dmg/*.dmg
 
+      - name: Name the updater bundle
+        id: updater
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          dir=desktop/src-tauri/target/release/bundle/macos
+          name="Arbor_${version}_aarch64.app.tar.gz"
+          mv "$dir/Arbor.app.tar.gz" "$dir/$name"
+          mv "$dir/Arbor.app.tar.gz.sig" "$dir/$name.sig"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "path=$dir/$name" >> "$GITHUB_OUTPUT"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          files: |
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            ${{ steps.updater.outputs.path }}
+            ${{ steps.updater.outputs.path }}.sig
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+      # Last, so the app never sees a feed whose bundle isn't uploaded yet.
+      - name: Publish updater feed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --json body -q .body > release-notes.md
+          python3 scripts/write-update-feed.py \
+            --version "${{ steps.updater.outputs.version }}" \
+            --url "https://github.com/${{ github.repository }}/releases/download/${GITHUB_REF_NAME}/${{ steps.updater.outputs.name }}" \
+            --sig-file "${{ steps.updater.outputs.path }}.sig" \
+            --notes-file release-notes.md \
+            --out latest.json
+          gh release upload "$GITHUB_REF_NAME" latest.json --clobber

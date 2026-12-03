@@ -27,6 +27,10 @@ export type SyncStateRow = {
 
 /** IPC commands the 0.6 UI may invoke (0.5.2 inventory; `list_providers` excluded). */
 export type Command =
+  | "app_update_check"
+  | "app_update_download"
+  | "app_update_install"
+  | "app_update_status"
   | "append_card"
   | "rename_lecture"
   | "append_chat_thread_lines"

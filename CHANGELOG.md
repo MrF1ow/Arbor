@@ -8,6 +8,7 @@ Package version for the worker, desktop, and Tauri app. See [Version numbering](
 
 ## Unreleased
 
+- **Arbor updates itself on macOS.** Release builds look for a new version 15 seconds after launch and then every hour. When one is out, a button in the top bar and **Settings › General › About Arbor** show the version and its notes; **Download update** fetches it and **Restart to update** installs it and reopens Arbor. Restart waits while jobs run or a library syncs. No more downloading the DMG for each release after this one.
 - **Ask the whole library.** A new **Ask** under Today in the sidebar (or ⌘/Ctrl+5 outside a class) answers from the notes of every class in the active library, and each source names its class and opens there. The class picker in Ask's header goes from **All classes** to one class's Ask, which still stays inside that class and can be narrowed further to ticked lectures or a passage. Library chats are kept apart from class chats. Make cards and Quiz me work when an answer's lectures come from one class.
 
 ## 0.6.1 — 2026-11-29

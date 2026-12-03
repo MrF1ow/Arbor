@@ -1,6 +1,7 @@
 import { FolderOpen, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
+import { AppUpdateSettingsGroup } from "~/components/settings/app-update-settings-group";
 import { SettingRow } from "~/components/app/settings-section";
 import { SettingsGroup, SettingsPage } from "~/components/settings/settings-page";
 import { Button } from "~/components/ui/button";
@@ -86,7 +87,7 @@ export function SettingsGeneralPanel() {
   };
 
   return (
-    <SettingsPage title="General" description="Theme and how Arbor watches your Knowledge folder." testId="settings-general">
+    <SettingsPage title="General" description="Theme, how Arbor watches your Knowledge folder, and app updates." testId="settings-general">
       <SettingsGroup title="Appearance">
         <SettingRow
           label="Theme"
@@ -230,6 +231,8 @@ export function SettingsGeneralPanel() {
           </>
         )}
       </SettingsGroup>
+
+      <AppUpdateSettingsGroup />
     </SettingsPage>
   );
 }
