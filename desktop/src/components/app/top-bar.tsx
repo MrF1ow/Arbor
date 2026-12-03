@@ -2,6 +2,7 @@ import { useNavigate, useRouterState } from "@tanstack/react-router";
 
 import markDark from "~/assets/arbor-mark-dark.png";
 import markLight from "~/assets/arbor-mark.png";
+import { AppUpdatePill } from "~/components/app/app-update";
 import { LibraryStatusPill } from "~/components/app/library-status-pill";
 import { SidebarHeaderTrigger } from "~/components/app/sidebar-header-trigger";
 import { Button } from "~/components/ui/button";
@@ -40,6 +41,7 @@ export function TopBar({ onOpenSearch }: { onOpenSearch: () => void }) {
         <span className="min-w-0 flex-1 truncate">Search notes, concepts, and cards in every class</span>
         <Kbd className="h-4.5 bg-background text-kbd">{searchShortcutLabel()}</Kbd>
       </button>
+      <AppUpdatePill />
       <LibraryStatusPill />
       <Button
         type="button"

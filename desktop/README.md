@@ -43,6 +43,24 @@ The DMG is produced by `.github/workflows/macos-dmg.yml` (artifact on `main`) an
 `scripts/bundle-worker.sh` builds the sidecar. `src-tauri/tauri.bundle.json` is a merge
 config used only for that build so `tauri dev` still uses `uv`.
 
+### In-app updates
+
+Release builds check
+`https://github.com/MrF1ow/Arbor/releases/latest/download/latest.json` 15 seconds after
+launch and then hourly (`src-tauri/src/app_update.rs`, `src/stores/app-update-store.ts`).
+An update shows as a top-bar button and under **Settings › General › About Arbor**; the user
+downloads it, and **Restart to update** swaps the app and relaunches. Restart is refused while
+jobs run, wait or a library syncs. Dev builds and non-macOS builds don't update.
+
+`release-macos.yml` builds with `src-tauri/tauri.updater.json` on top of the bundle config,
+which adds the signed `Arbor_<version>_aarch64.app.tar.gz`, then uploads `latest.json`
+(`scripts/write-update-feed.py`) after the release's other assets. The bundle is signed with
+the updater key whose public half is `plugins.updater.pubkey` in `tauri.conf.json`; the
+private key and its password are the repo secrets `TAURI_SIGNING_PRIVATE_KEY` and
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Losing the private key means installed apps can't
+take another update without a manual reinstall, so keep a backup. `/releases/latest` skips
+prereleases, so only a full release reaches installed apps.
+
 ## Linux graphics (Wayland / NVIDIA)
 
 If the app prints `Gdk-Message: Error 71 (Protocol error) dispatching to Wayland
