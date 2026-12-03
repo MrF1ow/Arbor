@@ -1323,3 +1323,37 @@ def test_an_invalid_range_is_rejected_not_skipped_as_already_digested(git_repo: 
     assert res.processed == 0
     assert "skipped_already_digested" not in [e["type"] for e in events]
     assert "out of range" in next(e for e in events if e["type"] == "error")["message"]
+
+
+def test_regenerated_digest_keeps_a_renamed_lecture_title(git_repo: Path, make_pdf):
+    from arbor_worker.lecture_rename import rename_lecture
+
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=2)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest = next((course / "digests").glob("*.md"))
+    renamed = rename_lecture(git_repo, "Biology", f"digests/{digest.name}", "Cell membranes")
+    assert renamed["source_path"] == "Biology/Cell membranes.pdf"
+
+    make_pdf(course / "Cell membranes.pdf", pages=2, text="Changed")
+    em, buf = _emitter()
+    res = run_update(
+        git_repo,
+        "m",
+        PromptMarkedFake(OTHER_MD),
+        em,
+        _settings(),
+        selections={"Biology/Cell membranes.pdf": [PageRange(1, 2)]},
+    )
+
+    starts = [
+        e for e in parse_lines(buf.getvalue())
+        if e["type"] == "stage" and e.get("stage") == "generate" and e.get("status") == "start"
+    ]
+    assert [e["action"] for e in starts] == ["regenerate"]
+    assert res.processed == 1
+    assert list((course / "digests").glob("*.md")) == [digest]
+    text = digest.read_text()
+    assert "# Cell membranes\n" in text
+    assert "freshly regenerated" in text

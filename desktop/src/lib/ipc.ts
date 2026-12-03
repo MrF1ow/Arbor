@@ -28,6 +28,7 @@ export type SyncStateRow = {
 /** IPC commands the 0.6 UI may invoke (0.5.2 inventory; `list_providers` excluded). */
 export type Command =
   | "append_card"
+  | "rename_lecture"
   | "append_chat_thread_lines"
   | "cancel_all_jobs"
   | "cancel_job"

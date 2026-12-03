@@ -1,10 +1,20 @@
 import { useNavigate } from "@tanstack/react-router";
-import { Loader2 } from "lucide-react";
+import { Loader2, MoreHorizontal } from "lucide-react";
 import { useState } from "react";
+import { toast } from "sonner";
 
 import { LectureBadge } from "~/components/workspace/lecture-badge";
 import { useAddFiles } from "~/components/workspace/use-add-files";
+import { Button, IconButton } from "~/components/ui/button";
 import { Checkbox } from "~/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from "~/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "~/components/ui/dropdown-menu";
+import { Input } from "~/components/ui/input";
 import { Skeleton } from "~/components/ui/skeleton";
 import { courseDisplayName } from "~/domain/course";
 import { VIEWER_WRITE_REASON, viewerBlocksWrite } from "~/domain/library-role";
@@ -12,11 +22,12 @@ import {
   countLectures,
   filterLectures,
   type LectureFilter,
+  type LectureRow,
   type UnitRows,
 } from "~/domain/lectures";
 import { digestSlugFromPath } from "~/domain/notes";
 import { classPath } from "~/lib/class-path";
-import { useLibrary } from "~/lib/queries/library";
+import { useLibrary, useRenameLectureMutation } from "~/lib/queries/library";
 import { cn } from "~/lib/utils";
 import { classScopeKey, useLectureSelectionStore, useTickedLectures } from "~/stores/lecture-selection-store";
 
@@ -77,6 +88,26 @@ export function LectureColumn({
   const role = library.data?.present === true ? library.data.role : null;
   const viewerBlocked = viewerBlocksWrite(role);
   const { addFiles, busy } = useAddFiles(root, course);
+  const renameLecture = useRenameLectureMutation(root, course);
+  const [renameTarget, setRenameTarget] = useState<LectureRow | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+
+  const saveRename = async () => {
+    if (!renameTarget || renameLecture.isPending) {
+      return;
+    }
+    const title = renameValue.trim();
+    if (!title || title === renameTarget.title) {
+      setRenameTarget(null);
+      return;
+    }
+    try {
+      await renameLecture.mutateAsync({ digest: renameTarget.digest, title });
+      setRenameTarget(null);
+    } catch (error) {
+      toast.error(String(error));
+    }
+  };
 
   const counts = countLectures(rows);
   const shown = filterLectures(rows, filter);
@@ -171,7 +202,7 @@ export function LectureColumn({
                   key={lecture.digest}
                   data-testid="lecture-row"
                   className={cn(
-                    "flex items-center gap-2.5 border-b border-border px-3.5 py-2 transition-colors duration-fast ease-out-soft hover:bg-muted",
+                    "group flex items-center gap-2.5 border-b border-border px-3.5 py-2 transition-colors duration-fast ease-out-soft hover:bg-muted",
                     active && "bg-selected",
                   )}
                 >
@@ -202,12 +233,73 @@ export function LectureColumn({
                     {lecture.title}
                   </button>
                   <LectureBadge lecture={lecture} />
+                  {viewerBlocked || !root ? null : (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger
+                        render={
+                          <IconButton
+                            icon={MoreHorizontal}
+                            label={`Options for ${lecture.title}`}
+                            size="icon-xs"
+                            variant="ghost"
+                            className="-mr-1.5 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 data-popup-open:opacity-100"
+                          />
+                        }
+                      />
+                      <DropdownMenuContent align="end">
+                        <DropdownMenuItem
+                          onClick={() => {
+                            setRenameTarget(lecture);
+                            setRenameValue(lecture.title);
+                          }}
+                        >
+                          Rename
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  )}
                 </div>
               );
             })}
           </section>
         ))
       )}
+
+      <Dialog open={renameTarget != null} onOpenChange={(open) => !open && setRenameTarget(null)}>
+        <DialogContent>
+          <DialogTitle>Rename lecture</DialogTitle>
+          <DialogDescription>
+            Its source file gets the new name too, unless other lectures share that file. Your progress,
+            cards and chats stay attached.
+          </DialogDescription>
+          <Input
+            value={renameValue}
+            aria-label="Lecture title"
+            autoFocus
+            maxLength={120}
+            onChange={(event) => setRenameValue(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                void saveRename();
+              }
+            }}
+          />
+          <DialogFooter>
+            <Button type="button" variant="secondary" onClick={() => setRenameTarget(null)}>
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={renameLecture.isPending || !renameValue.trim()}
+              onClick={() => void saveRename()}
+            >
+              {renameLecture.isPending ? <Loader2 className="size-icon-sm animate-spin" aria-hidden /> : null}
+              Save
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </nav>
   );
 }

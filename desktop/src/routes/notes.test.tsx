@@ -127,7 +127,7 @@ function rows() {
 }
 
 function rowTitles() {
-  return rows().map((row) => within(row).getByRole("button", { name: /^(?!Select)/ }).textContent);
+  return rows().map((row) => within(row).getByRole("button", { name: /^(?!Select |Options for )/ }).textContent);
 }
 
 async function waitForOverview() {
@@ -428,6 +428,57 @@ describe("class workspace", { timeout: 15000 }, () => {
       });
       await waitForColumn();
       await waitFor(() => expect(screen.getByRole("button", { name: "+ Add files" })).toBeDisabled());
+    });
+
+    it("Rename on a lecture row sends the new title for that digest and refreshes the list", async () => {
+      const user = userEvent.setup();
+      let renamed: { digest: string; title: string } | null = null;
+      await renderAppAtRoute(`/course/${COURSE}/overview`, {
+        ...workspaceFixtures,
+        list_digests: () =>
+          digestInfos.map((d) =>
+            renamed && d.path === renamed.digest ? { ...d, title: renamed.title } : d,
+          ),
+        rename_lecture: (args: unknown) => {
+          const { digest, title } = args as { digest: string; title: string };
+          renamed = { digest, title };
+          return { digest, title, source_path: null, source_renamed: true, commit: "abc", warning: null };
+        },
+      });
+      await waitForColumn();
+      await user.click(screen.getByRole("button", { name: "Options for Apoptosis" }));
+      await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+      const input = await screen.findByRole("textbox", { name: "Lecture title" });
+      expect(input).toHaveValue("Apoptosis");
+      await user.clear(input);
+      await user.type(input, "Programmed cell death{Enter}");
+
+      await waitFor(() => expect(getMockIpcLog()).toContain("rename_lecture"));
+      const call = getMockIpcCalls().find((c) => c.cmd === "rename_lecture");
+      expect(call?.args).toMatchObject({
+        course: COURSE,
+        digest: `${COURSE}/digests/2026-11-03-apoptosis.md`,
+        title: "Programmed cell death",
+      });
+      await waitFor(() => expect(rowTitles()).toContain("Programmed cell death"));
+      expect(screen.queryByRole("textbox", { name: "Lecture title" })).toBeNull();
+    });
+
+    it("lecture rows have no Rename for viewers", async () => {
+      await renderAppAtRoute(`/course/${COURSE}/overview`, {
+        ...workspaceFixtures,
+        library_show: () => ({
+          present: true,
+          name: "Shared",
+          created_by: "a@example.com",
+          members: [],
+          provider: null,
+          role: "viewer",
+        }),
+      });
+      await waitForColumn();
+      await waitFor(() => expect(screen.getByRole("button", { name: "+ Add files" })).toBeDisabled());
+      expect(screen.queryByRole("button", { name: /^Options for / })).toBeNull();
     });
 
     it("clicking a lecture opens it in Read and marks the row current", async () => {

@@ -104,6 +104,7 @@ pub fn run() {
             commands::study_plan_toggle,
             commands::study_plan_status,
             commands::append_card,
+            commands::rename_lecture,
             commands::study_artifact_stale,
             chat_threads::list_chat_threads,
             chat_threads::create_chat_thread,

@@ -1796,6 +1796,27 @@ def cmd_course_meta(args) -> int:
     return 0
 
 
+def cmd_rename_lecture(args) -> int:
+    from arbor_worker.gitstate import GitStateError
+    from arbor_worker.lecture_rename import LectureRenameError, rename_lecture
+    from arbor_worker.course_meta import CourseMetaError
+    from arbor_worker.library import LibraryError
+
+    try:
+        result = rename_lecture(
+            Path(args.root),
+            args.course,
+            args.digest,
+            args.title,
+            rename_source=not args.keep_source_name,
+        )
+    except (LectureRenameError, CourseMetaError, LibraryError, GitStateError, OSError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
 def cmd_library_migrate(args) -> int:
     from arbor_worker.gitstate import commit_batch
     from arbor_worker.library import (

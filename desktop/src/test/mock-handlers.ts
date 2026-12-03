@@ -1363,6 +1363,15 @@ export function createMockHandler(
       case "start_folder_watch":
       case "append_card":
         return { id: "fc-appended-1" };
+      case "rename_lecture":
+        return {
+          digest: String(payload.digest ?? ""),
+          title: String(payload.title ?? ""),
+          source_path: null,
+          source_renamed: false,
+          commit: null,
+          warning: null,
+        };
       case "study_plan":
         return null;
       case "cancel_job":
