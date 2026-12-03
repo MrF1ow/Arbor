@@ -1,6 +1,6 @@
 # Arbor Desktop
 
-Tauri v2 shell for Arbor (package **0.6.1**). Drives the `arbor-worker` CLI (see `../python`).
+Tauri v2 shell for Arbor (package **0.6.2**). Drives the `arbor-worker` CLI (see `../python`).
 
 ## 0.6 UI
 

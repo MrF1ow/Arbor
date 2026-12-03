@@ -2,14 +2,24 @@
 
 Package version for the worker, desktop, and Tauri app. See [Version numbering](PROJECT.md#version-numbering) in `PROJECT.md`.
 
-**Version 2** is complete at `v0.2.0`. **Version 3** at `v0.3.0`. **Version 4** at `v0.4.0`. **Version 5** at `v0.5.0`. **Version 6** completes at `v0.6.0` (UI cutover). **Current package:** `0.6.1`. **Current tag:** `v0.6.1`. Every earlier release listed here is tagged.
+**Version 2** is complete at `v0.2.0`. **Version 3** at `v0.3.0`. **Version 4** at `v0.4.0`. **Version 5** at `v0.5.0`. **Version 6** completes at `v0.6.0` (UI cutover). **Current package:** `0.6.2`. **Current tag:** `v0.6.2`. Every earlier release listed here is tagged.
 
 **Numbering (since 2026-11-01):** tags stay below 1.0. Version N completes at `v0.N.0`, and every release on the way to the next Version bumps the patch (`v0.5.35`, `v0.5.36`, …). The UI cutover that completes Version 6 is `v0.6.0`. Before 2026-11-01 the tags ran `v1.0.0`–`v5.26.5`; each old major X became `0.X` with its releases numbered in order (`v2.1.0` → `v0.2.1`, `v5.26.5` → `v0.5.34`, and the untagged 5.26.6 → `v0.5.35`), and the early `0.1.0`/`0.2.0` became `0.0.1`/`0.0.2`. Plans and docs under `docs/` use the new numbers too; historical branch names such as `release/v3.0.0` keep their real names.
 
 ## Unreleased
 
+## 0.6.2 — 2026-12-03
+
+Git tag `v0.6.2`. **Product:** several jobs at once, Ask across the library, and in-app updates. Worker, desktop, and Tauri report `0.6.2`. This is the last release to install from the DMG by hand.
+
 - **Arbor updates itself on macOS.** Release builds look for a new version 15 seconds after launch and then every hour. When one is out, a button in the top bar and **Settings › General › About Arbor** show the version and its notes; **Download update** fetches it and **Restart to update** installs it and reopens Arbor. Restart waits while jobs run or a library syncs. No more downloading the DMG for each release after this one.
+- **Several jobs run at once.** Updating lectures in different classes, and making study material, now run side by side (up to **Jobs running at once** in Settings › Workers, 1–6, default 3); jobs in the same class wait their turn. The status pill reads "N running · M queued" with a Cancel per job and Cancel all; the Jobs view has Cancel on every running or queued row, a Queued filter, and a log for the selected job. A library's sync waits for its running jobs, and a sync conflict pauses only that library's jobs, with **Abort sync** in the conflict dialog.
 - **Ask the whole library.** A new **Ask** under Today in the sidebar (or ⌘/Ctrl+5 outside a class) answers from the notes of every class in the active library, and each source names its class and opens there. The class picker in Ask's header goes from **All classes** to one class's Ask, which still stays inside that class and can be narrowed further to ticked lectures or a passage. Library chats are kept apart from class chats. Make cards and Quiz me work when an answer's lectures come from one class.
+- **Rename a lecture** from its ⋯ menu. The title changes in the notes and, when the lecture comes from one file, the source file is renamed too (keeping its number, so the order holds). Reading progress, chats and citations stay attached. Rename waits while a job runs.
+- **Voice prompt.** A class's **Voice prompt** button copies the ticked lectures' notes (or the whole class's) with instructions, ready to paste into an AI app's voice mode.
+- **Recommended drops a lecture once you've read it** and suggests the next one.
+- **Sidebar:** an empty Add class form closes on click-away or Escape, and a library can be removed from Arbor's list (its folder stays on disk).
+- **Fixes:** the Course notes card on a class Overview fills its width without repeating the class name; long options in dropdowns end in an ellipsis; every job row's Cancel button stays visible.
 
 ## 0.6.1 — 2026-11-29
 
