@@ -1,0 +1,136 @@
+version: 1
+scanned: "57805cf7000d689d69f5cf0491c140730df54329"
+areas:
+  - id: risk-paths
+    paths:
+      - "python/src/arbor_worker/sync.py"
+      - "python/src/arbor_worker/gitstate.py"
+      - "python/src/arbor_worker/auth.py"
+      - "python/src/arbor_worker/provider/**"
+      - "desktop/src-tauri/src/secrets.rs"
+      - "desktop/src-tauri/src/auth_cache.rs"
+      - "desktop/src-tauri/src/worker.rs"
+      - ".github/workflows/**"
+      - "scripts/bundle-worker.sh"
+      - "marketplace/**"
+      - "desktop/src-tauri/tauri.conf.json"
+    review: council
+  - id: auth
+    paths:
+      - "desktop/src-tauri/src/secrets.rs"
+      - "desktop/src-tauri/src/auth_cache.rs"
+      - "desktop/src-tauri/src/transport.rs"
+      - "desktop/src/components/settings/settings-skills-panel.tsx"
+      - "desktop/src/components/settings/skill-permissions-dialog.tsx"
+      - "desktop/src/components/settings/settings-library-panel.tsx"
+      - "desktop/src/lib/auth-refresh.ts"
+      - "desktop/src/lib/queries/auth.ts"
+      - "desktop/src/domain/library-role.ts"
+      - "desktop/src/domain/skill-permissions.ts"
+      - "python/src/arbor_worker/sync.py"
+      - "python/src/arbor_worker/library.py"
+      - "python/src/arbor_worker/auth.py"
+      - "python/tests/test_auth.py"
+      - "python/tests/test_library_roles.py"
+      - "python/src/arbor_worker/commands.py"
+      - "python/src/arbor_worker/skillpkg/run.py"
+      - "python/src/arbor_worker/skillpkg/child.py"
+      - "python/src/arbor_worker/skillpkg/manifest.py"
+    review: council
+  - id: money
+    paths:
+      - "python/src/arbor_worker/usage.py"
+      - "desktop/src-tauri/src/usage_cache.rs"
+      - "desktop/src-tauri/src/usage_log.rs"
+    review: council
+  - id: migrations
+    paths:
+      - "desktop/src-tauri/src/db.rs"
+      - "python/src/arbor_worker/sync.py"
+      - "python/src/arbor_worker/library.py"
+      - "python/tests/test_library.py"
+      - "python/tests/test_sync.py"
+      - "desktop/src-tauri/src/chat_threads.rs"
+      - "python/src/arbor_worker/study_progress.py"
+      - "desktop/src-tauri/src/commands.rs"
+    review: council
+  - id: data
+    paths:
+      - "desktop/src/components/settings/settings-general-panel.tsx"
+      - "desktop/src/components/settings/sync-conflict-dialog.tsx"
+      - "desktop/src/lib/queries/chat.ts"
+      - "desktop/src/legacy/main.ts"
+      - "python/src/arbor_worker/pipeline.py"
+      - "python/src/arbor_worker/library.py"
+      - "python/src/arbor_worker/indexer.py"
+      - "desktop/src-tauri/src/chat_threads.rs"
+      - "python/src/arbor_worker/settings.py"
+      - "python/src/arbor_worker/embed.py"
+      - "python/src/arbor_worker/sync.py"
+      - "marketplace/packages/anki-export/anki_export.py"
+      - "python/src/arbor_worker/machine.py"
+    review: council
+  - id: outbound
+    paths:
+      - "desktop/src/components/settings/settings-provider-panel.tsx"
+      - "desktop/src/components/settings/settings-sync-panel.tsx"
+      - "desktop/src/components/settings/settings-library-panel.tsx"
+      - "desktop/src/lib/queries/sync.ts"
+      - "desktop/src/lib/queries/library.ts"
+      - "python/src/arbor_worker/provider/**"
+      - "python/tests/test_http_transport.py"
+      - "python/src/arbor_worker/sync.py"
+      - "python/src/arbor_worker/usage.py"
+      - "desktop/src-tauri/src/remote_job.rs"
+    review: council
+  - id: release
+    paths:
+      - ".github/workflows/release-macos.yml"
+      - "desktop/src-tauri/tauri.conf.json"
+      - "desktop/src-tauri/tauri.bundle.json"
+      - "marketplace/**"
+      - "python/src/arbor_worker/skillpkg/**"
+      - "scripts/smoke-macos-bundle.sh"
+      - "scripts/bundle-worker.sh"
+      - "desktop/src-tauri/src/app_update.rs"
+      - "desktop/src-tauri/tauri.updater.json"
+      - "scripts/write-update-feed.py"
+      - "desktop/src/domain/app-update.ts"
+    review: council
+  - id: ui
+    paths:
+      - "desktop/src-tauri/tauri.conf.json"
+      - "desktop/src-tauri/capabilities/default.json"
+      - "desktop/package.json"
+      - "desktop/src/components/app/update-review-dialog.tsx"
+      - "desktop/src/domain/markdown.ts"
+      - "desktop/src/components/chat/chat-transcript.tsx"
+      - "desktop/src/routes/**"
+      - "desktop/src/routes/dev.ui.tsx"
+      - "desktop/src/routes/__root.tsx"
+      - "desktop/vite.config.ts"
+      - "desktop/src/router.ts"
+      - "desktop/src/main.tsx"
+    review: raised
+  - id: infra
+    paths:
+      - ".flow/profile.yaml"
+      - ".github/workflows/test.yml"
+      - "desktop/scripts/check-styles.mjs"
+      - "desktop/src/components/settings/settings-provider-panel.tsx"
+      - "desktop/src/lib/queries/library.ts"
+      - "desktop/src/legacy/main.ts"
+      - "desktop/tsconfig.json"
+      - "desktop/src/main.tsx"
+      - "python/src/arbor_worker/provider/anthropic_api.py"
+      - "python/tests/test_library.py"
+      - "python/tests/test_sync.py"
+      - ".github/workflows/**"
+      - ".github/workflows/release-macos.yml"
+      - "scripts/bundle-worker.sh"
+      - "desktop/src-tauri/src/secrets.rs"
+      - "desktop/src-tauri/src/transport.rs"
+      - "python/src/arbor_worker/provider/**"
+      - "marketplace/**"
+      - "desktop/src-tauri/tauri.conf.json"
+    review: council
