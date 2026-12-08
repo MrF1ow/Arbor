@@ -427,6 +427,31 @@ describe("quiz PR9", { timeout: 20000 }, () => {
     expect((call?.args as { force?: boolean }).force).toBe(true);
   });
 
+  it("build full quiz starts a thorough whole-class run", async () => {
+    const user = userEvent.setup();
+    await renderAppAtRoute("/course/cell-biology/practice/quiz", {
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "quiz.json") {
+          return smallQuiz;
+        }
+        return { schema_version: 1, course: "cell-biology", failures: [] };
+      },
+      read_quiz_progress: () => ({}),
+    });
+    await waitForQuizReady();
+    clearMockIpcLog();
+    await user.click(screen.getByRole("button", { name: "Build full quiz" }));
+    await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
+    const call = getMockIpcCalls().find((c) => c.cmd === "start_study_job");
+    expect(call?.args).toMatchObject({
+      course: "cell-biology",
+      skill: "quiz",
+      force: true,
+      thorough: true,
+    });
+    expect(call?.args).not.toHaveProperty("digests");
+  });
+
   it("disables generate for viewer libraries", async () => {
     await renderAppAtRoute("/course/cell-biology/practice/quiz", {
       read_study_json: (payload) => {

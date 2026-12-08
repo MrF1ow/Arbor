@@ -1,3 +1,4 @@
+import { BUILD_FULL_TITLE } from "~/components/study/study-artifact-toolbar";
 import { useStudyModelLabel } from "~/components/study/use-study-model-label";
 import { Button } from "~/components/ui/button";
 
@@ -13,6 +14,7 @@ export function StudyEmpty({
   disabled,
   disabledReason,
   onGenerate,
+  buildFull,
 }: {
   title: string;
   description: string;
@@ -20,6 +22,8 @@ export function StudyEmpty({
   disabled: boolean;
   disabledReason?: string;
   onGenerate: () => void;
+  /** The thorough whole-class run, offered beside Generate when no lectures are ticked. */
+  buildFull?: { label: string; onClick: () => void };
 }) {
   const modelLabel = useStudyModelLabel();
   return (
@@ -31,9 +35,21 @@ export function StudyEmpty({
       ) : modelLabel ? (
         <p className="text-caption text-faint-foreground">Uses {modelLabel}</p>
       ) : null}
-      <Button disabled={disabled} title={disabledReason} onClick={onGenerate} className="mt-1">
-        Generate
-      </Button>
+      <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+        <Button disabled={disabled} title={disabledReason} onClick={onGenerate}>
+          Generate
+        </Button>
+        {buildFull ? (
+          <Button
+            variant="outline"
+            disabled={disabled}
+            title={disabledReason ?? BUILD_FULL_TITLE}
+            onClick={buildFull.onClick}
+          >
+            {buildFull.label}
+          </Button>
+        ) : null}
+      </div>
     </div>
   );
 }

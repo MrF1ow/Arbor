@@ -78,6 +78,11 @@ export function QuizView({
     startedMessage: (jobId) => `Quiz job ${jobId} started.`,
     failedMessage: "Quiz generation failed to start",
   });
+  // The whole class, every topic: always the whole class, whatever lectures are ticked.
+  const buildFullQuiz = {
+    label: "Build full quiz",
+    onClick: () => void launchStudyJob(course, true, { thorough: true }),
+  };
 
   const [flushDone, setFlushDone] = useState(false);
   const [postFlushReady, setPostFlushReady] = useState(false);
@@ -481,6 +486,7 @@ export function QuizView({
             disabled={jobDisabled}
             disabledReason={viewerBlocked ? viewerWriteReason : undefined}
             onGenerate={() => void launchStudyJob(course, false, scopeOpts)}
+            buildFull={scoped ? undefined : buildFullQuiz}
           />
         </StudyColumn>
       </StudyViewShell>
@@ -514,6 +520,7 @@ export function QuizView({
           viewerBlocked={viewerBlocked}
           jobDisabled={jobDisabled}
           onRefresh={() => void launchStudyJob(course, true)}
+          buildFull={buildFullQuiz}
           modelHint={modelHint}
           trailing={
             <Button type="button" variant="ghost" size="xs" onClick={() => setRestartOpen(true)}>

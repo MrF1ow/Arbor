@@ -350,3 +350,14 @@ def test_merge_covered_lecture_still_takes_fresh_cards_already_in_deck(
     assert origins[scoped_id] == "full"
     assert origins[stable_id] == "full"
     assert added == []
+
+
+def test_synthesis_windows_group_neighbouring_lectures_within_the_budget():
+    from arbor_worker.skills.flashcards import synthesis_windows
+
+    lectures = [("digests/a.md", "aaaa"), ("digests/b.md", "bbbb"), ("digests/c.md", "cccc")]
+
+    assert synthesis_windows(lectures, character_budget=100) == ["aaaa\n\nbbbb\n\ncccc"]
+    # a+b fit 9 characters; c would not, and a window of one lecture is left out.
+    assert synthesis_windows(lectures, character_budget=9) == ["aaaa\n\nbbbb"]
+    assert synthesis_windows(lectures, character_budget=4) == []

@@ -153,6 +153,11 @@ export function FlashcardsView({
     startedMessage: (jobId) => `Flashcard job ${jobId} started.`,
     failedMessage: "Flashcard generation failed to start",
   });
+  // The whole class, every topic: always the whole class, whatever lectures are ticked.
+  const buildFullDeck = {
+    label: "Build full deck",
+    onClick: () => void launchStudyJob(course, true, { thorough: true }),
+  };
 
   const [flushDone, setFlushDone] = useState(false);
   const [postFlushReady, setPostFlushReady] = useState(false);
@@ -629,6 +634,7 @@ export function FlashcardsView({
             disabled={jobDisabled}
             disabledReason={viewerBlocked ? viewerWriteReason : undefined}
             onGenerate={() => void launchStudyJob(course, false, scopeOpts)}
+            buildFull={scoped ? undefined : buildFullDeck}
           />
         </StudyColumn>
       </StudyViewShell>
@@ -700,6 +706,7 @@ export function FlashcardsView({
           viewerBlocked={viewerBlocked}
           jobDisabled={jobDisabled}
           onRefresh={() => void launchStudyJob(course, true)}
+          buildFull={buildFullDeck}
           modelHint={modelHint}
         />
 

@@ -527,6 +527,30 @@ describe("flashcards PR8", { timeout: 20000 }, () => {
     expect((call?.args as { force?: boolean }).force).toBe(true);
   });
 
+  it("build full deck starts a thorough whole-class run", async () => {
+    const user = userEvent.setup();
+    await renderAppAtRoute("/course/cell-biology/practice/cards", {
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "flashcards.json") {
+          return smallDeck;
+        }
+        return { schema_version: 1, course: "cell-biology", failures: [] };
+      },
+    });
+    await waitForFlashcardsReady();
+    clearMockIpcLog();
+    await user.click(screen.getByRole("button", { name: "Build full deck" }));
+    await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
+    const call = getMockIpcCalls().find((c) => c.cmd === "start_study_job");
+    expect(call?.args).toMatchObject({
+      course: "cell-biology",
+      skill: "flashcards",
+      force: true,
+      thorough: true,
+    });
+    expect(call?.args).not.toHaveProperty("digests");
+  });
+
   it("disables generate for viewer libraries", async () => {
     await renderAppAtRoute("/course/cell-biology/practice/cards", {
       read_study_json: (payload) => {

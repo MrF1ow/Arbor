@@ -42,6 +42,7 @@ from arbor_worker.skills.flashcards import (
     merge_full_run_deck,
     parse_generate_digests_csv,
     study_artifact_lock,
+    thorough_prompts,
     write_study_artifact_json,
     write_study_origins,
 )
@@ -446,6 +447,22 @@ def cmd_generate(args) -> int:
     full_limited = bool(getattr(args, "full", False))
     from_text_path = getattr(args, "from_text_file", None)
     from_text = from_text_path is not None
+    thorough = bool(getattr(args, "thorough", False))
+    if thorough:
+        thorough_error = None
+        if not isinstance(skill, (FlashcardsSkill, QuizSkill)):
+            thorough_error = "--thorough is only supported for flashcards and quiz"
+        elif from_text:
+            thorough_error = "--from-text-file cannot be used with --thorough"
+        elif digests_raw and not full_limited:
+            thorough_error = (
+                "--thorough covers the whole class; it cannot be scoped with --digests"
+            )
+        if thorough_error is not None:
+            emitter.skill_failed(
+                course=args.course, skill=args.skill, message=thorough_error
+            )
+            return 1
     if full_limited and not digests_raw:
         emitter.skill_failed(
             course=args.course,
@@ -535,6 +552,8 @@ def cmd_generate(args) -> int:
 
     source_hash = hashlib.sha256()
     digest_sections = []
+    # (digests/x.md, text) per lecture, for a --thorough run's one pass per lecture.
+    lecture_texts: list[tuple[str, str]] = []
     if from_text:
         content_sha256 = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
         skill_inputs = [""]
@@ -545,6 +564,9 @@ def cmd_generate(args) -> int:
                 source_hash.update(source_bytes)
                 digest_sections.append(
                     f"# digests/{digest_path.name}\n\n{source_bytes.decode('utf-8')}"
+                )
+                lecture_texts.append(
+                    (f"digests/{digest_path.name}", digest_sections[-1])
                 )
         except (OSError, UnicodeError) as error:
             emitter.skill_failed(
@@ -596,7 +618,7 @@ def cmd_generate(args) -> int:
         )
         return 1
 
-    if not scoped:
+    if not scoped and not thorough:
         current = manifest.artifacts.get(skill.name)
         if (
             not args.force
@@ -757,15 +779,20 @@ def cmd_generate(args) -> int:
                 digest_text=skill_input,
             )
 
+        if thorough:
+            assert isinstance(skill, (FlashcardsSkill, QuizSkill))
+            prompts = thorough_prompts(skill, args.course, lecture_texts)
+        else:
+            prompts = [build_generate_prompt(item) for item in skill_inputs]
         artifacts = []
-        for skill_input in skill_inputs:
+        for prompt in prompts:
             if cancel_requested():
                 raise ProviderCancelled()
             artifacts.append(
                 run_skill(
                     provider,
                     ProviderRequest(
-                        prompt=build_generate_prompt(skill_input),
+                        prompt=prompt,
                         model_id=model_id,
                         cwd=root,
                         image_paths=image_paths,
