@@ -1,19 +1,26 @@
 #!/usr/bin/env bun
 // skill-drift: is the repo's testing skill stale? Flow's drift check, in one dependency-free file (node:* and Bun only).
 //
-// Flow's setup copies this file into a repo as `.github/flow/skill-drift.ts`, run by `.github/workflows/skill-drift.yml`;
-// `flow-config drift` imports it from flow's `templates/ci/skill-drift.ts`. Don't edit the copy: setup overwrites it.
+// Flow's setup copies this file into a repo as `.github/flow/skill-drift.ts` (with github.ts beside it), run by
+// `.github/workflows/policy.yml` under `pull_request_target` from the BASE checkout, so a PR cannot edit the check that
+// judges it; `flow-config drift` imports it from flow's `templates/ci/skill-drift.ts`. Don't edit the copy: setup
+// overwrites it. The PR mode (and `prDrift`, `resolveKeyChanges`, `skipsSkillDrift`) follows Foodable's
+// scripts/conventions/skill-drift.ts (MrF1ow/foodable, PR #230).
 //
 //   bun skill-drift.ts --skill <path> [--base <ref>]
 //
+// Local (no PR env): the check below. In CI (GH_TOKEN, REPO and PR_NUMBER set) it is the PR mode, see `prCheck`: the PR is
+// read through the API only, and the skills judged (the testing skill plus every SKILL.md under .claude/skills and
+// .agents/skills with a non-empty `watches:`) come from the base checkout, so a PR cannot loosen its own watches.
 // The testing skill's frontmatter lists the paths it depends on (`watches:`, globs; `glob#key` counts a JSON file only
 // when that top-level key changed, e.g. `package.json#scripts`) and the commit its steps were checked
 // on (`updated:`). A change between <base> (default: that `updated:` sha) and HEAD that touches a watched path, after the
 // skill's last change in that range (or with none), means the skill may be stale: the paths are printed and it exits 1.
 // Otherwise one ok line, exit 0.
 
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { changedPaths, getFileText, getMergeBase, getPr, getPrFiles, hasPrEnv, readPrEnv, type PrEnv } from "./github.ts";
 
 export interface SkillFrontmatter {
   watches: string[];
@@ -153,6 +160,144 @@ export function printDrift(r: DriftResult, name: string): never {
   process.exit(r.code);
 }
 
+// ---- PR mode (CI) ----
+
+export interface PrSkill {
+  /** The skill's folder name, or its file name when it is not a SKILL.md. */
+  name: string;
+  /** Real path of the skill file, relative to the repo's real root (the PR file list only shows real paths). */
+  path: string;
+  /** Real folder of the skill; the folder rule applies only when the file is named SKILL.md. */
+  dir: string;
+  watches: string[];
+}
+
+export interface PrFinding {
+  skill: string;
+  path: string;
+  /** The changed paths that matched a watch. */
+  changed: string[];
+}
+
+/** Dependabot bumps files a skill watches (Dockerfile, package.json, action pins) and cannot edit a skill. */
+const SKIP_AUTHORS: readonly string[] = ["dependabot[bot]"];
+
+export function skipsSkillDrift(author: string): boolean {
+  return SKIP_AUTHORS.includes(author);
+}
+
+/** A skill counts as updated when the PR changes its file, or, for a SKILL.md, any file in its folder. */
+function skillUpdated(changed: readonly string[], skill: PrSkill): boolean {
+  if (changed.includes(skill.path)) return true;
+  return basename(skill.path) === "SKILL.md" && changed.some((p) => p.startsWith(`${skill.dir}/`));
+}
+
+/** Per skill, the changed paths its watches match when the skill was not updated in the PR. */
+export function prDrift(changed: readonly string[], skills: readonly PrSkill[], keyChanged: KeyChanged = () => true): PrFinding[] {
+  const findings: PrFinding[] = [];
+  for (const skill of skills) {
+    if (skillUpdated(changed, skill)) continue;
+    const matchers = skill.watches.map((w) => {
+      const { glob, key } = splitWatch(w);
+      return { glob: new Bun.Glob(glob), key };
+    });
+    const hits = changed.filter((p) => matchers.some((m) => m.glob.match(p) && (m.key === undefined || keyChanged(p, m.key))));
+    if (hits.length) findings.push({ skill: skill.name, path: skill.path, changed: [...hits].sort() });
+  }
+  return findings;
+}
+
+export function prDriftMessage(f: PrFinding): string {
+  return `skill ${f.skill} (${f.path}) watches ${f.changed.join(", ")}, which changed without the skill changing. Update the skill (or its watches:) in the same PR.`;
+}
+
+/** Reads a file at the merge base ("base") or the PR head ("head"); null when absent. */
+export type FileReader = (path: string, side: "base" | "head") => Promise<string | null>;
+
+/** Resolves every `path#key` watch that a changed path matches, reading only those files. Port of Foodable's resolveKeyChanges. */
+export async function resolveKeyChanges(changed: readonly string[], skills: readonly PrSkill[], read: FileReader): Promise<KeyChanged> {
+  const wanted = new Set<string>();
+  for (const skill of skills) {
+    for (const w of skill.watches) {
+      const { glob, key } = splitWatch(w);
+      if (key === undefined) continue;
+      const matcher = new Bun.Glob(glob);
+      for (const path of changed) if (matcher.match(path)) wanted.add(`${path}#${key}`);
+    }
+  }
+  const results = new Map<string, boolean>();
+  for (const id of wanted) {
+    const at = id.lastIndexOf("#");
+    const path = id.slice(0, at);
+    const [base, head] = await Promise.all([read(path, "base"), read(path, "head")]);
+    results.set(id, jsonKeyDiffers(base, head, id.slice(at + 1)));
+  }
+  return (path, key) => results.get(`${path}#${key}`) ?? true;
+}
+
+/**
+ * The skills to judge in the checkout at `root`: the testing skill, plus every `SKILL.md` directly in
+ * `.claude/skills/*` and `.agents/skills/*` with a non-empty `watches:`. Deduplicated by real path (`.agents/skills`
+ * is often a symlink to `.claude/skills`); paths are real paths relative to the real root. Throws when the testing
+ * skill is missing or has no `watches:`.
+ */
+export function discoverSkills(root: string, testingSkill: string): PrSkill[] {
+  const realRoot = realpathSync(root);
+  const rel = (abs: string) => relative(realRoot, realpathSync(abs));
+  const inside = (r: string) => r !== "" && !r.startsWith("..") && !isAbsolute(r);
+  const testing = resolve(root, testingSkill);
+  if (!existsSync(testing)) throw new Error(`no testing skill at ${testingSkill} on the base branch; flow's P0 writes it`);
+  const testingRel = rel(testing);
+  if (!inside(testingRel)) throw new Error(`the testing skill ${testingSkill} is outside the repo`);
+  const found = new Map<string, PrSkill>();
+  const add = (abs: string, required: boolean) => {
+    const path = rel(abs);
+    if (!inside(path) || found.has(path)) return;
+    const watches = parseSkillFrontmatter(readFileSync(abs, "utf8")).watches;
+    if (!watches.length) {
+      if (required) throw new Error(`${testingSkill}: watches: is empty; list the paths its steps depend on`);
+      return;
+    }
+    const dir = dirname(path);
+    found.set(path, { name: basename(path) === "SKILL.md" ? basename(dir) : basename(path), path, dir, watches });
+  };
+  add(testing, true);
+  for (const skillsDir of [".claude/skills", ".agents/skills"]) {
+    let names: string[];
+    try {
+      names = readdirSync(join(root, skillsDir)).sort();
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const file = join(root, skillsDir, name, "SKILL.md");
+      if (existsSync(file)) add(file, false);
+    }
+  }
+  return [...found.values()];
+}
+
+/** The whole PR check: `root` is the base checkout. Never throws on findings; the exit code is in the result. */
+export async function prCheck(opts: { root: string; skill: string; env: PrEnv }): Promise<{ code: 0 | 1; out: string[] }> {
+  const pr = await getPr(opts.env);
+  if (skipsSkillDrift(pr.author)) return { code: 0, out: [`skill-drift: skipped for PRs by ${pr.author}`] };
+  let skills: PrSkill[];
+  try {
+    skills = discoverSkills(opts.root, opts.skill);
+  } catch (e) {
+    return { code: 1, out: [(e as Error).message] };
+  }
+  const changed = changedPaths(await getPrFiles(opts.env));
+  const base = await getMergeBase(opts.env, pr.baseSha, pr.headSha);
+  const read: FileReader = (path, side) => getFileText(opts.env, path, side === "base" ? base : pr.headSha);
+  const keyChanged = await resolveKeyChanges(changed, skills, read);
+  const findings = prDrift(changed, skills, keyChanged);
+  const out = [`skill-drift: ${changed.length} changed paths from the API, ${skills.length} skills from the base checkout`];
+  out.push(...findings.map(prDriftMessage));
+  if (!findings.length) out.push("No skill drift.");
+  return { code: findings.length ? 1 : 0, out };
+}
+
 if (import.meta.main) {
   const arg = (n: string) => {
     const i = process.argv.indexOf(n);
@@ -160,7 +305,17 @@ if (import.meta.main) {
   };
   const skill = arg("--skill");
   if (!skill) printDrift({ code: 1, out: [], err: ["usage: skill-drift.ts --skill <path> [--base <ref>]"] }, "skill-drift");
+  if (hasPrEnv()) {
+    try {
+      const r = await prCheck({ root: process.cwd(), skill: skill!, env: readPrEnv() });
+      for (const l of r.out) console.log(l);
+      process.exit(r.code);
+    } catch (e) {
+      console.error(`skill-drift: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    }
+  }
   const top = Bun.spawnSync(["git", "rev-parse", "--show-toplevel"], { stdout: "pipe", stderr: "pipe", timeout: 10_000 });
   const repo = top.exitCode === 0 ? top.stdout.toString().trim() : process.cwd();
-  printDrift(checkDrift({ repo, skill: relative(repo, resolve(skill)), base: arg("--base") }), "skill-drift");
+  printDrift(checkDrift({ repo, skill: relative(repo, resolve(skill!)), base: arg("--base") }), "skill-drift");
 }
