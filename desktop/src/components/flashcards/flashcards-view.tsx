@@ -3,7 +3,11 @@ import { ArrowLeft, ArrowRight, RotateCcw, Shuffle } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { StudyEmpty } from "~/components/study/study-empty";
-import { StudyArtifactToolbar } from "~/components/study/study-artifact-toolbar";
+import {
+  StudyArtifactToolbar,
+  type BuildFullOption,
+} from "~/components/study/study-artifact-toolbar";
+import { useFullRunFacts } from "~/components/study/use-full-run-facts";
 import { StudyColumn, StudyViewShell } from "~/components/study/study-layout";
 import { StudyProgressBar } from "~/components/study/study-progress-bar";
 import { StudySourceChip } from "~/components/study/study-source-chip";
@@ -154,9 +158,12 @@ export function FlashcardsView({
     failedMessage: "Flashcard generation failed to start",
   });
   // The whole class, every topic: always the whole class, whatever lectures are ticked.
-  const buildFullDeck = {
-    label: "Build full deck",
-    onClick: () => void launchStudyJob(course, true, { thorough: true }),
+  const fullRunFacts = useFullRunFacts(activeRoot, course);
+  const buildFullDeck: BuildFullOption = {
+    kind: "deck",
+    className: courseDisplayName(course),
+    facts: fullRunFacts,
+    onConfirm: () => void launchStudyJob(course, true, { thorough: true }),
   };
 
   const [flushDone, setFlushDone] = useState(false);
