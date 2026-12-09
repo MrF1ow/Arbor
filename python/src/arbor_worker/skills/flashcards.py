@@ -88,21 +88,32 @@ def synthesis_windows(
 ) -> list[str]:
     """Runs of consecutive lectures that fit the budget, for a thorough run's synthesis.
 
-    A class that fits takes one window; a larger one links neighbouring lectures. A window
-    of one lecture has nothing to connect and is left out.
+    A class that fits takes one window. A larger one gets windows that each start with the
+    previous window's last lecture, so every pair of neighbouring lectures shares a window.
+    When two neighbours do not fit whole, both are trimmed to half the budget, so a class of
+    two or more lectures always gets at least one window.
     """
-    windows: list[list[str]] = []
-    current: list[str] = []
-    size = 0
-    for _rel, text in lecture_texts:
-        if current and size + len(text) > character_budget:
-            windows.append(current)
-            current, size = [], 0
-        current.append(text)
-        size += len(text)
-    if current:
-        windows.append(current)
-    return ["\n\n".join(window) for window in windows if len(window) > 1]
+    windows: list[str] = []
+    start = 0
+    while start < len(lecture_texts) - 1:
+        members = [lecture_texts[start][1]]
+        size = len(members[0])
+        end = start + 1
+        while (
+            end < len(lecture_texts)
+            and size + len(lecture_texts[end][1]) <= character_budget
+        ):
+            members.append(lecture_texts[end][1])
+            size += len(lecture_texts[end][1])
+            end += 1
+        if len(members) == 1:
+            half = character_budget // 2
+            members = [lecture_texts[start][1][:half], lecture_texts[end][1][:half]]
+        else:
+            end -= 1  # the last lecture in this window opens the next one
+        windows.append("\n\n".join(members))
+        start = end
+    return windows
 
 
 def thorough_prompts(
