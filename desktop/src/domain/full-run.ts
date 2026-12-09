@@ -4,9 +4,10 @@ import type { UsageWindow } from "~/domain/usage";
 export type FullRunKind = "deck" | "quiz";
 
 /**
- * The AI calls a thorough run makes: one per lecture, plus a synthesis call when there is more
- * than one lecture. A class too long for one prompt gets a few more synthesis calls, which is
- * why the copy says "About".
+ * The fewest AI calls a thorough run makes: one per lecture, plus a synthesis call when there is
+ * more than one lecture. A class too long for one prompt gets a chain of synthesis calls (up to
+ * one fewer than the lectures), and the UI does not know the lecture sizes, which is why the
+ * copy says "At least".
  */
 export function fullRunCalls(lectures: number): number {
   return lectures + (lectures > 1 ? 1 : 0);

@@ -65,7 +65,7 @@ export function BuildFullDialog({
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 rounded-lg bg-muted px-3 py-2.5 text-small">
           <dt className="text-muted-foreground">AI calls</dt>
           <dd data-testid="build-full-calls" className="flex items-center gap-2 font-medium">
-            About {facts.calls}
+            At least {facts.calls}
             <HighUsageBadge />
           </dd>
           <dt className="text-muted-foreground">Lectures</dt>
@@ -124,7 +124,7 @@ export function FullRunPicker({
     {
       full: true,
       name: fullName,
-      calls: `About ${facts.calls} AI calls`,
+      calls: `At least ${facts.calls} AI calls`,
       text: `Every topic of all ${facts.lectures} lectures, plus ${items} that connect them.`,
       bar: "w-5/6",
       note: `Much more usage than a quick ${kind}`,

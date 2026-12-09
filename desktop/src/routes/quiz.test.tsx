@@ -461,7 +461,7 @@ describe("quiz PR9", { timeout: 20000 }, () => {
   it("build full quiz asks first with the calls, lectures and usage it will spend", async () => {
     const user = userEvent.setup();
     const dialog = await openBuildFullQuiz(user);
-    expect(within(dialog).getByTestId("build-full-calls")).toHaveTextContent("About 3");
+    expect(within(dialog).getByTestId("build-full-calls")).toHaveTextContent("At least 3");
     expect(within(dialog).getByTestId("build-full-lectures")).toHaveTextContent("2, every topic");
     await waitFor(() =>
       expect(within(dialog).getByTestId("build-full-usage")).toHaveTextContent("Session limit38% used"),
@@ -499,7 +499,7 @@ describe("quiz PR9", { timeout: 20000 }, () => {
     });
     await screen.findByText(/No quiz yet for Cell Biology/, undefined, { timeout: 8000 });
     const full = screen.getByRole("radio", { name: /Full quiz/ });
-    expect(full).toHaveTextContent("About 3 AI calls");
+    expect(full).toHaveTextContent("At least 3 AI calls");
     await user.click(full);
     clearMockIpcLog();
     await user.click(screen.getByRole("button", { name: "Generate full quiz" }));
