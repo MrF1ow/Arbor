@@ -365,6 +365,12 @@ def _emit_generate_commit_paths(
     emitter.emit("commit_paths", paths=[p.as_posix() for p in paths])
 
 
+def _pass_item_ids(artifact) -> list[str]:
+    """The item ids of one provider pass of a flashcards or quiz run."""
+    items = artifact.cards if isinstance(artifact, FlashcardDeck) else artifact.questions
+    return [item.id for item in items]
+
+
 def _load_origins_for_run(
     emitter: EventEmitter, course: str, origins_path: Path, *, strict: bool
 ) -> dict[str, str]:
@@ -554,6 +560,8 @@ def cmd_generate(args) -> int:
     digest_sections = []
     # (digests/x.md, text) per lecture, for a --thorough run's one pass per lecture.
     lecture_texts: list[tuple[str, str]] = []
+    # sha256 of each lecture's bytes as read now, for marking and recognising thorough items.
+    lecture_hashes: dict[str, str] = {}
     if from_text:
         content_sha256 = hashlib.sha256(source_text.encode("utf-8")).hexdigest()
         skill_inputs = [""]
@@ -568,6 +576,9 @@ def cmd_generate(args) -> int:
                 lecture_texts.append(
                     (f"digests/{digest_path.name}", digest_sections[-1])
                 )
+                lecture_hashes[f"digests/{digest_path.name}"] = hashlib.sha256(
+                    source_bytes
+                ).hexdigest()
         except (OSError, UnicodeError) as error:
             emitter.skill_failed(
                 course=args.course,
@@ -864,9 +875,24 @@ def cmd_generate(args) -> int:
     # After a failed pass of a thorough run: the lectures with no finished pass keep what
     # they had, and the manifest is left alone because the artifact is not a full run.
     unfinished_digests: set[str] | None = None
+    # A failure before any synthesis pass finished leaves the old synthesis items alone.
+    keep_synthesis = False
+    synthesis_ids: set[str] = set()
+    if thorough:
+        lecture_pass_ids = {
+            item_id
+            for pass_artifact in artifacts[: len(lecture_texts)]
+            for item_id in _pass_item_ids(pass_artifact)
+        }
+        synthesis_ids = {
+            item_id
+            for pass_artifact in artifacts[len(lecture_texts) :]
+            for item_id in _pass_item_ids(pass_artifact)
+        } - lecture_pass_ids
     if partial_failure is not None:
         finished = min(len(artifacts), len(lecture_texts))
         unfinished_digests = {rel for rel, _text in lecture_texts[finished:]}
+        keep_synthesis = len(artifacts) <= len(lecture_texts)
     write_before: dict[Path, bytes | None] = {}
     try:
         with study_artifact_lock(root, args.course):
@@ -897,6 +923,9 @@ def cmd_generate(args) -> int:
                         allowed_digest_set,
                         thorough=thorough,
                         preserve_digests=unfinished_digests,
+                        lecture_hashes=lecture_hashes,
+                        synthesis_ids=synthesis_ids,
+                        keep_synthesis=keep_synthesis,
                     )
             elif isinstance(skill, QuizSkill):
                 origins = _load_origins_for_run(
@@ -925,6 +954,9 @@ def cmd_generate(args) -> int:
                         allowed_digest_set,
                         thorough=thorough,
                         preserve_digests=unfinished_digests,
+                        lecture_hashes=lecture_hashes,
+                        synthesis_ids=synthesis_ids,
+                        keep_synthesis=keep_synthesis,
                     )
             study_dir.mkdir(parents=True, exist_ok=True)
             if isinstance(skill, (FlashcardsSkill, QuizSkill)):

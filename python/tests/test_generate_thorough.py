@@ -383,3 +383,179 @@ def test_thorough_failure_before_any_pass_completes_writes_nothing(
     assert code == 1
     assert "usage limit reached" in _failure(events)
     assert (artifact.read_bytes() if artifact.exists() else None) == before
+
+
+# ---- a normal refresh after Build full keeps the thorough items of unchanged lectures ----
+
+UNIT_3 = "digests/unit-3.md"
+
+
+def _build_full(root: Path, skill: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A thorough run: three items per lecture and one synthesis item per lecture."""
+
+    def route(prompt: str) -> str:
+        which = _which_pass(prompt)
+        if which == "synthesis":
+            return _items(skill, [("Syn intro?", INTRO), ("Syn unit2?", UNIT_2)])
+        digest = INTRO if which == "intro" else UNIT_2
+        return _items(skill, [(f"Full {which} {i}?", digest) for i in range(3)])
+
+    code, events = _run_with(
+        root, skill, _Routed(route), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+    assert code == 0, events
+    assert len(_texts(root, skill)) == 8
+
+
+def _quick_refresh(
+    root: Path, skill: str, monkeypatch: pytest.MonkeyPatch, *extra: str
+) -> tuple[int, list[dict], _Routed]:
+    """A normal whole-class refresh: one call that returns a small set per lecture."""
+    provider = _Routed(
+        lambda p: _items(
+            skill,
+            [("Quick intro?", INTRO), ("Quick unit2?", UNIT_2), ("Quick unit3?", UNIT_3)],
+        )
+    )
+    code, events = _run_with(root, skill, provider, *extra, monkeypatch=monkeypatch)
+    return code, events, provider
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_plain_refresh_after_build_full_keeps_the_thorough_items_of_unchanged_lectures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    _build_full(root, skill, monkeypatch)
+    before = _ids(root, skill)
+    # One lecture changes and one arrives; the intro is untouched.
+    (root / "Bio" / "digests" / "unit-2.md").write_text("# Unit 2\n\nEnzymes, revised.\n")
+    (root / "Bio" / "digests" / "unit-3.md").write_text("# Unit 3\n\nGenetics.\n")
+
+    code, events, provider = _quick_refresh(root, skill, monkeypatch)
+
+    assert code == 0, events
+    assert len(provider.calls) == 1
+    texts = _texts(root, skill)
+    assert sorted(texts) == sorted(
+        ["Full intro 0?", "Full intro 1?", "Full intro 2?", "Syn intro?",
+         "Quick unit2?", "Quick unit3?"]
+    )
+    after = _ids(root, skill)
+    for kept in ("Full intro 0?", "Full intro 1?", "Full intro 2?", "Syn intro?"):
+        assert after[kept] == before[kept]
+    origins = json.loads((root / "Bio" / "study" / "origins.json").read_text())["items"]
+    assert set(origins) == set(after.values())
+
+    # The deck stays thorough on the next refresh too, with nothing changed since.
+    code, events, _ = _quick_refresh(root, skill, monkeypatch, "--force")
+    assert code == 0, events
+    assert sorted(_texts(root, skill)) == sorted(texts)
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_plain_refresh_after_build_full_drops_synthesis_items_of_a_changed_lecture_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    _build_full(root, skill, monkeypatch)
+    (root / "Bio" / "digests" / "intro.md").write_text("# Intro\n\nWelcome, revised.\n")
+
+    code, events, _ = _quick_refresh(root, skill, monkeypatch)
+
+    assert code == 0, events
+    texts = _texts(root, skill)
+    assert "Syn intro?" not in texts and "Full intro 0?" not in texts
+    assert "Quick intro?" in texts
+    assert "Syn unit2?" in texts
+    assert {"Full unit2 0?", "Full unit2 1?", "Full unit2 2?"} <= set(texts)
+    assert "Quick unit2?" not in texts
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_plain_refresh_of_a_deck_without_thorough_items_replaces_it_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    first = _Routed(lambda p: _items(skill, [("First intro?", INTRO), ("First unit2?", UNIT_2)]))
+    code, events = _run_with(root, skill, first, "--force", monkeypatch=monkeypatch)
+    assert code == 0, events
+
+    second = _Routed(lambda p: _items(skill, [("Quick intro?", INTRO), ("Quick unit2?", UNIT_2)]))
+    code, events = _run_with(root, skill, second, "--force", monkeypatch=monkeypatch)
+
+    assert code == 0, events
+    assert len(second.calls) == 1
+    assert sorted(_texts(root, skill)) == ["Quick intro?", "Quick unit2?"]
+
+
+# ---- a thorough run that fails before its synthesis pass keeps the old synthesis items ----
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_thorough_run_whose_synthesis_pass_fails_keeps_the_existing_synthesis_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    _build_full(root, skill, monkeypatch)
+    old_syn = _ids(root, skill)["Syn intro?"]
+
+    def second(prompt: str) -> str:
+        which = _which_pass(prompt)
+        if which == "synthesis":
+            raise ProviderError("usage limit reached")
+        return _items(skill, [(f"New {which}?", INTRO if which == "intro" else UNIT_2)])
+
+    code, events = _run_with(
+        root, skill, _Routed(second), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 1
+    assert sorted(_texts(root, skill)) == ["New intro?", "New unit2?", "Syn intro?", "Syn unit2?"]
+    assert _ids(root, skill)["Syn intro?"] == old_syn
+    assert "2 of 3 passes completed" in _failure(events)
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_thorough_run_whose_lecture_pass_fails_keeps_the_existing_synthesis_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    _build_full(root, skill, monkeypatch)
+
+    def second(prompt: str) -> str:
+        which = _which_pass(prompt)
+        if which == "unit2":
+            raise ProviderError("usage limit reached")
+        return _items(skill, [("New intro?", INTRO)])
+
+    code, events = _run_with(
+        root, skill, _Routed(second), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 1
+    texts = _texts(root, skill)
+    assert "Syn intro?" in texts and "Syn unit2?" in texts
+    assert "New intro?" in texts and "Full intro 0?" not in texts
+    assert {"Full unit2 0?", "Full unit2 1?", "Full unit2 2?"} <= set(texts)
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_thorough_run_that_completes_its_synthesis_pass_replaces_the_old_synthesis_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    _build_full(root, skill, monkeypatch)
+
+    def second(prompt: str) -> str:
+        which = _which_pass(prompt)
+        if which == "synthesis":
+            return _items(skill, [("New syn?", INTRO)])
+        return _items(skill, [(f"New {which}?", INTRO if which == "intro" else UNIT_2)])
+
+    code, events = _run_with(
+        root, skill, _Routed(second), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 0, events
+    assert sorted(_texts(root, skill)) == ["New intro?", "New syn?", "New unit2?"]

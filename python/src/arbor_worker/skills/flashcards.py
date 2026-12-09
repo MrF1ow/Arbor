@@ -308,6 +308,43 @@ def merge_deck_by_id(
     return existing.model_copy(update={"cards": merged_cards}), added
 
 
+# A thorough run marks its items in ``study/origins.json`` as ``<kind>:<sha256>``: the kind
+# says whether the item came from a lecture's own pass or from the cross-lecture synthesis,
+# and the hash is the sha256 of the lecture it cites (the digest file's bytes) as that run
+# read it. A normal refresh keeps such an item while that lecture still hashes the same.
+THOROUGH_KIND = "thorough"
+SYNTHESIS_KIND = "synthesis"
+
+
+def thorough_origin(kind: str, lecture_sha256: str) -> str:
+    return f"{kind}:{lecture_sha256}"
+
+
+def parse_thorough_origin(origin: str) -> tuple[str, str] | None:
+    """``(kind, lecture_sha256)`` of a thorough-run marker, or ``None`` for any other origin."""
+    kind, separator, lecture_sha256 = origin.partition(":")
+    if separator and kind in (THOROUGH_KIND, SYNTHESIS_KIND) and lecture_sha256:
+        return kind, lecture_sha256
+    return None
+
+
+def fresh_item_origin(
+    item_id: str,
+    digest_rel: str,
+    thorough: bool,
+    synthesis_ids: set[str] | None,
+    lecture_hashes: dict[str, str] | None,
+) -> str:
+    """The origin a fresh item of a whole-class run is stored under."""
+    if not thorough:
+        return "full"
+    lecture_sha256 = (lecture_hashes or {}).get(digest_rel)
+    if lecture_sha256 is None:
+        return "full"
+    kind = SYNTHESIS_KIND if item_id in (synthesis_ids or set()) else THOROUGH_KIND
+    return thorough_origin(kind, lecture_sha256)
+
+
 def adopt_scoped_items(
     course: str,
     kept: list,
@@ -345,13 +382,21 @@ def merge_full_run_deck(
     *,
     thorough: bool = False,
     preserve_digests: set[str] | None = None,
+    lecture_hashes: dict[str, str] | None = None,
+    synthesis_ids: set[str] | None = None,
+    keep_synthesis: bool = False,
 ) -> tuple[FlashcardDeck, dict[str, str], list[str]]:
     """Merge a whole-class run's fresh cards with the ones to keep.
 
     ``thorough``: keep the scoped cards and add the run's cards for the same lectures,
-    skipping a fresh card only when its front repeats a kept one.
+    skipping a fresh card only when its front repeats a kept one. The run's cards are
+    marked as thorough (or synthesis, for ``synthesis_ids``) with the hash of the lecture
+    each cites, taken from ``lecture_hashes`` (``digests/x.md`` -> sha256).
+    A normal run keeps the cards a thorough run made for a lecture that still hashes the
+    same, so it only takes its own cards for lectures that are new or changed.
     ``preserve_digests``: lectures whose pass did not finish; their existing cards stay
     exactly as they were.
+    ``keep_synthesis``: no synthesis pass finished; the existing synthesis cards stay.
     """
     allowed_norm = (
         {normalize_study_digest(value) for value in allowed_digests}
@@ -363,15 +408,42 @@ def merge_full_run_deck(
     new_origins = dict(origins)
     kept: list[Flashcard] = []
     preserved_ids: set[str] = set()
+    thorough_ids: set[str] = set()
+    thorough_lectures: set[str] = set()
     if existing:
         for card in existing.cards:
-            if preserve_digests and digest_file_rel(
-                course, card.source.digest
-            ) in preserve_digests:
+            rel = digest_file_rel(course, card.source.digest)
+            if preserve_digests and rel in preserve_digests:
                 kept.append(card)
                 preserved_ids.add(card.id)
                 continue
             origin = new_origins.get(card.id, "full")
+            marker = parse_thorough_origin(origin)
+            if marker is not None:
+                kind, lecture_sha256 = marker
+                if keep_synthesis and kind == SYNTHESIS_KIND:
+                    keep = True
+                else:
+                    keep = (
+                        not thorough
+                        and (lecture_hashes or {}).get(rel) == lecture_sha256
+                    )
+                if keep and (
+                    (
+                        allowed_norm is not None
+                        and not digest_allowed(course, card.source.digest, allowed_norm)
+                    )
+                    or not digest_file_exists(course_dir, course, card.source.digest)
+                ):
+                    keep = False
+                if not keep:
+                    new_origins.pop(card.id, None)
+                    continue
+                kept.append(card)
+                if kind == THOROUGH_KIND:
+                    thorough_lectures.add(rel)
+                thorough_ids.add(card.id)
+                continue
             if origin == "full":
                 new_origins.pop(card.id, None)
                 continue
@@ -389,7 +461,11 @@ def merge_full_run_deck(
             kept.append(card)
     kept_ids = {card.id for card in kept}
     covered = adopt_scoped_items(course, kept, new_origins, preserved_ids)
+    covered |= thorough_lectures
     kept_fronts = {normalize_front(card.front) for card in kept}
+    thorough_fronts = {
+        normalize_front(card.front) for card in kept if card.id in thorough_ids
+    }
     fresh_cards: list[Flashcard] = []
     for card in fresh.cards:
         if card.id in kept_ids:
@@ -400,7 +476,7 @@ def merge_full_run_deck(
         elif (
             card.id not in prior_ids
             and digest_file_rel(course, card.source.digest) in covered
-        ):
+        ) or normalize_front(card.front) in thorough_fronts:
             continue
         if (
             allowed_norm is not None
@@ -409,7 +485,13 @@ def merge_full_run_deck(
         ):
             continue
         fresh_cards.append(card)
-        new_origins[card.id] = "full"
+        new_origins[card.id] = fresh_item_origin(
+            card.id,
+            digest_file_rel(course, card.source.digest),
+            thorough,
+            synthesis_ids,
+            lecture_hashes,
+        )
     merged_cards = kept + [card for card in fresh_cards if card.id not in kept_ids]
     if not merged_cards:
         raise ValueError("deck would be empty")
