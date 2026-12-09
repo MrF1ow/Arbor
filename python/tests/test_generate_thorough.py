@@ -173,3 +173,213 @@ def test_thorough_rejects_from_text(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert code == 1
     assert _failure(events) == "--from-text-file cannot be used with --thorough"
     assert recording.calls == []
+
+
+# ---- a thorough run after "Generate for these lectures", and a run that fails part-way ----
+
+import json  # noqa: E402
+
+from arbor_worker.provider.base import ProviderError, ProviderResult  # noqa: E402
+
+INTRO = "digests/intro.md"
+UNIT_2 = "digests/unit-2.md"
+
+
+def _items(skill: str, entries: list[tuple[str, str]]) -> str:
+    """A fake provider reply: (front or prompt, digest) pairs as a deck or a quiz."""
+    if skill == "flashcards":
+        return json.dumps(
+            {
+                "schema_version": 1,
+                "course": "Bio",
+                "cards": [
+                    {"front": text, "back": "b", "tags": ["t"],
+                     "source": {"digest": digest, "heading": "H"}}
+                    for text, digest in entries
+                ],
+            }
+        )
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "course": "Bio",
+            "questions": [
+                {"type": "multiple_choice", "prompt": text, "choices": ["a", "b", "c", "d"],
+                 "answer_index": 0, "explanation": "e",
+                 "source": {"digest": digest, "heading": "H"}}
+                for text, digest in entries
+            ],
+        }
+    )
+
+
+def _texts(root: Path, skill: str) -> list[str]:
+    payload = json.loads((root / "Bio" / "study" / f"{skill}.json").read_text())
+    key, field = ("cards", "front") if skill == "flashcards" else ("questions", "prompt")
+    return [item[field] for item in payload[key]]
+
+
+def _ids(root: Path, skill: str) -> dict[str, str]:
+    payload = json.loads((root / "Bio" / "study" / f"{skill}.json").read_text())
+    key, field = ("cards", "front") if skill == "flashcards" else ("questions", "prompt")
+    return {item[field]: item["id"] for item in payload[key]}
+
+
+class _Routed(FakeProvider):
+    """Answers each call by its prompt; a route may raise ProviderError to fail that call."""
+
+    def __init__(self, route):
+        super().__init__("{}")
+        self.route = route
+
+    def run(self, request):
+        self.calls.append(request)
+        return ProviderResult(markdown=self.route(request.prompt))
+
+
+def _which_pass(prompt: str) -> str:
+    if "connect ideas across lectures" in prompt:
+        return "synthesis"
+    return "intro" if f"Cite every item to {INTRO}." in prompt else "unit2"
+
+
+def _run_with(root, skill, provider, *extra, monkeypatch):
+    real_make = worker_commands.make_provider
+
+    def patched_make(name, root_arg, runner=None, which=None, **kwargs):
+        if name == "fake":
+            return provider
+        return real_make(name, root_arg, runner=runner, which=which, **kwargs)
+
+    monkeypatch.setattr(worker_commands, "make_provider", patched_make)
+    out = io.StringIO()
+    argv = ["generate", "--root", str(root), "--course", "Bio",
+            "--skill", skill, "--provider", "fake", *extra]
+    with contextlib.redirect_stdout(out):
+        code = cli.main(argv)
+    return code, parse_lines(out.getvalue())
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_thorough_run_keeps_scoped_items_and_adds_that_lectures_thorough_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    scoped = _Routed(lambda p: _items(skill, [("Scoped intro?", INTRO)]))
+    code, events = _run_with(
+        root, skill, scoped, "--digests", "Bio/digests/intro.md", "--force",
+        monkeypatch=monkeypatch,
+    )
+    assert code == 0, events
+    scoped_id = _ids(root, skill)["Scoped intro?"]
+
+    def route(prompt: str) -> str:
+        which = _which_pass(prompt)
+        if which == "intro":
+            # The second reply repeats the scoped front under another case and spacing.
+            return _items(skill, [(f"Thorough intro {i}?", INTRO) for i in range(3)]
+                          + [("  SCOPED intro?", INTRO)])
+        if which == "unit2":
+            return _items(skill, [("Thorough unit2?", UNIT_2)])
+        # Synthesis cites the scoped lecture, and repeats the scoped front.
+        return _items(skill, [("Synthesis intro?", INTRO), ("scoped INTRO?", UNIT_2)])
+
+    code, events = _run_with(
+        root, skill, _Routed(route), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 0, events
+    texts = _texts(root, skill)
+    assert sorted(texts) == sorted(
+        ["Scoped intro?", "Thorough intro 0?", "Thorough intro 1?", "Thorough intro 2?",
+         "Thorough unit2?", "Synthesis intro?"]
+    )
+    assert _ids(root, skill)["Scoped intro?"] == scoped_id
+    origins = json.loads((root / "Bio" / "study" / "origins.json").read_text())["items"]
+    assert origins[scoped_id] == "full"
+    assert set(origins) == set(_ids(root, skill).values())
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_thorough_failure_on_the_synthesis_pass_still_writes_the_completed_lecture_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+
+    def route(prompt: str) -> str:
+        which = _which_pass(prompt)
+        if which == "synthesis":
+            raise ProviderError("usage limit reached")
+        digest = INTRO if which == "intro" else UNIT_2
+        return _items(skill, [(f"{which} item {i}?", digest) for i in range(2)])
+
+    code, events = _run_with(
+        root, skill, _Routed(route), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 1
+    assert sorted(_texts(root, skill)) == [
+        "intro item 0?", "intro item 1?", "unit2 item 0?", "unit2 item 1?",
+    ]
+    failed = [e for e in events if e["type"] == "skill_failed"]
+    assert len(failed) == 1
+    assert "usage limit reached" in failed[0]["message"]
+    assert "2 of 3 passes completed" in failed[0]["message"]
+    assert not any(e["type"] == "skill_done" for e in events)
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_thorough_failure_on_a_lecture_pass_leaves_that_lectures_existing_items_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+
+    def first(prompt: str) -> str:
+        which = _which_pass(prompt)
+        digest = UNIT_2 if which == "unit2" else INTRO
+        return _items(skill, [(f"old {which}?", digest)])
+
+    code, events = _run_with(
+        root, skill, _Routed(first), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+    assert code == 0, events
+    assert sorted(_texts(root, skill)) == ["old intro?", "old synthesis?", "old unit2?"]
+    old_unit2 = _ids(root, skill)["old unit2?"]
+
+    def second(prompt: str) -> str:
+        which = _which_pass(prompt)
+        if which == "unit2":
+            raise ProviderError("usage limit reached")
+        return _items(skill, [("new intro?", INTRO)])
+
+    code, events = _run_with(
+        root, skill, _Routed(second), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 1
+    texts = _texts(root, skill)
+    assert "new intro?" in texts and "old intro?" not in texts
+    assert "old unit2?" in texts
+    assert _ids(root, skill)["old unit2?"] == old_unit2
+    failed = next(e for e in events if e["type"] == "skill_failed")
+    assert "1 of 3 passes completed" in failed["message"]
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_thorough_failure_before_any_pass_completes_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    artifact = root / "Bio" / "study" / f"{skill}.json"
+    before = artifact.read_bytes() if artifact.exists() else None
+
+    def route(prompt: str) -> str:
+        raise ProviderError("usage limit reached")
+
+    code, events = _run_with(
+        root, skill, _Routed(route), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 1
+    assert "usage limit reached" in _failure(events)
+    assert (artifact.read_bytes() if artifact.exists() else None) == before

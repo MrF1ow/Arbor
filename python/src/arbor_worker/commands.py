@@ -779,6 +779,8 @@ def cmd_generate(args) -> int:
                 digest_text=skill_input,
             )
 
+        # Set when a later pass of a thorough run fails after earlier ones finished.
+        partial_failure: Exception | None = None
         if thorough:
             assert isinstance(skill, (FlashcardsSkill, QuizSkill))
             prompts = thorough_prompts(skill, args.course, lecture_texts)
@@ -788,20 +790,29 @@ def cmd_generate(args) -> int:
         for prompt in prompts:
             if cancel_requested():
                 raise ProviderCancelled()
-            artifacts.append(
-                run_skill(
-                    provider,
-                    ProviderRequest(
-                        prompt=prompt,
-                        model_id=model_id,
-                        cwd=root,
-                        image_paths=image_paths,
-                        cancel_check=cancel_requested if cancel_file is not None else None,
-                    ),
-                    skill,
-                    on_retry=emit_retry,
+            try:
+                artifacts.append(
+                    run_skill(
+                        provider,
+                        ProviderRequest(
+                            prompt=prompt,
+                            model_id=model_id,
+                            cwd=root,
+                            image_paths=image_paths,
+                            cancel_check=cancel_requested if cancel_file is not None else None,
+                        ),
+                        skill,
+                        on_retry=emit_retry,
+                    )
                 )
-            )
+            except ProviderCancelled:
+                raise
+            except Exception as error:
+                # A thorough run is many calls: keep what the finished passes made.
+                if not thorough or not artifacts:
+                    raise
+                partial_failure = error
+                break
         if isinstance(skill, FlashcardsSkill):
             artifact = merge_decks(artifacts)
         elif isinstance(skill, QuizSkill):
@@ -850,6 +861,12 @@ def cmd_generate(args) -> int:
     added_ids: list[str] = []
     origins_path = study_dir / "origins.json"
     allowed_digest_set = set(digest_rels) if digest_rels is not None else None
+    # After a failed pass of a thorough run: the lectures with no finished pass keep what
+    # they had, and the manifest is left alone because the artifact is not a full run.
+    unfinished_digests: set[str] | None = None
+    if partial_failure is not None:
+        finished = min(len(artifacts), len(lecture_texts))
+        unfinished_digests = {rel for rel, _text in lecture_texts[finished:]}
     write_before: dict[Path, bytes | None] = {}
     try:
         with study_artifact_lock(root, args.course):
@@ -878,6 +895,8 @@ def cmd_generate(args) -> int:
                         origins,
                         course_dir,
                         allowed_digest_set,
+                        thorough=thorough,
+                        preserve_digests=unfinished_digests,
                     )
             elif isinstance(skill, QuizSkill):
                 origins = _load_origins_for_run(
@@ -904,6 +923,8 @@ def cmd_generate(args) -> int:
                         origins,
                         course_dir,
                         allowed_digest_set,
+                        thorough=thorough,
+                        preserve_digests=unfinished_digests,
                     )
             study_dir.mkdir(parents=True, exist_ok=True)
             if isinstance(skill, (FlashcardsSkill, QuizSkill)):
@@ -950,7 +971,7 @@ def cmd_generate(args) -> int:
         artifact_rel = artifact_path.relative_to(root)
         written_rels.append(artifact_rel)
         written_rels.append(origins_path.relative_to(root))
-        if not scoped:
+        if not scoped and partial_failure is None:
             manifest.artifacts[skill.name] = ManifestArtifact(
                 file=artifact_path.name,
                 content_sha256=content_sha256,
@@ -969,7 +990,7 @@ def cmd_generate(args) -> int:
                 content_sha256=content_sha256,
                 generated_at=datetime.now(timezone.utc),
             )
-    if not scoped:
+    if not scoped and partial_failure is None:
         _remember_file_bytes(write_before, manifest_path)
         write_manifest(manifest_path, manifest)
     from arbor_worker.sync import derived_gitignore_extras
@@ -981,7 +1002,7 @@ def cmd_generate(args) -> int:
             derived_gitignore_extras(settings.cache_dir_name),
         )
 
-    if scoped:
+    if scoped or partial_failure is not None:
         commit_rels = list(written_rels)
     else:
         manifest_rel = manifest_path.relative_to(root)
@@ -1042,6 +1063,18 @@ def cmd_generate(args) -> int:
                 skill=skill.name,
                 message=str(error),
             )
+    if partial_failure is not None:
+        total = len(prompts)
+        emitter.skill_failed(
+            course=args.course,
+            skill=skill.name,
+            message=(
+                f"{partial_failure} ({len(artifacts)} of {total} passes completed; "
+                "their items were saved)"
+            ),
+            **provider_failure_event_fields(partial_failure),
+        )
+        return 1
     emitter.skill_done(**skill_done_kwargs)
     return 0
 

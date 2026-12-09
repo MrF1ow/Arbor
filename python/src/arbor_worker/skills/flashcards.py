@@ -309,22 +309,29 @@ def merge_deck_by_id(
 
 
 def adopt_scoped_items(
-    course: str, kept: list, origins: dict[str, str]
+    course: str,
+    kept: list,
+    origins: dict[str, str],
+    skip: set[str] | None = None,
 ) -> set[str]:
     """Turn kept ``scoped`` items into ``full`` ones (ids unchanged).
 
-    Returns the lectures those items cite: a whole-class run adds no NEW fresh
+    Returns the lectures those items cite: a whole-class refresh adds no NEW fresh
     items for those lectures (fresh items whose id is already in the existing
     set are still taken, so stable graded items keep their progress), so no
-    near-duplicates pile up next to the scoped set.
+    near-duplicates pile up next to the scoped set. A thorough run ignores that
+    set: it covers every lecture and skips only duplicate fronts instead.
+
+    Items whose id is in ``skip`` are left as they are.
     """
+    skip = skip or set()
     covered = {
         digest_file_rel(course, item.source.digest)
         for item in kept
-        if origins.get(item.id) == "scoped"
+        if item.id not in skip and origins.get(item.id) == "scoped"
     }
     for item in kept:
-        if origins.get(item.id) == "scoped":
+        if item.id not in skip and origins.get(item.id) == "scoped":
             origins[item.id] = "full"
     return covered
 
@@ -335,7 +342,17 @@ def merge_full_run_deck(
     origins: dict[str, str],
     course_dir: Path,
     allowed_digests: set[str] | None = None,
+    *,
+    thorough: bool = False,
+    preserve_digests: set[str] | None = None,
 ) -> tuple[FlashcardDeck, dict[str, str], list[str]]:
+    """Merge a whole-class run's fresh cards with the ones to keep.
+
+    ``thorough``: keep the scoped cards and add the run's cards for the same lectures,
+    skipping a fresh card only when its front repeats a kept one.
+    ``preserve_digests``: lectures whose pass did not finish; their existing cards stay
+    exactly as they were.
+    """
     allowed_norm = (
         {normalize_study_digest(value) for value in allowed_digests}
         if allowed_digests is not None
@@ -345,8 +362,15 @@ def merge_full_run_deck(
     prior_ids = {card.id for card in existing.cards} if existing else set()
     new_origins = dict(origins)
     kept: list[Flashcard] = []
+    preserved_ids: set[str] = set()
     if existing:
         for card in existing.cards:
+            if preserve_digests and digest_file_rel(
+                course, card.source.digest
+            ) in preserve_digests:
+                kept.append(card)
+                preserved_ids.add(card.id)
+                continue
             origin = new_origins.get(card.id, "full")
             if origin == "full":
                 new_origins.pop(card.id, None)
@@ -364,12 +388,16 @@ def merge_full_run_deck(
                 continue
             kept.append(card)
     kept_ids = {card.id for card in kept}
-    covered = adopt_scoped_items(course, kept, new_origins)
+    covered = adopt_scoped_items(course, kept, new_origins, preserved_ids)
+    kept_fronts = {normalize_front(card.front) for card in kept}
     fresh_cards: list[Flashcard] = []
     for card in fresh.cards:
         if card.id in kept_ids:
             continue
-        if (
+        if thorough:
+            if normalize_front(card.front) in kept_fronts:
+                continue
+        elif (
             card.id not in prior_ids
             and digest_file_rel(course, card.source.digest) in covered
         ):

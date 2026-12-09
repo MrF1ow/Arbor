@@ -64,7 +64,11 @@ def merge_full_run_pack(
     origins: dict[str, str],
     course_dir: Path,
     allowed_digests: set[str] | None = None,
+    *,
+    thorough: bool = False,
+    preserve_digests: set[str] | None = None,
 ) -> tuple[QuizPack, dict[str, str], list[str]]:
+    """The quiz twin of ``merge_full_run_deck``: same ``thorough`` and ``preserve_digests``."""
     allowed_norm = (
         {normalize_study_digest(value) for value in allowed_digests}
         if allowed_digests is not None
@@ -74,8 +78,15 @@ def merge_full_run_pack(
     prior_ids = {question.id for question in existing.questions} if existing else set()
     new_origins = dict(origins)
     kept: list[QuizQuestion] = []
+    preserved_ids: set[str] = set()
     if existing:
         for question in existing.questions:
+            if preserve_digests and digest_file_rel(
+                course, question.source.digest
+            ) in preserve_digests:
+                kept.append(question)
+                preserved_ids.add(question.id)
+                continue
             origin = new_origins.get(question.id, "full")
             if origin == "full":
                 new_origins.pop(question.id, None)
@@ -93,12 +104,16 @@ def merge_full_run_pack(
                 continue
             kept.append(question)
     kept_ids = {question.id for question in kept}
-    covered = adopt_scoped_items(course, kept, new_origins)
+    covered = adopt_scoped_items(course, kept, new_origins, preserved_ids)
+    kept_prompts = {normalize_prompt(question.prompt) for question in kept}
     fresh_questions: list[QuizQuestion] = []
     for question in fresh.questions:
         if question.id in kept_ids:
             continue
-        if (
+        if thorough:
+            if normalize_prompt(question.prompt) in kept_prompts:
+                continue
+        elif (
             question.id not in prior_ids
             and digest_file_rel(course, question.source.digest) in covered
         ):
