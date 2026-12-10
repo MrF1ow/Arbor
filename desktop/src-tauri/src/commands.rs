@@ -4038,9 +4038,11 @@ pub async fn start_study_job(
     provider: Option<String>,
     digests: Option<Vec<String>>,
     from_text: Option<String>,
+    thorough: Option<bool>,
 ) -> Result<String, String> {
     spawn_blocking_cmd(move || {
         let force = force.unwrap_or(false);
+        let thorough = thorough.unwrap_or(false);
         let model = worker::normalize_study_model(model);
         let settings = settings::load(&app);
         let transport = settings::transport_for_root(&settings, &root)?;
@@ -4076,6 +4078,7 @@ pub async fn start_study_job(
             "course": course,
             "skill": skill,
             "force": force,
+            "thorough": thorough,
             "digests": resolved_digests,
         }))
         .map_err(|e| e.to_string())?;
@@ -4114,6 +4117,7 @@ pub async fn start_study_job(
             course,
             skill,
             force,
+            thorough,
             digests: resolved_digests.unwrap_or_default(),
             remote_full,
             model: model.unwrap_or_default(),

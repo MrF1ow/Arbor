@@ -350,3 +350,56 @@ def test_merge_covered_lecture_still_takes_fresh_cards_already_in_deck(
     assert origins[scoped_id] == "full"
     assert origins[stable_id] == "full"
     assert added == []
+
+
+def test_synthesis_windows_group_neighbouring_lectures_within_the_budget():
+    from arbor_worker.skills.flashcards import synthesis_windows
+
+    lectures = [("digests/a.md", "aaaa"), ("digests/b.md", "bbbb"), ("digests/c.md", "cccc")]
+
+    assert synthesis_windows(lectures, character_budget=100) == ["aaaa\n\nbbbb\n\ncccc"]
+    # a+b fit 9 characters; c does not, so the next window starts at b to link b and c.
+    assert synthesis_windows(lectures, character_budget=9) == [
+        "aaaa\n\nbbbb",
+        "bbbb\n\ncccc",
+    ]
+    # No two lectures fit 4 characters: each pair gets a window of trimmed lectures.
+    assert synthesis_windows(lectures, character_budget=4) == ["aa\n\nbb", "bb\n\ncc"]
+
+
+def test_synthesis_windows_link_every_pair_of_neighbouring_large_lectures():
+    from arbor_worker.skills.flashcards import CHARACTER_BUDGET, synthesis_windows
+
+    def lectures(count: int) -> list[tuple[str, str]]:
+        # Each lecture is over half the budget, so no two fit whole.
+        return [
+            (f"digests/{n}.md", f"# digests/{n}.md\n\n" + str(n) * 60_000)
+            for n in range(count)
+        ]
+
+    assert synthesis_windows(lectures(1)) == []
+    for count in (2, 3):
+        windows = synthesis_windows(lectures(count))
+        assert windows, count
+        for window in windows:
+            assert len(window) <= CHARACTER_BUDGET + 2
+        for n in range(count - 1):
+            assert any(
+                f"digests/{n}.md" in window and f"digests/{n + 1}.md" in window
+                for window in windows
+            ), (count, n)
+
+
+def test_synthesis_windows_chain_each_window_from_the_previous_windows_last_lecture():
+    from arbor_worker.skills.flashcards import synthesis_windows
+
+    lectures = [(f"digests/{n}.md", f"<{n}>" * 10) for n in range(5)]  # 30 characters each
+
+    windows = synthesis_windows(lectures, character_budget=70)
+
+    assert windows == [
+        "\n\n".join(text for _rel, text in lectures[0:2]),
+        "\n\n".join(text for _rel, text in lectures[1:3]),
+        "\n\n".join(text for _rel, text in lectures[2:4]),
+        "\n\n".join(text for _rel, text in lectures[3:5]),
+    ]

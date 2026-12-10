@@ -22,11 +22,15 @@ type StudyJobInput = StudyJobScope & {
   provider: string;
 };
 
-/** `start_study_job` args for the optional lecture scope or passage text; absent when unscoped. */
+/**
+ * `start_study_job` args for the optional lecture scope, passage text or thorough whole-class
+ * run; absent when unscoped.
+ */
 function scopeArgs(input: StudyJobScope): StudyJobScope {
   return {
     ...(input.digests && input.digests.length > 0 ? { digests: input.digests } : {}),
     ...(input.fromText ? { fromText: input.fromText } : {}),
+    ...(input.thorough ? { thorough: true } : {}),
   };
 }
 

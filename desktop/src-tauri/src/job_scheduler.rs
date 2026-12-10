@@ -169,6 +169,8 @@ pub enum LaunchSpec {
         course: String,
         skill: String,
         force: bool,
+        /// The whole-class deck or quiz that covers every topic (`--thorough`).
+        thorough: bool,
         digests: Vec<String>,
         /// A remote worker regenerates the whole class from `digests` (`--full`).
         remote_full: bool,
@@ -640,6 +642,7 @@ mod tests {
             course: course.into(),
             skill: "flashcards".into(),
             force: false,
+            thorough: false,
             digests: vec![],
             remote_full: false,
             model: "m".into(),

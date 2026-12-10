@@ -15,6 +15,8 @@ export type StartChatScope = {
 export type StudyJobScope = {
   digests?: string[];
   fromText?: string;
+  /** Flashcards or quiz for the whole class covering every topic: a pass per lecture plus a synthesis pass. */
+  thorough?: boolean;
 };
 
 /** One library's sync state, as `sync_states` answers it and `arbor://sync-state` announces it. */

@@ -99,6 +99,7 @@ export function useStudyJobLauncher(
           provider: providerId,
           ...(opts?.digests && opts.digests.length > 0 ? { digests: opts.digests } : {}),
           ...(opts?.fromText ? { fromText: opts.fromText } : {}),
+          ...(opts?.thorough ? { thorough: true } : {}),
         });
         appendLog(options.startedMessage(jobId));
       } catch (error) {

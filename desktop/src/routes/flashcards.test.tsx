@@ -1,4 +1,4 @@
-import { act, cleanup, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTauriMocks } from "~/test/mock-ipc";
@@ -525,6 +525,85 @@ describe("flashcards PR8", { timeout: 20000 }, () => {
     await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
     const call = getMockIpcCalls().find((c) => c.cmd === "start_study_job");
     expect((call?.args as { force?: boolean }).force).toBe(true);
+  });
+
+  const fullRunFixtures = {
+    list_digests: () => [
+      { title: "Membranes", date: "2026-09-12", path: "cell-biology/digests/a.md", unit: null, source_path: null },
+      { title: "Mitochondria", date: "2026-09-15", path: "cell-biology/digests/b.md", unit: null, source_path: null },
+    ],
+    read_provider_usage: () => ({
+      checked_at: new Date().toISOString(),
+      windows: [
+        { id: "five_hour", kind: "session", label: "Session", used_percent: 38 },
+        { id: "seven_day", kind: "weekly", label: "Weekly", used_percent: 12 },
+      ],
+    }),
+  };
+
+  async function openBuildFullDeck(user: ReturnType<typeof userEvent.setup>) {
+    await renderAppAtRoute("/course/cell-biology/practice/cards", {
+      ...fullRunFixtures,
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "flashcards.json") {
+          return smallDeck;
+        }
+        return { schema_version: 1, course: "cell-biology", failures: [] };
+      },
+    });
+    await waitForFlashcardsReady();
+    clearMockIpcLog();
+    await user.click(screen.getByRole("button", { name: "Build full deck…" }));
+    return screen.findByRole("alertdialog", { name: "Build a full deck for Cell Biology?" });
+  }
+
+  it("build full deck asks first with the calls, lectures and usage it will spend", async () => {
+    const user = userEvent.setup();
+    const dialog = await openBuildFullDeck(user);
+    expect(within(dialog).getByTestId("build-full-calls")).toHaveTextContent("At least 3");
+    expect(within(dialog).getByTestId("build-full-lectures")).toHaveTextContent("2, every topic");
+    await waitFor(() =>
+      expect(within(dialog).getByTestId("build-full-usage")).toHaveTextContent("Session limit38% used"),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(getMockIpcLog()).not.toContain("start_study_job");
+  });
+
+  it("confirming build full deck starts a thorough whole-class run", async () => {
+    const user = userEvent.setup();
+    const dialog = await openBuildFullDeck(user);
+    await user.click(within(dialog).getByRole("button", { name: "Build full deck" }));
+    await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
+    const call = getMockIpcCalls().find((c) => c.cmd === "start_study_job");
+    expect(call?.args).toMatchObject({
+      course: "cell-biology",
+      skill: "flashcards",
+      force: true,
+      thorough: true,
+    });
+    expect(call?.args).not.toHaveProperty("digests");
+  });
+
+  it("the empty state's Full deck choice generates a thorough run", async () => {
+    const user = userEvent.setup();
+    await renderAppAtRoute("/course/cell-biology/practice/cards", {
+      ...fullRunFixtures,
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "flashcards.json") {
+          throw new Error("ENOENT");
+        }
+        return { schema_version: 1, course: readStudyCourse(payload), failures: [] };
+      },
+    });
+    await screen.findByText(/No flashcards yet for Cell Biology/, undefined, { timeout: 8000 });
+    const full = screen.getByRole("radio", { name: /Full deck/ });
+    expect(full).toHaveTextContent("At least 3 AI calls");
+    await user.click(full);
+    clearMockIpcLog();
+    await user.click(screen.getByRole("button", { name: "Generate full deck" }));
+    await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
+    const call = getMockIpcCalls().find((c) => c.cmd === "start_study_job");
+    expect(call?.args).toMatchObject({ skill: "flashcards", force: true, thorough: true });
   });
 
   it("disables generate for viewer libraries", async () => {

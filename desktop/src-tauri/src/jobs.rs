@@ -2650,6 +2650,7 @@ mod tests {
             course: "Bio".into(),
             skill: "quiz".into(),
             force: false,
+            thorough: false,
             digests: vec![],
             remote_full: false,
             model: "m".into(),

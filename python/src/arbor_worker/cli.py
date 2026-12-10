@@ -77,6 +77,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --digests, run a full regeneration limited to those lectures.",
     )
     gen.add_argument(
+        "--thorough",
+        action="store_true",
+        help=(
+            "Flashcards or quiz for the whole class that cover every topic: one pass "
+            "per lecture plus a cross-lecture synthesis pass. Always regenerates."
+        ),
+    )
+    gen.add_argument(
         "--cancel-file",
         default=None,
         dest="cancel_file",

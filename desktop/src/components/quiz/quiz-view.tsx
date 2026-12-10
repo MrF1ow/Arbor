@@ -3,7 +3,11 @@ import { ArrowLeft, ArrowRight, Check, RotateCcw, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { StudyEmpty } from "~/components/study/study-empty";
-import { StudyArtifactToolbar } from "~/components/study/study-artifact-toolbar";
+import {
+  StudyArtifactToolbar,
+  type BuildFullOption,
+} from "~/components/study/study-artifact-toolbar";
+import { useFullRunFacts } from "~/components/study/use-full-run-facts";
 import { StudyColumn, StudyViewShell } from "~/components/study/study-layout";
 import { StudyProgressBar } from "~/components/study/study-progress-bar";
 import { StudySourceChip } from "~/components/study/study-source-chip";
@@ -78,6 +82,14 @@ export function QuizView({
     startedMessage: (jobId) => `Quiz job ${jobId} started.`,
     failedMessage: "Quiz generation failed to start",
   });
+  // The whole class, every topic: always the whole class, whatever lectures are ticked.
+  const fullRunFacts = useFullRunFacts(activeRoot, course);
+  const buildFullQuiz: BuildFullOption = {
+    kind: "quiz",
+    className: courseDisplayName(course),
+    facts: fullRunFacts,
+    onConfirm: () => void launchStudyJob(course, true, { thorough: true }),
+  };
 
   const [flushDone, setFlushDone] = useState(false);
   const [postFlushReady, setPostFlushReady] = useState(false);
@@ -481,6 +493,7 @@ export function QuizView({
             disabled={jobDisabled}
             disabledReason={viewerBlocked ? viewerWriteReason : undefined}
             onGenerate={() => void launchStudyJob(course, false, scopeOpts)}
+            buildFull={scoped ? undefined : buildFullQuiz}
           />
         </StudyColumn>
       </StudyViewShell>
@@ -514,6 +527,7 @@ export function QuizView({
           viewerBlocked={viewerBlocked}
           jobDisabled={jobDisabled}
           onRefresh={() => void launchStudyJob(course, true)}
+          buildFull={buildFullQuiz}
           modelHint={modelHint}
           trailing={
             <Button type="button" variant="ghost" size="xs" onClick={() => setRestartOpen(true)}>

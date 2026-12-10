@@ -925,6 +925,7 @@ pub fn generate_sub_args(
     course: &str,
     skill: &str,
     force: bool,
+    thorough: bool,
     model: Option<String>,
     provider_id: &str,
     digests: Option<&[String]>,
@@ -958,6 +959,10 @@ pub fn generate_sub_args(
         }
         if remote_full {
             sub_args.push("--full".to_string());
+        }
+        // The whole-class deck or quiz that covers every topic (one pass per lecture).
+        if thorough {
+            sub_args.push("--thorough".to_string());
         }
     }
     if let Some(path) = from_text_file {
@@ -1472,6 +1477,7 @@ fn launch_ticket_now(app: tauri::AppHandle, ticket: crate::job_scheduler::JobTic
             course,
             skill,
             force,
+            thorough,
             digests,
             remote_full,
             model,
@@ -1485,6 +1491,7 @@ fn launch_ticket_now(app: tauri::AppHandle, ticket: crate::job_scheduler::JobTic
             course,
             skill,
             force,
+            thorough,
             digests,
             remote_full,
             model,
@@ -1602,6 +1609,7 @@ fn run_study_job(
     course: String,
     skill: String,
     force: bool,
+    thorough: bool,
     digests: Vec<String>,
     remote_full: bool,
     model: String,
@@ -1629,6 +1637,7 @@ fn run_study_job(
                 &course,
                 &skill,
                 force,
+                thorough,
                 model,
                 &provider,
                 digest_list.as_deref(),
@@ -1661,6 +1670,7 @@ fn run_study_job(
                 &course,
                 &skill,
                 force,
+                thorough,
                 model,
                 &provider,
                 digest_list.as_deref(),
@@ -2329,6 +2339,7 @@ mod tests {
             "Biology",
             "flashcards",
             false,
+            false,
             None,
             "grok",
             None,
@@ -2347,6 +2358,7 @@ mod tests {
             "Biology",
             "flashcards",
             true,
+            false,
             Some("gpt-5.6-sol".into()),
             "codex",
             None,
@@ -2370,6 +2382,7 @@ mod tests {
             "Biology",
             "flashcards",
             false,
+            false,
             Some("  ".into()),
             "grok",
             None,
@@ -2386,6 +2399,7 @@ mod tests {
             "/knowledge",
             "Biology",
             "flashcards",
+            false,
             false,
             Some("grok-4.7".into()),
             "grok",
@@ -2440,6 +2454,7 @@ mod tests {
             "Bio",
             "flashcards",
             false,
+            false,
             None,
             "grok",
             Some(&digests),
@@ -2474,6 +2489,7 @@ mod tests {
             "/knowledge",
             "Bio",
             "concepts",
+            false,
             false,
             None,
             "grok",
@@ -2525,6 +2541,7 @@ mod tests {
             "Bio",
             "quiz",
             true,
+            false,
             None,
             "fake",
             Some(&forms),
@@ -2537,6 +2554,22 @@ mod tests {
     }
 
     #[test]
+    fn generate_args_carry_thorough_for_flashcards_and_quiz_only() {
+        let args = |skill: &str| {
+            generate_sub_args(
+                "/k", "Bio", skill, true, true, None, "claude", None, false, None, None,
+            )
+        };
+        assert!(args("flashcards").contains(&"--thorough".to_string()));
+        assert!(args("quiz").contains(&"--thorough".to_string()));
+        assert!(!args("concepts").contains(&"--thorough".to_string()));
+        let plain = generate_sub_args(
+            "/k", "Bio", "quiz", true, false, None, "claude", None, false, None, None,
+        );
+        assert!(!plain.contains(&"--thorough".to_string()));
+    }
+
+    #[test]
     fn generate_args_include_from_text_file_local() {
         let digests = vec!["Bio/digests/a.md".to_string()];
         let tmp = "/tmp/arbor-from-text-local.txt";
@@ -2544,6 +2577,7 @@ mod tests {
             "/knowledge",
             "Bio",
             "flashcards",
+            false,
             false,
             None,
             "fake",
@@ -3121,6 +3155,7 @@ mod tests {
             "Bio",
             "flashcards",
             false,
+            false,
             Some("m".into()),
             "claude",
             None,
@@ -3133,7 +3168,7 @@ mod tests {
         assert!(args.contains(&"--no-commit".to_string()));
 
         let without = generate_sub_args(
-            "/k", "Bio", "flashcards", false, None, "claude", None, false, None, None,
+            "/k", "Bio", "flashcards", false, false, None, "claude", None, false, None, None,
         );
         assert!(!without.contains(&"--cancel-file".to_string()));
     }

@@ -1,4 +1,4 @@
-import { act, cleanup, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTauriMocks } from "~/test/mock-ipc";
@@ -425,6 +425,87 @@ describe("quiz PR9", { timeout: 20000 }, () => {
     await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
     const call = getMockIpcCalls().find((c) => c.cmd === "start_study_job");
     expect((call?.args as { force?: boolean }).force).toBe(true);
+  });
+
+  const fullRunFixtures = {
+    list_digests: () => [
+      { title: "Membranes", date: "2026-09-12", path: "cell-biology/digests/a.md", unit: null, source_path: null },
+      { title: "Mitochondria", date: "2026-09-15", path: "cell-biology/digests/b.md", unit: null, source_path: null },
+    ],
+    read_provider_usage: () => ({
+      checked_at: new Date().toISOString(),
+      windows: [
+        { id: "five_hour", kind: "session", label: "Session", used_percent: 38 },
+        { id: "seven_day", kind: "weekly", label: "Weekly", used_percent: 12 },
+      ],
+    }),
+  };
+
+  async function openBuildFullQuiz(user: ReturnType<typeof userEvent.setup>) {
+    await renderAppAtRoute("/course/cell-biology/practice/quiz", {
+      ...fullRunFixtures,
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "quiz.json") {
+          return smallQuiz;
+        }
+        return { schema_version: 1, course: "cell-biology", failures: [] };
+      },
+      read_quiz_progress: () => ({}),
+    });
+    await waitForQuizReady();
+    clearMockIpcLog();
+    await user.click(screen.getByRole("button", { name: "Build full quiz…" }));
+    return screen.findByRole("alertdialog", { name: "Build a full quiz for Cell Biology?" });
+  }
+
+  it("build full quiz asks first with the calls, lectures and usage it will spend", async () => {
+    const user = userEvent.setup();
+    const dialog = await openBuildFullQuiz(user);
+    expect(within(dialog).getByTestId("build-full-calls")).toHaveTextContent("At least 3");
+    expect(within(dialog).getByTestId("build-full-lectures")).toHaveTextContent("2, every topic");
+    await waitFor(() =>
+      expect(within(dialog).getByTestId("build-full-usage")).toHaveTextContent("Session limit38% used"),
+    );
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(getMockIpcLog()).not.toContain("start_study_job");
+  });
+
+  it("confirming build full quiz starts a thorough whole-class run", async () => {
+    const user = userEvent.setup();
+    const dialog = await openBuildFullQuiz(user);
+    await user.click(within(dialog).getByRole("button", { name: "Build full quiz" }));
+    await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
+    const call = getMockIpcCalls().find((c) => c.cmd === "start_study_job");
+    expect(call?.args).toMatchObject({
+      course: "cell-biology",
+      skill: "quiz",
+      force: true,
+      thorough: true,
+    });
+    expect(call?.args).not.toHaveProperty("digests");
+  });
+
+  it("the empty state's Full quiz choice generates a thorough run", async () => {
+    const user = userEvent.setup();
+    await renderAppAtRoute("/course/cell-biology/practice/quiz", {
+      ...fullRunFixtures,
+      read_study_json: (payload) => {
+        if (readStudyFile(payload) === "quiz.json") {
+          throw new Error("ENOENT");
+        }
+        return { schema_version: 1, course: readStudyCourse(payload), failures: [] };
+      },
+      read_quiz_progress: () => ({}),
+    });
+    await screen.findByText(/No quiz yet for Cell Biology/, undefined, { timeout: 8000 });
+    const full = screen.getByRole("radio", { name: /Full quiz/ });
+    expect(full).toHaveTextContent("At least 3 AI calls");
+    await user.click(full);
+    clearMockIpcLog();
+    await user.click(screen.getByRole("button", { name: "Generate full quiz" }));
+    await waitFor(() => expect(getMockIpcLog()).toContain("start_study_job"));
+    const call = getMockIpcCalls().find((c) => c.cmd === "start_study_job");
+    expect(call?.args).toMatchObject({ skill: "quiz", force: true, thorough: true });
   });
 
   it("disables generate for viewer libraries", async () => {
