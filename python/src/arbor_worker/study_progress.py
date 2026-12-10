@@ -6,9 +6,10 @@ import sys
 import threading
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from arbor_worker.cache import ensure_gitignored
 from arbor_worker.gitstate import git_user_dirname
@@ -105,6 +106,19 @@ def _source_fields(entry: dict[str, Any]) -> tuple[str | None, str | None]:
     return digest_out, heading_out
 
 
+def _append_history_row(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with open(path, "a+b") as fh:
+        # A torn earlier append (no trailing newline) must not swallow this line.
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() > 0:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = "\n" + line
+        fh.write(line.encode("utf-8"))
+
+
 def _append_history_line(
     root: Path,
     course: str,
@@ -130,16 +144,50 @@ def _append_history_line(
         "heading": heading,
         "write_id": write_id,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with open(path, "a+b") as fh:
-        # A torn earlier append (no trailing newline) must not swallow this line.
-        fh.seek(0, os.SEEK_END)
-        if fh.tell() > 0:
-            fh.seek(-1, os.SEEK_END)
-            if fh.read(1) != b"\n":
-                line = "\n" + line
-        fh.write(line.encode("utf-8"))
+    _append_history_row(path, row)
+
+
+LECTURE_RESET_KIND = "lecture_reset"
+
+
+def reset_lecture_history(
+    root: Path,
+    course: str,
+    digest: str,
+    *,
+    now: datetime | None = None,
+    card_ids: Iterable[str] = (),
+    question_ids: Iterable[str] = (),
+) -> None:
+    """Append `{ts, kind: "lecture_reset", digest}` to this machine's history file.
+
+    Replace uses it to take a lecture's old grades out of the stats without rewriting any
+    history file: history files are one per machine and append-only so that sync never
+    conflicts (RFC D4, Q53). `study_progress_stats` ignores a lecture's grade rows that
+    are older, by `ts`, than its latest reset, whichever machine's file holds them.
+
+    A grade row from before digests were recorded has `digest: null` and would never match
+    the lecture, so the row also lists the ids of the cards and questions the Replace removed
+    (`cards`, `questions`; left out when empty) and the stats hide an older grade of those ids.
+
+    The same lists are the record of what a Replace removed: another user's progress file keeps
+    entries for those ids, and the readers of weak topics, digest stats and recommendations
+    find the lists in every user's history (`_load_replaced_items`) and skip those entries, while
+    an entry for an item that only left the deck in a plain regenerate still counts (C58, C71).
+    """
+    validate_course_name(course)
+    clock = now or parse_utc_now(None)
+    path = history_file_path(root, course, machine_id(root))
+    row: dict[str, Any] = {
+        "ts": _format_history_ts(clock),
+        "kind": LECTURE_RESET_KIND,
+        "digest": digest_key(digest),
+    }
+    for field_name, ids in (("cards", card_ids), ("questions", question_ids)):
+        unique = list(dict.fromkeys(ids))
+        if unique:
+            row[field_name] = unique
+    _append_history_row(path, row)
 
 
 def legacy_v41_progress_path(root: Path, course: str) -> Path:
@@ -342,9 +390,23 @@ def _source_from_artifact(entry: dict[str, Any]) -> dict[str, Any] | None:
     return {"digest": normalize_study_digest(digest), "heading": heading}
 
 
+class _ItemSources(dict):
+    """The source of each card of a deck, or each question of a quiz, by id.
+
+    `replaced` holds the ids a Replace removed from that deck or quiz (`_load_replaced_items`),
+    so `_entry_source` can tell an item a Replace took out from one a plain regenerate left
+    out, wherever the sources come from.
+    """
+
+    replaced: frozenset[str] = frozenset()
+
+
 def _load_artifact_sources(root: Path, course: str) -> tuple[dict[str, dict], dict[str, dict]]:
-    card_sources: dict[str, dict] = {}
-    quiz_sources: dict[str, dict] = {}
+    replaced = _load_replaced_items(root, course)
+    card_sources = _ItemSources()
+    quiz_sources = _ItemSources()
+    card_sources.replaced = replaced.cards
+    quiz_sources.replaced = replaced.questions
     deck_path = root / course / "study" / "flashcards.json"
     if deck_path.is_file():
         try:
@@ -671,6 +733,124 @@ def _load_deck_ids(root: Path, course: str) -> list[str]:
     return ids
 
 
+def _recorded_digest_key(entry: dict[str, Any]) -> str | None:
+    source = entry.get("source")
+    if not isinstance(source, dict):
+        return None
+    digest = source.get("digest")
+    if not isinstance(digest, str) or not digest.strip():
+        return None
+    return digest_key(digest)
+
+
+def remove_lecture_progress(
+    root: Path,
+    course: str,
+    digest: str,
+    *,
+    card_ids: Iterable[str],
+    question_ids: Iterable[str],
+) -> int:
+    """Remove this user's progress for one lecture; returns how many entries went.
+
+    Takes `progress_lock` itself; a caller that already holds it (Replace does, to keep the
+    lock order) calls `remove_lecture_progress_unlocked`.
+    """
+    validate_course_name(course)
+    with progress_lock(root, course):
+        return remove_lecture_progress_unlocked(
+            root, course, digest, card_ids=card_ids, question_ids=question_ids
+        )
+
+
+def _lecture_progress_ids(
+    doc: dict[str, Any], key: str, card_ids: Iterable[str], question_ids: Iterable[str]
+) -> dict[str, list[str]]:
+    """The ids of `doc`'s entries that go with the lecture: those named, and those whose own
+    recorded source is the lecture (a card removed earlier)."""
+    gone = {"cards": set(card_ids), "questions": set(question_ids)}
+    return {
+        section: [
+            entry_id
+            for entry_id, entry in doc[section].items()
+            if entry_id in ids or _recorded_digest_key(entry) == key
+        ]
+        for section, ids in gone.items()
+    }
+
+
+def lecture_removed_ids_unlocked(
+    root: Path,
+    course: str,
+    digest: str,
+    *,
+    card_ids: Iterable[str],
+    question_ids: Iterable[str],
+) -> tuple[list[str], list[str]]:
+    """Every card and question id a Replace of the lecture removes: the ids named, and the ids of
+    this user's progress entries that go with the lecture, which can belong to cards that left
+    the deck earlier. This is what the `lecture_reset` row records (see `reset_lecture_history`),
+    so another user's readers skip their own entries for the same ids. Reads only; the caller
+    holds `progress_lock(root, course)`."""
+    validate_course_name(course)
+    card_ids, question_ids = list(card_ids), list(question_ids)
+    doc = _ensure_document(root, course, write_migration=False)
+    found = _lecture_progress_ids(doc, digest_key(digest), card_ids, question_ids)
+    return (
+        list(dict.fromkeys([*card_ids, *found["cards"]])),
+        list(dict.fromkeys([*question_ids, *found["questions"]])),
+    )
+
+
+def remove_lecture_progress_unlocked(
+    root: Path,
+    course: str,
+    digest: str,
+    *,
+    card_ids: Iterable[str],
+    question_ids: Iterable[str],
+) -> int:
+    """`remove_lecture_progress` for a caller that holds `progress_lock(root, course)`: the
+    lock is a flock on a second descriptor, which blocks forever in the same process.
+
+    An entry goes when its id is one of the lecture's removed cards or questions, or when
+    its own recorded source is the lecture (a card removed earlier). Other users' progress
+    files are never opened: they keep entries for cards that no longer exist, and readers
+    skip the ones a Replace removed (RFC D4, D18). Nothing is written when nothing matches.
+    """
+    validate_course_name(course)
+    doc = _ensure_document(root, course, write_migration=False)
+    found = _lecture_progress_ids(doc, digest_key(digest), card_ids, question_ids)
+    removed = 0
+    for section, entry_ids in found.items():
+        for entry_id in entry_ids:
+            del doc[section][entry_id]
+            removed += 1
+    if removed:
+        _write_atomic(progress_path(root, course), _serialize_document(doc))
+    return removed
+
+
+def assert_progress_readable(root: Path, course: str) -> None:
+    """Raise StudyProgressError when this user's progress can't be read.
+
+    That is the per-user file, or, while there is none, the pre-per-user file at
+    `<class>/study/progress.json`, which the next read moves under the user's folder and
+    then reads: found damaged only after the move, it would leave the move done.
+
+    Reads only: no legacy migration, no lock. A command that is about to change progress
+    calls it first, so a damaged file refuses the command before anything is written.
+    """
+    validate_course_name(course)
+    path = progress_path(root, course)
+    if path.is_file():
+        _read_document(path, course)
+        return
+    legacy = legacy_v41_progress_path(root, course)
+    if legacy.is_file():
+        _read_document(legacy, course)
+
+
 def study_progress_show(root: Path, course: str) -> dict[str, Any]:
     validate_course_name(course)
     return _load_progress_document(root, course)
@@ -853,6 +1033,142 @@ def _history_in_week(ts: datetime, start: datetime, end: datetime) -> bool:
     return start < ts <= end
 
 
+def _history_rows(
+    history_dir: Path, *, only_kind: str | None = None
+) -> list[tuple[datetime, dict[str, Any]]]:
+    """Every readable history row of every machine, with its parsed `ts`; with `only_kind`,
+    only the rows of that kind (a line without the word is not even parsed)."""
+    rows: list[tuple[datetime, dict[str, Any]]] = []
+    for path in sorted(history_dir.glob("*.jsonl")):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if only_kind is not None and only_kind not in text:
+            continue
+        for line in text.splitlines():
+            if not line.strip() or (only_kind is not None and only_kind not in line):
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                continue  # not JSON, or nested too deep to parse (C82)
+            if not isinstance(row, dict) or (only_kind is not None and row.get("kind") != only_kind):
+                continue
+            ts_raw = row.get("ts")
+            if not isinstance(ts_raw, str):
+                continue
+            try:
+                ts = parse_utc_now(ts_raw)
+            except (ValueError, OverflowError):
+                continue  # not a time, or one out of range once made UTC (C82)
+            rows.append((ts, row))
+    return rows
+
+
+_RESET_ID_FIELDS = (("cards", "card"), ("questions", "question"))  # reset-row field -> grade-row kind
+
+
+@dataclass(frozen=True)
+class _LectureResets:
+    """The latest reset of each lecture and of each removed card or question, across every
+    machine's file (Q53)."""
+
+    by_digest: dict[str, datetime]
+    by_id: dict[tuple[str, str], datetime]  # (grade-row kind, id) -> ts
+
+    def hides(self, ts: datetime, row: dict[str, Any]) -> bool:
+        """True when this grade row is older than a reset that covers it: by the lecture it
+        names, or, for an old-format row with no digest, by the id of a card or question
+        the reset removed."""
+        digest = row.get("digest")
+        if isinstance(digest, str) and digest.strip():
+            reset_at = self.by_digest.get(digest_key(digest))
+            if reset_at is not None and ts < reset_at:
+                return True
+        entry_id = row.get("id")
+        if isinstance(entry_id, str) and isinstance(row.get("kind"), str):
+            reset_at = self.by_id.get((row["kind"], entry_id))
+            if reset_at is not None and ts < reset_at:
+                return True
+        return False
+
+
+def _lecture_resets(rows: list[tuple[datetime, dict[str, Any]]]) -> _LectureResets:
+    resets = _LectureResets({}, {})
+    for ts, row in rows:
+        digest = row.get("digest")
+        if row.get("kind") != LECTURE_RESET_KIND or not isinstance(digest, str) or not digest.strip():
+            continue
+        key = digest_key(digest)
+        if key not in resets.by_digest or ts > resets.by_digest[key]:
+            resets.by_digest[key] = ts
+        for field_name, grade_kind in _RESET_ID_FIELDS:
+            ids = row.get(field_name)
+            for entry_id in ids if isinstance(ids, list) else []:
+                if not isinstance(entry_id, str):
+                    continue
+                latest = resets.by_id.get((grade_kind, entry_id))
+                if latest is None or ts > latest:
+                    resets.by_id[(grade_kind, entry_id)] = ts
+    return resets
+
+
+@dataclass(frozen=True)
+class _ReplacedItems:
+    """The ids of the cards and questions a Replace removed from a class whose entries in the
+    reading user's progress still date from before that Replace."""
+
+    cards: frozenset[str] = frozenset()
+    questions: frozenset[str] = frozenset()
+
+
+def _load_replaced_items(root: Path, course: str) -> _ReplacedItems:
+    """The ids a Replace of this class removed, whoever ran it, on whichever machine, that the
+    reading user has not graded since.
+
+    The record is the `cards` and `questions` lists of each `lecture_reset` row (see
+    `reset_lecture_history`). Those rows sit in the history of the user who confirmed the
+    Replace, one file per machine, so this reads every user's history folder of the class:
+    another user's progress file keeps entries for the removed items, and their readers
+    have to find the record too.
+
+    The record expires for an id the reading user graded after the latest reset that names it
+    (C80): a regenerated card can hash to a removed id, and its new grades are ordinary ones,
+    which a later plain regenerate must not hide. Progress entries carry no time, so the
+    reading user's own grade rows (every machine's file) date them.
+    """
+    users_dir = root / ".arbor" / "users"
+    if not users_dir.is_dir():
+        return _ReplacedItems()
+    removed: dict[tuple[str, str], datetime] = {}  # (grade-row kind, id) -> latest reset
+    for user_dir in sorted(users_dir.iterdir()):
+        history_dir = user_dir / course / "history"
+        if not history_dir.is_dir():
+            continue
+        resets = _lecture_resets(_history_rows(history_dir, only_kind=LECTURE_RESET_KIND))
+        for key, ts in resets.by_id.items():
+            if key not in removed or ts > removed[key]:
+                removed[key] = ts
+    if not removed:
+        return _ReplacedItems()
+    own_history = users_dir / git_user_dirname(root) / course / "history"
+    graded: dict[tuple[str, str], datetime] = {}  # (kind, id) -> latest grade by this user
+    if own_history.is_dir():
+        for ts, row in _history_rows(own_history):
+            kind, entry_id = row.get("kind"), row.get("id")
+            if isinstance(kind, str) and isinstance(entry_id, str) and (kind, entry_id) in removed:
+                if (kind, entry_id) not in graded or ts > graded[(kind, entry_id)]:
+                    graded[(kind, entry_id)] = ts
+    still_removed = {
+        key for key, reset_at in removed.items() if not (key in graded and graded[key] > reset_at)
+    }
+    return _ReplacedItems(
+        frozenset(i for kind, i in still_removed if kind == "card"),
+        frozenset(i for kind, i in still_removed if kind == "question"),
+    )
+
+
 def study_progress_stats(
     root: Path,
     course: str,
@@ -870,47 +1186,31 @@ def study_progress_stats(
     )
     if not history_dir.is_dir():
         return out
-    for path in sorted(history_dir.glob("*.jsonl")):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+    rows = _history_rows(history_dir)
+    resets = _lecture_resets(rows)
+    for ts, row in rows:
+        kind = row.get("kind")
+        result = row.get("result")
+        if not isinstance(kind, str) or not isinstance(result, str):
             continue
-        for line in text.splitlines():
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            ts_raw = row.get("ts")
-            if not isinstance(ts_raw, str):
-                continue
-            try:
-                ts = parse_utc_now(ts_raw)
-            except ValueError:
-                continue
-            kind = row.get("kind")
-            result = row.get("result")
-            if not isinstance(kind, str) or not isinstance(result, str):
-                continue
-            if _history_in_week(ts, this_start, clock):
-                week_key = "this_week"
-            elif _history_in_week(ts, last_start, last_end):
-                week_key = "last_week"
-            else:
-                continue
-            if kind == "question":
-                bucket = out["quiz"][week_key]
-                bucket["total"] += 1
-                if result == "correct":
-                    bucket["correct"] += 1
-            elif kind == "card":
-                bucket = out["cards"][week_key]
-                bucket["total"] += 1
-                if result == "mastered":
-                    bucket["correct"] += 1
+        if resets.hides(ts, row):
+            continue  # graded before the lecture was replaced
+        if _history_in_week(ts, this_start, clock):
+            week_key = "this_week"
+        elif _history_in_week(ts, last_start, last_end):
+            week_key = "last_week"
+        else:
+            continue
+        if kind == "question":
+            bucket = out["quiz"][week_key]
+            bucket["total"] += 1
+            if result == "correct":
+                bucket["correct"] += 1
+        elif kind == "card":
+            bucket = out["cards"][week_key]
+            bucket["total"] += 1
+            if result == "mastered":
+                bucket["correct"] += 1
     return out
 
 
@@ -934,6 +1234,21 @@ def _entry_source(
     artifact_sources: dict[str, dict],
     entry_id: str,
 ) -> dict[str, Any] | None:
+    """Where a progress entry's card or question comes from: the source recorded in the entry,
+    else the one in the deck or quiz.
+
+    None when a Replace removed the item (its id is in `artifact_sources.replaced`, read from the
+    `lecture_reset` rows, see `_load_replaced_items`) and the deck or quiz does not have it now.
+    Replace removes only the
+    confirming user's progress, so another user's file keeps entries for the removed cards and
+    questions, and every reader that goes through here skips them (RFC D4, D18). An item that
+    is merely gone from the deck, because a plain regenerate gave the lecture new ids, is not
+    skipped: its entry counts through its recorded source, as before Replace existed. An id that
+    is in the deck again (a regenerated card can hash to the same id) is read through the deck.
+    """
+    replaced = getattr(artifact_sources, "replaced", frozenset())
+    if entry_id in replaced and entry_id not in artifact_sources:
+        return None
     source = entry.get("source")
     if isinstance(source, dict) and source.get("digest"):
         return {

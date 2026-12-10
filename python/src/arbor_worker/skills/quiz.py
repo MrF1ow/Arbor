@@ -194,6 +194,20 @@ def merge_full_run_pack(
     return fresh.model_copy(update={"questions": merged}), new_origins, added
 
 
+def remove_lecture_questions(
+    pack: QuizPack, course: str, digest_key: str
+) -> tuple[QuizPack | None, list[str]]:
+    """The quiz without the questions whose source is the lecture `digest_key`, and the
+    removed ids. The pack is None when no question is left, as for a deck."""
+    kept = [q for q in pack.questions if digest_file_rel(course, q.source.digest) != digest_key]
+    removed = [q.id for q in pack.questions if digest_file_rel(course, q.source.digest) == digest_key]
+    if not removed:
+        return pack, []
+    if not kept:
+        return None, removed
+    return pack.model_copy(update={"questions": kept}), removed
+
+
 def merge_packs(packs: list[QuizPack]) -> QuizPack:
     first = packs[0]
     seen: set[str] = set()

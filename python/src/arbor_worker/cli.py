@@ -336,6 +336,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Change only the title; leave the source file's name alone.",
     )
 
+    rl = sub.add_parser(
+        "replace-lecture",
+        help="Reset a lecture for a rebuild: remove its cards, questions and progress, and flag it.",
+    )
+    rl.add_argument("--root", required=True, help="Path to the Knowledge root.")
+    rl.add_argument("--course", required=True, help="Course directory name.")
+    rl.add_argument("--digest", required=True, help="digests/x.md or Course/digests/x.md.")
+    rl.add_argument("--now", default=None, help="UTC instant (ISO-8601) for the history reset row.")
+
     ci = sub.add_parser(
         "classify-import",
         help="Check picked files against the class's sources by name and content, as JSON.",
@@ -479,6 +488,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "rename-lecture":
         from arbor_worker.commands import cmd_rename_lecture
         return cmd_rename_lecture(args)
+    if args.command == "replace-lecture":
+        from arbor_worker.commands import cmd_replace_lecture
+        return cmd_replace_lecture(args)
     if args.command == "classify-import":
         from arbor_worker.commands import cmd_classify_import
         return cmd_classify_import(args)

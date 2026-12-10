@@ -36,6 +36,7 @@ def test_subcommands_registered():
         "plan-update",
         "generate",
         "classify-import",
+        "replace-lecture",
     }.issubset(choices)
     assert "embed" not in choices
     assert "embed-search" not in choices
@@ -749,3 +750,55 @@ def test_classify_import_reports_a_malformed_manifest_in_one_line(tmp_path):
     assert (code, out) == (1, "")
     assert "Traceback" not in err and len(err.strip().splitlines()) == 1
     assert "Bio/arbor-course.json" in err and "fingerprint_kind" in err
+
+
+def test_replace_lecture_prints_one_json_line_with_what_it_removed(tmp_path):
+    from tests.test_study_progress import REPLACE_A, replace_library
+
+    lib = replace_library(tmp_path)
+
+    code, out, err = run(
+        ["replace-lecture", "--root", str(lib.root), "--course", "Bio", "--digest", REPLACE_A]
+    )
+
+    assert code == 0, err
+    assert err == ""
+    assert out.endswith("\n") and out.count("\n") == 1
+    assert _json.loads(out) == {
+        "digest_file": REPLACE_A,
+        "removed": {"cards": 2, "questions": 1, "nodes": 1, "progress": 3},
+    }
+
+
+def test_replace_lecture_reports_a_refusal_as_one_line_on_stderr_and_exit_1(tmp_path):
+    from tests.test_study_progress import REPLACE_A, replace_library, tree_snapshot
+
+    lib = replace_library(tmp_path)
+    (lib.root / "Bio" / "notes.pdf").unlink()
+    tree = tree_snapshot(lib.root)
+
+    code, out, err = run(
+        ["replace-lecture", "--root", str(lib.root), "--course", "Bio", "--digest", REPLACE_A]
+    )
+
+    assert (code, out) == (1, "")
+    assert err == "The lecture's source file isn't in the library. Import the new file before replacing the lecture.\n"
+    assert tree_snapshot(lib.root) == tree
+
+
+def test_replace_lecture_needs_its_three_arguments(tmp_path):
+    code, out, err = run(["replace-lecture", "--root", str(tmp_path), "--course", "Bio"])
+
+    assert (code, out) == (2, "")
+    assert "--digest" in err
+
+
+def test_replace_lecture_refuses_a_missing_library_folder(tmp_path):
+    code, out, err = run(
+        ["replace-lecture", "--root", str(tmp_path / "nope"), "--course", "Bio",
+         "--digest", "digests/2026-01-01-0900.md"]
+    )
+
+    assert (code, out) == (1, "")
+    assert err == "Lecture not found: Bio/digests/2026-01-01-0900.md\n"
+    assert not (tmp_path / "nope").exists()

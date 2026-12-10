@@ -548,6 +548,22 @@ def merge_full_run_deck(
     return fresh.model_copy(update={"cards": merged_cards}), new_origins, added
 
 
+def remove_lecture_cards(
+    deck: FlashcardDeck, course: str, digest_key: str
+) -> tuple[FlashcardDeck | None, list[str]]:
+    """The deck without the cards whose source is the lecture `digest_key` (`digests/x.md`),
+    and the removed ids. The deck is None when no card is left: the schema refuses an empty
+    one, so the caller deletes the file. A deck with nothing to remove comes back as it was.
+    """
+    kept = [c for c in deck.cards if digest_file_rel(course, c.source.digest) != digest_key]
+    removed = [c.id for c in deck.cards if digest_file_rel(course, c.source.digest) == digest_key]
+    if not removed:
+        return deck, []
+    if not kept:
+        return None, removed
+    return deck.model_copy(update={"cards": kept}), removed
+
+
 def merge_decks(decks: list[FlashcardDeck]) -> FlashcardDeck:
     first = decks[0]
     seen: set[str] = set()

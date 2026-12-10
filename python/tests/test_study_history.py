@@ -657,3 +657,363 @@ def test_history_with_invalid_utf8_does_not_block_grades(git_repo: Path) -> None
     study_progress_grade(git_repo, "Biology", "fc_utf", "wrong", now=CLOCK, write_id="u2")
     stats = study_progress_stats(git_repo, "Biology", now=CLOCK)
     assert stats["cards"]["this_week"]["total"] == 2
+
+
+# --- Replace: a lecture_reset row hides earlier grades (RFC D4, Q53) -----------------------
+
+RESET_NOW = parse_utc_now("2026-11-10T12:00:00Z")
+
+
+def _other_machine_history(root: Path, course: str, rows: list[dict]) -> Path:
+    """Another machine's append-only history file, as a sync would have brought it."""
+    path = history_file_path(root, course, "11111111-2222-4333-8444-555555555555")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows), encoding="utf-8"
+    )
+    return path
+
+
+def _grade_row(
+    ts: str,
+    digest: str | None,
+    *,
+    kind: str = "card",
+    result: str = "mastered",
+    entry_id: str | None = None,
+) -> dict:
+    return {
+        "ts": ts,
+        "kind": kind,
+        "id": entry_id or ("fc_x" if kind == "card" else "q_x"),
+        "result": result,
+        "digest": digest,
+        "heading": None,
+        "write_id": None,
+    }
+
+
+def _stats(root: Path, course: str = "Bio") -> dict:
+    from arbor_worker.study_progress import study_progress_stats
+
+    return study_progress_stats(root, course, now=RESET_NOW)
+
+
+def test_reset_appends_one_row_to_this_machines_history_file(git_repo: Path) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(hours=1))
+
+    assert _history_lines(git_repo, "Bio") == [
+        {"ts": "2026-11-10T11:00:00Z", "kind": "lecture_reset", "digest": "digests/a.md"}
+    ]
+
+
+def test_reset_hides_the_lectures_earlier_grades_but_not_other_lectures(git_repo: Path) -> None:
+    from arbor_worker.study_progress import (
+        reset_lecture_history,
+        study_progress_quiz,
+    )
+
+    two_days = RESET_NOW - timedelta(days=2)
+    study_progress_grade(git_repo, "Bio", "fc_a", "mastered", now=two_days, digest="digests/a.md")
+    study_progress_quiz(git_repo, "Bio", "q_a", "correct", now=two_days, digest="digests/a.md")
+    study_progress_grade(git_repo, "Bio", "fc_b", "mastered", now=two_days, digest="digests/b.md")
+    assert _stats(git_repo)["cards"]["this_week"] == {"correct": 2, "total": 2}
+
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(days=1))
+
+    stats = _stats(git_repo)
+    assert stats["cards"]["this_week"] == {"correct": 1, "total": 1}
+    assert stats["quiz"]["this_week"] == {"correct": 0, "total": 0}
+
+
+def test_a_grade_made_after_the_reset_counts(git_repo: Path) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    study_progress_grade(
+        git_repo, "Bio", "fc_a", "mastered", now=RESET_NOW - timedelta(days=2), digest="digests/a.md"
+    )
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(days=1))
+    study_progress_grade(
+        git_repo, "Bio", "fc_new", "wrong", now=RESET_NOW - timedelta(hours=1), digest="digests/a.md"
+    )
+
+    assert _stats(git_repo)["cards"]["this_week"] == {"correct": 0, "total": 1}
+
+
+def test_reset_hides_rows_in_another_machines_file_and_leaves_that_file_byte_identical(
+    git_repo: Path,
+) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    theirs = _other_machine_history(
+        git_repo,
+        "Bio",
+        [
+            _grade_row("2026-11-08T09:00:00Z", "digests/a.md"),
+            _grade_row("2026-11-08T09:01:00Z", "digests/a.md", kind="question", result="correct"),
+            _grade_row("2026-11-08T09:02:00Z", "digests/b.md"),
+        ],
+    )
+    before = theirs.read_bytes()
+    assert _stats(git_repo)["cards"]["this_week"]["total"] == 2
+
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(days=1))
+
+    assert theirs.read_bytes() == before
+    stats = _stats(git_repo)
+    assert stats["cards"]["this_week"] == {"correct": 1, "total": 1}
+    assert stats["quiz"]["this_week"] == {"correct": 0, "total": 0}
+
+
+def test_a_row_counts_as_older_by_its_ts_not_by_which_file_holds_it(git_repo: Path) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    _other_machine_history(
+        git_repo,
+        "Bio",
+        [
+            _grade_row("2026-11-08T09:00:00Z", "digests/a.md"),  # before the reset: hidden
+            _grade_row("2026-11-09T18:00:00Z", "digests/a.md", result="wrong"),  # after: counts
+        ],
+    )
+
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=parse_utc_now("2026-11-09T12:00:00Z"))
+
+    assert _stats(git_repo)["cards"]["this_week"] == {"correct": 0, "total": 1}
+
+
+def test_only_the_latest_reset_of_a_lecture_decides(git_repo: Path) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    study_progress_grade(
+        git_repo, "Bio", "fc_a", "mastered", now=RESET_NOW - timedelta(days=3), digest="digests/a.md"
+    )
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(days=2))
+    study_progress_grade(
+        git_repo, "Bio", "fc_a2", "mastered", now=RESET_NOW - timedelta(days=1), digest="digests/a.md"
+    )
+    assert _stats(git_repo)["cards"]["this_week"]["total"] == 1
+
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(hours=1))
+
+    assert _stats(git_repo)["cards"]["this_week"]["total"] == 0
+
+
+def test_reset_matches_the_lecture_in_every_spelling_of_its_digest(git_repo: Path) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    _other_machine_history(
+        git_repo,
+        "Bio",
+        [
+            _grade_row("2026-11-08T09:00:00Z", "Bio/digests/a.md"),
+            _grade_row("2026-11-08T09:01:00Z", "a.md"),
+            _grade_row("2026-11-08T09:02:00Z", None),  # no digest: no lecture to reset
+        ],
+    )
+
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(days=1))
+
+    assert _stats(git_repo)["cards"]["this_week"]["total"] == 1
+
+
+def test_a_reset_row_is_not_counted_as_a_grade(git_repo: Path) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    reset_lecture_history(git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(hours=1))
+
+    stats = _stats(git_repo)
+    assert stats["cards"]["this_week"] == {"correct": 0, "total": 0}
+    assert stats["quiz"]["this_week"] == {"correct": 0, "total": 0}
+
+
+def test_replace_lecture_appends_a_reset_row_and_the_stats_stop_counting_its_earlier_grades(
+    tmp_path: Path,
+) -> None:
+    """The command end to end: a reset row in this machine's file, another machine's file
+    byte-identical, and the stats of the week no longer counting the lecture's grades."""
+    from tests.test_study_progress import (
+        OTHER_MACHINE,
+        REPLACE_A,
+        replace_library,
+    )
+
+    lib = replace_library(tmp_path)
+    theirs = history_file_path(lib.root, "Bio", OTHER_MACHINE)
+    theirs_before = theirs.read_bytes()
+
+    def stats() -> dict:
+        code, out, err = _run_cli(
+            ["study-progress", "--root", str(lib.root), "--course", "Bio", "stats", "--now",
+             "2026-11-05T12:00:00Z"]
+        )
+        assert code == 0, err
+        return json.loads(out.strip())
+
+    before = stats()
+    assert before["cards"]["this_week"] == {"correct": 3, "total": 4}  # fc_a1 twice, fc_a2, fc_b1
+    assert before["quiz"]["this_week"] == {"correct": 1, "total": 2}  # q_a1, q_b1
+
+    code, _, err = _run_cli(
+        ["replace-lecture", "--root", str(lib.root), "--course", "Bio", "--digest", REPLACE_A,
+         "--now", "2026-11-03T12:00:00Z"]
+    )
+    assert code == 0, err
+
+    assert _history_lines(lib.root, "Bio")[-1] == {
+        "ts": "2026-11-03T12:00:00Z", "kind": "lecture_reset", "digest": REPLACE_A,
+        "cards": ["fc_a1", "fc_a2"], "questions": ["q_a1"],  # for grades that carry no digest
+    }
+    assert theirs.read_bytes() == theirs_before
+    after = stats()
+    assert after["cards"]["this_week"] == {"correct": 1, "total": 1}  # only fc_b1 is left
+    assert after["quiz"]["this_week"] == {"correct": 0, "total": 1}  # only q_b1
+    study_progress_grade(
+        lib.root, "Bio", "fc_new", "mastered", now=parse_utc_now("2026-11-04T09:00:00Z"), digest=REPLACE_A
+    )
+    assert stats()["cards"]["this_week"] == {"correct": 2, "total": 2}
+
+
+# --- A grade with no digest (an old-format row) is hidden by its id ------------------------
+
+
+def test_a_reset_row_records_the_ids_of_the_cards_and_questions_it_removed(git_repo: Path) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    reset_lecture_history(
+        git_repo,
+        "Bio",
+        "digests/a.md",
+        now=RESET_NOW - timedelta(hours=1),
+        card_ids=["fc_a1", "fc_a2"],
+        question_ids=["q_a1"],
+    )
+
+    assert _history_lines(git_repo, "Bio") == [
+        {
+            "ts": "2026-11-10T11:00:00Z",
+            "kind": "lecture_reset",
+            "digest": "digests/a.md",
+            "cards": ["fc_a1", "fc_a2"],
+            "questions": ["q_a1"],
+        }
+    ]
+
+
+def test_reset_hides_an_older_grade_with_no_digest_when_its_id_was_a_removed_card_or_question(
+    git_repo: Path,
+) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    _other_machine_history(
+        git_repo,
+        "Bio",
+        [
+            _grade_row("2026-11-08T09:00:00Z", None, entry_id="fc_gone"),
+            _grade_row("2026-11-08T09:01:00Z", None, kind="question", result="correct", entry_id="q_gone"),
+            _grade_row("2026-11-08T09:02:00Z", None, entry_id="fc_kept"),
+            _grade_row("2026-11-08T09:03:00Z", None, kind="question", result="correct", entry_id="q_kept"),
+        ],
+    )
+    assert _stats(git_repo)["cards"]["this_week"] == {"correct": 2, "total": 2}
+
+    reset_lecture_history(
+        git_repo,
+        "Bio",
+        "digests/a.md",
+        now=RESET_NOW - timedelta(days=1),
+        card_ids=["fc_gone"],
+        question_ids=["q_gone"],
+    )
+
+    stats = _stats(git_repo)
+    assert stats["cards"]["this_week"] == {"correct": 1, "total": 1}  # fc_kept
+    assert stats["quiz"]["this_week"] == {"correct": 1, "total": 1}  # q_kept
+
+
+def test_a_card_id_is_not_taken_for_a_question_id(git_repo: Path) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    _other_machine_history(
+        git_repo,
+        "Bio",
+        [
+            _grade_row("2026-11-08T09:00:00Z", None, entry_id="same"),
+            _grade_row("2026-11-08T09:01:00Z", None, kind="question", result="correct", entry_id="same"),
+        ],
+    )
+
+    reset_lecture_history(
+        git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(days=1), card_ids=["same"]
+    )
+
+    stats = _stats(git_repo)
+    assert stats["cards"]["this_week"]["total"] == 0
+    assert stats["quiz"]["this_week"] == {"correct": 1, "total": 1}
+
+
+def test_a_grade_with_no_digest_made_after_the_reset_counts_even_when_its_id_was_removed(
+    git_repo: Path,
+) -> None:
+    from arbor_worker.study_progress import reset_lecture_history
+
+    _other_machine_history(
+        git_repo,
+        "Bio",
+        [
+            _grade_row("2026-11-08T09:00:00Z", None, entry_id="fc_gone"),
+            _grade_row("2026-11-09T18:00:00Z", None, entry_id="fc_gone"),  # the card came back
+        ],
+    )
+
+    reset_lecture_history(
+        git_repo, "Bio", "digests/a.md", now=RESET_NOW - timedelta(days=1), card_ids=["fc_gone"]
+    )
+
+    assert _stats(git_repo)["cards"]["this_week"] == {"correct": 1, "total": 1}
+
+
+def test_replace_lecture_hides_the_old_format_grades_of_the_cards_and_questions_it_removed(
+    tmp_path: Path,
+) -> None:
+    from tests.test_study_progress import REPLACE_A, replace_library
+
+    lib = replace_library(tmp_path)
+    old_format = history_file_path(lib.root, "Bio", "33333333-4444-4555-8666-777777777777")
+    old_format.write_text(
+        "".join(
+            json.dumps(row, separators=(",", ":")) + "\n"
+            for row in (
+                _grade_row("2026-11-02T08:00:00Z", None, entry_id="fc_a1"),
+                _grade_row("2026-11-02T08:01:00Z", None, kind="question", result="correct", entry_id="q_a1"),
+                _grade_row("2026-11-02T08:02:00Z", None, entry_id="fc_unrelated"),
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    def stats() -> dict:
+        code, out, err = _run_cli(
+            ["study-progress", "--root", str(lib.root), "--course", "Bio", "stats", "--now",
+             "2026-11-05T12:00:00Z"]
+        )
+        assert code == 0, err
+        return json.loads(out.strip())
+
+    assert stats()["cards"]["this_week"] == {"correct": 5, "total": 6}  # the fixture's 4 (3 correct) + fc_a1 + fc_unrelated
+    assert stats()["quiz"]["this_week"] == {"correct": 2, "total": 3}  # the fixture's 2 + q_a1
+
+    code, _, err = _run_cli(
+        ["replace-lecture", "--root", str(lib.root), "--course", "Bio", "--digest", REPLACE_A,
+         "--now", "2026-11-03T12:00:00Z"]
+    )
+    assert code == 0, err
+
+    reset = _history_lines(lib.root, "Bio")[-1]
+    assert (reset["kind"], sorted(reset["cards"]), reset["questions"]) == (
+        "lecture_reset", ["fc_a1", "fc_a2"], ["q_a1"],
+    )
+    assert stats()["cards"]["this_week"] == {"correct": 2, "total": 2}  # fc_b1 and fc_unrelated
+    assert stats()["quiz"]["this_week"] == {"correct": 0, "total": 1}  # q_b1
