@@ -42,6 +42,7 @@ from arbor_worker.skills.flashcards import (
     merge_full_run_deck,
     parse_generate_digests_csv,
     study_artifact_lock,
+    synthesis_digests_to_keep,
     thorough_prompts,
     write_study_artifact_json,
     write_study_origins,
@@ -875,8 +876,9 @@ def cmd_generate(args) -> int:
     # After a failed pass of a thorough run: the lectures with no finished pass keep what
     # they had, and the manifest is left alone because the artifact is not a full run.
     unfinished_digests: set[str] | None = None
-    # A failure before any synthesis pass finished leaves the old synthesis items alone.
-    keep_synthesis = False
+    # After a failed pass: the old synthesis items of lectures that no finished synthesis
+    # window replaces stay.
+    keep_synthesis_digests: set[str] = set()
     synthesis_ids: set[str] = set()
     if thorough:
         lecture_pass_ids = {
@@ -892,7 +894,9 @@ def cmd_generate(args) -> int:
     if partial_failure is not None:
         finished = min(len(artifacts), len(lecture_texts))
         unfinished_digests = {rel for rel, _text in lecture_texts[finished:]}
-        keep_synthesis = len(artifacts) <= len(lecture_texts)
+        keep_synthesis_digests = synthesis_digests_to_keep(
+            lecture_texts, max(0, len(artifacts) - len(lecture_texts))
+        )
     write_before: dict[Path, bytes | None] = {}
     try:
         with study_artifact_lock(root, args.course):
@@ -925,7 +929,7 @@ def cmd_generate(args) -> int:
                         preserve_digests=unfinished_digests,
                         lecture_hashes=lecture_hashes,
                         synthesis_ids=synthesis_ids,
-                        keep_synthesis=keep_synthesis,
+                        keep_synthesis_digests=keep_synthesis_digests,
                     )
             elif isinstance(skill, QuizSkill):
                 origins = _load_origins_for_run(
@@ -956,7 +960,7 @@ def cmd_generate(args) -> int:
                         preserve_digests=unfinished_digests,
                         lecture_hashes=lecture_hashes,
                         synthesis_ids=synthesis_ids,
-                        keep_synthesis=keep_synthesis,
+                        keep_synthesis_digests=keep_synthesis_digests,
                     )
             study_dir.mkdir(parents=True, exist_ok=True)
             if isinstance(skill, (FlashcardsSkill, QuizSkill)):

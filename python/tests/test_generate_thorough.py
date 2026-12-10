@@ -296,7 +296,9 @@ def test_thorough_run_keeps_scoped_items_and_adds_that_lectures_thorough_items(
     )
     assert _ids(root, skill)["Scoped intro?"] == scoped_id
     origins = json.loads((root / "Bio" / "study" / "origins.json").read_text())["items"]
-    assert origins[scoped_id] == "full"
+    # An adopted scoped item is marked like the run's own items for its lecture, so a
+    # later plain refresh keeps it while the lecture is unchanged.
+    assert origins[scoped_id].startswith("thorough:")
     assert set(origins) == set(_ids(root, skill).values())
 
 
@@ -559,3 +561,155 @@ def test_thorough_run_that_completes_its_synthesis_pass_replaces_the_old_synthes
 
     assert code == 0, events
     assert sorted(_texts(root, skill)) == ["New intro?", "New syn?", "New unit2?"]
+
+
+# ---- a scoped item a thorough run adopts survives later plain refreshes ----
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_scoped_item_adopted_by_build_full_survives_a_plain_refresh_with_its_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = build_ui_overhaul_root(tmp_path).root
+    code, events = _run_with(
+        root, skill, _Routed(lambda p: _items(skill, [("Scoped intro?", INTRO)])),
+        "--digests", "Bio/digests/intro.md", "--force", monkeypatch=monkeypatch,
+    )
+    assert code == 0, events
+    scoped_id = _ids(root, skill)["Scoped intro?"]
+
+    def route(prompt: str) -> str:
+        which = _which_pass(prompt)
+        if which == "intro":
+            # The intro pass repeats the scoped front, so the scoped item is the one kept.
+            return _items(skill, [("Full intro 0?", INTRO), ("Scoped intro?", INTRO)])
+        if which == "unit2":
+            return _items(skill, [("Full unit2 0?", UNIT_2)])
+        return _items(skill, [("Syn?", INTRO)])
+
+    code, events = _run_with(
+        root, skill, _Routed(route), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+    assert code == 0, events
+    assert _ids(root, skill)["Scoped intro?"] == scoped_id
+
+    code, events, _provider = _quick_refresh(root, skill, monkeypatch, "--force")
+
+    assert code == 0, events
+    assert _ids(root, skill)["Scoped intro?"] == scoped_id
+    # The build-full items of unchanged lectures stay; only the lecture the run never
+    # covered (unit-3) takes the quick refresh's item.
+    assert sorted(_texts(root, skill)) == [
+        "Full intro 0?", "Full unit2 0?", "Quick unit3?", "Scoped intro?", "Syn?",
+    ]
+
+    # ...and the next plain refresh still keeps it.
+    code, events, _provider = _quick_refresh(root, skill, monkeypatch, "--force")
+    assert code == 0, events
+    assert _ids(root, skill)["Scoped intro?"] == scoped_id
+
+
+# ---- chained synthesis windows: only a finished window replaces the old items it covers ----
+
+_CHAIN_DIGESTS = {"intro": INTRO, "unit2": UNIT_2, "unit3": UNIT_3}
+
+
+def _chain_root(tmp_path: Path) -> Path:
+    """Three lectures of 60k characters: windows [intro, unit-2] and [unit-2, unit-3]."""
+    root = build_ui_overhaul_root(tmp_path).root
+    big = "x " * 30_000
+    digests = root / "Bio" / "digests"
+    (digests / "intro.md").write_text("# Intro\n\n" + big)
+    (digests / "unit-2.md").write_text("# Unit 2\n\n" + big)
+    (digests / "unit-3.md").write_text("# Unit 3\n\n" + big)
+    return root
+
+
+def _chain_lecture(prompt: str) -> str | None:
+    for name, rel in _CHAIN_DIGESTS.items():
+        if f"Cite every item to {rel}." in prompt:
+            return name
+    return None
+
+
+def _chain_route(skill: str, prefix: str, synthesis_windows: list[object]):
+    """Lecture passes answer ``<prefix> <lecture>?``; the nth synthesis call replays
+    ``synthesis_windows[n]``: a list of (front, digest) pairs, or an exception to raise."""
+    calls = {"n": 0}
+
+    def route(prompt: str) -> str:
+        name = _chain_lecture(prompt)
+        if name is not None:
+            return _items(skill, [(f"{prefix} {name}?", _CHAIN_DIGESTS[name])])
+        reply = synthesis_windows[calls["n"]]
+        calls["n"] += 1
+        if isinstance(reply, Exception):
+            raise reply
+        return _items(skill, reply)
+
+    return route, calls
+
+
+def _build_chained_full(root: Path, skill: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    route, calls = _chain_route(
+        skill,
+        "Full",
+        [
+            [("Old syn A?", INTRO), ("Old syn C?", UNIT_2)],
+            [("Old syn B?", UNIT_3)],
+        ],
+    )
+    code, events = _run_with(
+        root, skill, _Routed(route), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+    assert code == 0, events
+    assert calls["n"] == 2
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_failed_second_synthesis_window_keeps_the_old_synthesis_items_it_would_have_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = _chain_root(tmp_path)
+    _build_chained_full(root, skill, monkeypatch)
+    old_ids = _ids(root, skill)
+
+    route, _calls = _chain_route(
+        skill,
+        "New",
+        [[("New syn A?", INTRO)], ProviderError("usage limit reached")],
+    )
+    code, events = _run_with(
+        root, skill, _Routed(route), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 1
+    assert "4 of 5 passes completed" in _failure(events)
+    # Only intro is covered by the finished window alone: its old synthesis item is replaced.
+    # unit-3 is only in the failed window and unit-2 is also in it: those old items stay.
+    assert sorted(_texts(root, skill)) == [
+        "New intro?", "New syn A?", "New unit2?", "New unit3?",
+        "Old syn B?", "Old syn C?",
+    ]
+    assert _ids(root, skill)["Old syn B?"] == old_ids["Old syn B?"]
+    assert _ids(root, skill)["Old syn C?"] == old_ids["Old syn C?"]
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_thorough_run_that_completes_every_chained_synthesis_window_replaces_all_old_synthesis_items(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    root = _chain_root(tmp_path)
+    _build_chained_full(root, skill, monkeypatch)
+
+    route, _calls = _chain_route(
+        skill, "New", [[("New syn A?", INTRO)], [("New syn B?", UNIT_3)]]
+    )
+    code, events = _run_with(
+        root, skill, _Routed(route), "--thorough", "--force", monkeypatch=monkeypatch
+    )
+
+    assert code == 0, events
+    assert sorted(_texts(root, skill)) == [
+        "New intro?", "New syn A?", "New syn B?", "New unit2?", "New unit3?",
+    ]
