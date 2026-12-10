@@ -1,9 +1,12 @@
 import dataclasses
 import io
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from arbor_worker.alignment import PageRange
 from arbor_worker.course_manifest import CourseManifest, DigestRecord, SourceFingerprintState
@@ -1357,3 +1360,623 @@ def test_regenerated_digest_keeps_a_renamed_lecture_title(git_repo: Path, make_p
     text = digest.read_text()
     assert "# Cell membranes\n" in text
     assert "freshly regenerated" in text
+
+
+# --- P2: a .docx / text .pptx range is digested from its own text only ---
+
+from docx_helpers import make_docx
+
+_PARAS = [f"Paragraph number {n} talks about topic {n}." for n in range(1, 6)]
+_SLIDES = [
+    f"Slide {n} covers subject {n} in enough detail to count as real text. " * 3
+    for n in range(1, 5)
+]
+
+
+def _source_text(prompt: str) -> str:
+    return prompt.split("-----BEGIN SOURCE TEXT-----")[1].split("-----END SOURCE TEXT-----")[0]
+
+
+def _no_slide_rendering(monkeypatch) -> None:
+    def refuse(*args, **kwargs):
+        raise AssertionError("a text-rich range must not render slide images")
+
+    monkeypatch.setattr("arbor_worker.prepare.pptx.convert_pptx_to_pdf", refuse)
+
+
+def _render_slides_as_pages(monkeypatch, make_pdf, pages: int) -> list[Path]:
+    """Stand in for LibreOffice: every conversion writes a `pages`-page PDF."""
+    converted: list[Path] = []
+
+    def convert(source: Path, out_dir: Path, **kwargs) -> Path:
+        converted.append(source)
+        return make_pdf(out_dir / (source.stem + ".pdf"), pages=pages)
+
+    monkeypatch.setattr("arbor_worker.prepare.pptx.convert_pptx_to_pdf", convert)
+    return converted
+
+
+def _run_range(git_repo: Path, name: str, page_range: PageRange | None):
+    prov = PromptMarkedFake(GOOD_MD)
+    res = run_update(
+        git_repo,
+        "m",
+        prov,
+        EventEmitter(io.StringIO()),
+        _settings(),
+        selections={f"Biology/{name}": [page_range] if page_range else None},
+    )
+    assert res.processed == 1, res.outcomes
+    return next(c for c in prov.calls if "BEGIN SOURCE TEXT" in c.prompt)
+
+
+def test_docx_range_4_5_prompts_with_paragraphs_4_and_5_only(git_repo: Path):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_docx(course / "notes.docx", _PARAS)
+
+    call = _run_range(git_repo, "notes.docx", PageRange(4, 5))
+
+    assert _source_text(call.prompt).strip() == "\n\n".join(_PARAS[3:5])
+    assert "arbor-pages:4-5" in call.prompt
+    record = _manifest(course)["records"][0]
+    assert (record["start_page"], record["end_page"]) == (4, 5)
+
+
+def test_pptx_range_2_3_prompts_with_slides_2_and_3_text_only(
+    git_repo: Path, make_pptx, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", _SLIDES)
+    _no_slide_rendering(monkeypatch)
+
+    call = _run_range(git_repo, "deck.pptx", PageRange(2, 3))
+
+    text = _source_text(call.prompt)
+    assert "Slide 2 covers" in text and "Slide 3 covers" in text
+    assert "Slide 1 covers" not in text and "Slide 4 covers" not in text
+    assert not call.image_paths
+    assert "arbor-pages:2-3" in call.prompt
+    record = _manifest(course)["records"][0]
+    assert record["processing_path"] == "pptx_text"
+
+
+def test_docx_range_at_the_last_page_prompts_with_that_page_only(git_repo: Path):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_docx(course / "notes.docx", _PARAS)
+
+    call = _run_range(git_repo, "notes.docx", PageRange(5, 5))
+
+    assert _source_text(call.prompt).strip() == _PARAS[4]
+
+
+def test_whole_file_docx_range_prompts_with_the_whole_text(git_repo: Path):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_docx(course / "notes.docx", _PARAS)
+
+    call = _run_range(git_repo, "notes.docx", PageRange(1, 5))
+
+    assert _source_text(call.prompt).strip() == "\n\n".join(_PARAS)
+
+
+def test_whole_file_pptx_range_prompts_with_the_whole_text(git_repo: Path, make_pptx):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", _SLIDES)
+
+    call = _run_range(git_repo, "deck.pptx", None)
+
+    text = _source_text(call.prompt)
+    assert all(f"Slide {n} covers" in text for n in range(1, 5))
+
+
+_RICH = "Slide covers a subject in enough detail to count as real slide text. " * 4
+
+
+def _deck_with_thin_middle(course: Path, make_pptx, middle: str) -> None:
+    make_pptx(course / "deck.pptx", [_RICH, middle, "", _RICH.replace("Slide", "Last slide")])
+
+
+@pytest.mark.parametrize("middle", ["", "Short note"])
+def test_pptx_range_with_too_little_text_is_digested_from_its_slide_images(
+    git_repo: Path, make_pptx, make_pdf, monkeypatch, middle: str
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    _deck_with_thin_middle(course, make_pptx, middle)
+    converted = _render_slides_as_pages(monkeypatch, make_pdf, pages=4)
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(2, 3)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    call = next(c for c in prov.calls if "arbor-pages:2-3" in c.prompt)
+    assert [p.name for p in call.image_paths] == ["page-00002.png", "page-00003.png"]
+    assert "BEGIN SOURCE TEXT" not in call.prompt
+    assert len(converted) == 1
+    record = _manifest(course)["records"][0]
+    assert (record["start_page"], record["end_page"]) == (2, 3)
+    assert record["processing_path"] == "pptx_images_fallback"
+
+
+def test_a_rich_range_and_a_thin_range_of_one_pptx_each_take_their_own_path(
+    git_repo: Path, make_pptx, make_pdf, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    _deck_with_thin_middle(course, make_pptx, "")
+    converted = _render_slides_as_pages(monkeypatch, make_pdf, pages=4)
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(1, 1), PageRange(2, 3)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    first = next(c for c in prov.calls if "arbor-pages:1-1" in c.prompt)
+    thin = next(c for c in prov.calls if "arbor-pages:2-3" in c.prompt)
+    assert not first.image_paths and "BEGIN SOURCE TEXT" in first.prompt
+    assert len(thin.image_paths) == 2 and "BEGIN SOURCE TEXT" not in thin.prompt
+    assert len(converted) == 1
+
+
+def test_a_rich_range_after_a_thin_range_of_the_same_deck_still_prompts_with_its_text(
+    git_repo: Path, make_pptx, make_pdf, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", [_RICH, "", "", _RICH, _RICH.replace("Slide", "Last slide")])
+    converted = _render_slides_as_pages(monkeypatch, make_pdf, pages=5)
+
+    # Run 1: the thin range 2-3 forces the slide images to be rendered and cached.
+    thin = PromptMarkedFake(GOOD_MD)
+    run_update(
+        git_repo, "m", thin, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(2, 3)]},
+    )
+    assert len(next(c for c in thin.calls if "arbor-pages:2-3" in c.prompt).image_paths) == 2
+
+    # Run 2: a rich range of the same bytes is still read from its own slide text.
+    rich = PromptMarkedFake(GOOD_MD)
+    res = run_update(
+        git_repo, "m", rich, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(5, 5)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    call = next(c for c in rich.calls if "arbor-pages:5-5" in c.prompt)
+    assert not call.image_paths
+    assert _source_text(call.prompt).strip() == _RICH.replace("Slide", "Last slide").strip()
+    assert [r["processing_path"] for r in _manifest(course)["records"]] == [
+        "pptx_images_fallback", "pptx_text",
+    ]
+    assert len(converted) == 1  # the cached render is reused, not redone
+
+
+def test_a_thin_range_after_a_rich_range_of_the_same_deck_reuses_the_cached_render(
+    git_repo: Path, make_pptx, make_pdf, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", [_RICH, "", "", _RICH, "", ""])
+    converted = _render_slides_as_pages(monkeypatch, make_pdf, pages=6)
+
+    for rng in (PageRange(2, 3), PageRange(1, 1), PageRange(5, 6)):
+        prov = PromptMarkedFake(GOOD_MD)
+        run_update(
+            git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+            selections={"Biology/deck.pptx": [rng]},
+        )
+
+    assert len(converted) == 1
+
+
+def test_patching_a_thin_pptx_block_reads_the_block_from_images(
+    git_repo: Path, make_pptx, make_pdf, monkeypatch
+):
+    import shutil
+
+    course = git_repo / "Biology"
+    course.mkdir()
+    _deck_with_thin_middle(course, make_pptx, "")
+    _render_slides_as_pages(monkeypatch, make_pdf, pages=4)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(2, 3)]},
+    )
+    # A cleared cache (it is git-ignored) makes the next run prepare the deck from its text.
+    shutil.rmtree(git_repo / "_arbor_cache")
+
+    prov = PromptMarkedFake(GOOD_MD)
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(3, 4)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    patch = next(c for c in prov.calls if "arbor-pages:2-3" in c.prompt)
+    assert [p.name for p in patch.image_paths] == ["page-00002.png", "page-00003.png"]
+    assert "BEGIN SOURCE TEXT" not in patch.prompt
+    create = next(c for c in prov.calls if "arbor-pages:4-4" in c.prompt)
+    assert not create.image_paths
+    assert _source_text(create.prompt).strip() == _RICH.replace("Slide", "Last slide").strip()
+
+
+def test_patch_prompts_with_the_owning_block_pages_only(git_repo: Path):
+    course = git_repo / "Biology"
+    course.mkdir()
+    paras = list(_PARAS)
+    make_docx(course / "notes.docx", paras)
+    _run_range(git_repo, "notes.docx", PageRange(3, 5))
+    paras[3] = "Paragraph number 4 was edited and now talks about something else."
+    make_docx(course / "notes.docx", paras)
+
+    call = _run_range(git_repo, "notes.docx", PageRange(4, 5))
+
+    assert "arbor-pages:3-5" in call.prompt
+    assert _source_text(call.prompt).strip() == "\n\n".join(paras[2:5])
+
+
+def test_regenerating_past_a_shortened_docx_uses_the_pages_it_still_has(git_repo: Path):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_docx(course / "notes.docx", _PARAS)
+    _run_range(git_repo, "notes.docx", PageRange(1, 5))
+    record = _manifest(course)["records"][0]
+    (course / record["digest_file"]).write_text("# hand edited, markers gone\n")
+    make_docx(course / "notes.docx", _PARAS[:3])
+
+    call = _run_range(git_repo, "notes.docx", PageRange(1, 3))
+
+    assert _source_text(call.prompt).strip() == "\n\n".join(_PARAS[:3])
+    assert "arbor-pages:1-5" in call.prompt
+
+
+# --- P2 council fixes: no LibreOffice, an older app's cache, hidden slides ---
+
+
+def _without_soffice(monkeypatch) -> None:
+    monkeypatch.setattr("arbor_worker.prepare.pptx.find_soffice", lambda which=None: None)
+
+
+def test_a_thin_new_slide_without_libreoffice_reads_its_text_and_warns(
+    git_repo: Path, make_pptx, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", [_RICH, _RICH, _RICH])
+    _without_soffice(monkeypatch)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": None},
+    )
+
+    # The deck grows by a thin "Q&A" slide; the new page is digested without slide images.
+    make_pptx(course / "deck.pptx", [_RICH, _RICH, _RICH, "Q&A"])
+    prov = PromptMarkedFake(GOOD_MD)
+    emitter, buf = _emitter()
+    res = run_update(
+        git_repo, "m", prov, emitter, _settings(),
+        selections={"Biology/deck.pptx": [PageRange(4, 4)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    call = next(c for c in prov.calls if "arbor-pages:4-4" in c.prompt)
+    assert not call.image_paths
+    assert _source_text(call.prompt).strip() == "Q&A"
+    warnings = [e for e in parse_lines(buf.getvalue()) if e["type"] == "warning"]
+    assert len(warnings) == 1
+    assert "soffice" in warnings[0]["message"].lower() and "deck.pptx" in warnings[0]["message"]
+    assert [r["processing_path"] for r in _manifest(course)["records"]] == [
+        "pptx_text", "pptx_text",
+    ]
+
+
+def test_a_thin_deck_without_libreoffice_still_fails_the_source(
+    git_repo: Path, make_pptx, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", ["hi", "ok"])
+    _without_soffice(monkeypatch)
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": None},
+    )
+
+    assert res.processed == 0
+    assert "soffice" in str(res.outcomes).lower()
+
+
+def test_a_text_rich_deck_cached_as_images_by_an_older_app_is_read_from_its_text(
+    git_repo: Path, make_pptx, make_pdf, monkeypatch
+):
+    from arbor_worker.cache import CacheDir
+    from arbor_worker.hashing import hash_file
+    from arbor_worker.prepare import prepare_source
+
+    course = git_repo / "Biology"
+    course.mkdir()
+    slides = [_RICH.replace("Slide", f"Slide {n}", 1) for n in range(1, 5)]
+    deck = make_pptx(course / "deck.pptx", slides)
+    # The older app rendered the slides for a partial range and wrote no extract.txt.
+    _render_slides_as_pages(monkeypatch, make_pdf, pages=4)
+    settings = _settings()
+    cache = CacheDir(git_repo, settings.cache_dir_name)
+    prepare_source(deck, "pptx", hash_file(deck), cache, settings, force_images=True)
+    assert not (cache.for_hash(hash_file(deck)) / "extract.txt").exists()
+    _no_slide_rendering(monkeypatch)
+
+    call = _run_range(git_repo, "deck.pptx", PageRange(4, 4))
+
+    assert not call.image_paths
+    assert _source_text(call.prompt).strip() == slides[3].strip()
+    assert _manifest(course)["records"][0]["processing_path"] == "pptx_text"
+
+
+@pytest.mark.skipif(
+    shutil.which("soffice") is None and shutil.which("libreoffice") is None,
+    reason="renders the deck with the real LibreOffice",
+)
+def test_a_hidden_slide_keeps_its_number_in_a_thin_window(git_repo: Path, make_pptx):
+    import fitz
+    from pptx import Presentation
+
+    course = git_repo / "Biology"
+    course.mkdir()
+    deck = make_pptx(course / "deck.pptx", [_RICH, _RICH, "Thin three", "Thin four"])
+    prs = Presentation(str(deck))
+    prs.slides[1]._element.set("show", "0")  # LibreOffice leaves a hidden slide out of its PDF
+    prs.save(str(deck))
+
+    prov = PromptMarkedFake(GOOD_MD)
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(4, 4)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    call = next(c for c in prov.calls if "arbor-pages:4-4" in c.prompt)
+    # Slide 4 is page 4 of the render, not "past the last page", and not slide 5's image.
+    assert [p.name for p in call.image_paths] == ["page-00004.png"]
+    (pdf,) = (git_repo / "_arbor_cache").rglob("deck.pdf")
+    with fitz.open(str(pdf)) as doc:
+        assert [page.get_text().strip() for page in doc][2:] == ["Thin three", "Thin four"]
+        assert doc.page_count == 4
+    shown = Presentation(str(deck)).slides[1]._element.get("show")
+    assert shown == "0"  # the user's deck keeps its hidden slide
+
+
+# --- P2 council round 2: a stale render, a failed render, a slide with no text ---
+
+
+def _silent_soffice(monkeypatch, tmp_path: Path) -> None:
+    """A soffice that is installed but exits 0 without writing a PDF (another instance owns the profile)."""
+    script = tmp_path / "soffice"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    script.chmod(0o755)
+    monkeypatch.setattr("arbor_worker.prepare.pptx.find_soffice", lambda which=None: str(script))
+
+
+def test_a_thin_range_of_a_deck_an_older_app_rendered_without_its_hidden_slide_is_rendered_again(
+    git_repo: Path, make_pptx, make_pdf, monkeypatch
+):
+    from arbor_worker.cache import CacheDir
+    from arbor_worker.hashing import hash_file
+    from arbor_worker.prepare import prepare_source
+
+    course = git_repo / "Biology"
+    course.mkdir()
+    deck = make_pptx(course / "deck.pptx", [_RICH, _RICH, "Thin three", "Thin four"])
+    # The older app's PDF left slide 2 (hidden) out: 3 pages for 4 slides.
+    _render_slides_as_pages(monkeypatch, make_pdf, pages=3)
+    settings = _settings()
+    cache = CacheDir(git_repo, settings.cache_dir_name)
+    prepare_source(deck, "pptx", hash_file(deck), cache, settings, force_images=True)
+    renders = _render_slides_as_pages(monkeypatch, make_pdf, pages=4)
+
+    prov = PromptMarkedFake(GOOD_MD)
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), settings,
+        selections={"Biology/deck.pptx": [PageRange(4, 4)]},
+    )
+
+    # Slide 4 is page 4 of a fresh render, not "past the last page (3)".
+    assert res.processed == 1, res.outcomes
+    call = next(c for c in prov.calls if "arbor-pages:4-4" in c.prompt)
+    assert [p.name for p in call.image_paths] == ["page-00004.png"]
+    assert len(renders) == 1
+
+
+@pytest.mark.parametrize("broken", ["no_soffice", "no_pdf"])
+def test_a_slide_with_no_text_whose_render_fails_fails_the_source(
+    git_repo: Path, make_pptx, monkeypatch, tmp_path: Path, broken: str
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", [_RICH, _RICH, "", ""])  # slides 3-4 are pictures only
+    if broken == "no_soffice":
+        _without_soffice(monkeypatch)
+        expected = "soffice"
+    else:
+        _silent_soffice(monkeypatch, tmp_path)
+        expected = "did not produce a pdf"
+
+    prov = PromptMarkedFake(GOOD_MD)
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(3, 4)]},
+    )
+
+    # No lecture is written from an empty prompt, and the render's own error says why.
+    assert res.processed == 0 and res.failed == 1
+    assert expected in str(res.outcomes).lower()
+    assert prov.calls == []
+    assert not list((course / "digests").glob("*.md"))
+
+
+def test_a_thin_slide_whose_render_fails_with_libreoffice_installed_reads_its_text_and_warns(
+    git_repo: Path, make_pptx, monkeypatch, tmp_path: Path
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", [_RICH, _RICH, _RICH])
+    _silent_soffice(monkeypatch, tmp_path)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": None},
+    )
+
+    # The deck grows by a thin "Q&A" slide; soffice runs but writes no PDF for it.
+    make_pptx(course / "deck.pptx", [_RICH, _RICH, _RICH, "Q&A"])
+    prov = PromptMarkedFake(GOOD_MD)
+    emitter, buf = _emitter()
+    res = run_update(
+        git_repo, "m", prov, emitter, _settings(),
+        selections={"Biology/deck.pptx": [PageRange(4, 4)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    call = next(c for c in prov.calls if "arbor-pages:4-4" in c.prompt)
+    assert not call.image_paths
+    assert _source_text(call.prompt).strip() == "Q&A"
+    warnings = [e for e in parse_lines(buf.getvalue()) if e["type"] == "warning"]
+    assert len(warnings) == 1
+    message = warnings[0]["message"].lower()
+    assert "deck.pptx" in message and "did not produce a pdf" in message
+    assert [r["processing_path"] for r in _manifest(course)["records"]] == [
+        "pptx_text", "pptx_text",
+    ]
+
+
+# --- P2 council round 3: a shortened deck, the lock, the fallback warning ---
+
+_THIN = [f"Thin {n}" for n in range(5, 11)]
+
+
+def test_a_thin_block_past_the_end_of_a_shortened_deck_is_read_from_the_slides_it_has(
+    git_repo: Path, make_pptx, make_pdf, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", [_RICH] * 4 + _THIN)  # slides 5-10 hold almost no text
+    _render_slides_as_pages(monkeypatch, make_pdf, pages=10)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(1, 4), PageRange(5, 10)]},
+    )
+    # The file is saved again with only 6 slides; its digest still records block 5-10.
+    make_pptx(course / "deck.pptx", [_RICH] * 4 + _THIN[:2])
+    _render_slides_as_pages(monkeypatch, make_pdf, pages=6)
+
+    prov = PromptMarkedFake(GOOD_MD)
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(1, 6)]},
+    )
+
+    assert res.processed == 1 and res.failed == 0, res.outcomes
+    call = next(c for c in prov.calls if "arbor-pages:5-10" in c.prompt)
+    assert [p.name for p in call.image_paths] == ["page-00005.png", "page-00006.png"]
+    assert "BEGIN SOURCE TEXT" not in call.prompt
+
+
+def _deck_with_two_thin_notes(course: Path, make_pptx) -> None:
+    make_pptx(course / "deck.pptx", [_RICH, "Short note", _RICH, "Another note"])
+
+
+def _failing_slide_render(monkeypatch) -> list[Path]:
+    """LibreOffice is installed but every conversion fails; the attempts are listed."""
+    from arbor_worker.prepare import PrepareError
+
+    attempts: list[Path] = []
+
+    def convert(source: Path, out_dir: Path, **kwargs) -> Path:
+        attempts.append(source)
+        raise PrepareError("LibreOffice conversion failed: boom")
+
+    monkeypatch.setattr("arbor_worker.prepare.pptx.convert_pptx_to_pdf", convert)
+    return attempts
+
+
+def test_a_failed_slide_render_is_not_tried_again_for_the_next_thin_range(
+    git_repo: Path, make_pptx, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    _deck_with_two_thin_notes(course, make_pptx)
+    attempts = _failing_slide_render(monkeypatch)
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(2, 2), PageRange(4, 4)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    assert len(attempts) == 1  # LibreOffice ran once for the source, not once per thin range
+
+
+def test_two_thin_ranges_read_from_text_warn_once_for_the_source(
+    git_repo: Path, make_pptx, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    _deck_with_two_thin_notes(course, make_pptx)
+    _failing_slide_render(monkeypatch)
+    prov = PromptMarkedFake(GOOD_MD)
+    emitter, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, emitter, _settings(),
+        selections={"Biology/deck.pptx": [PageRange(2, 2), PageRange(4, 4)]},
+    )
+
+    assert res.processed == 1, res.outcomes
+    texts = [_source_text(c.prompt).strip() for c in prov.calls if "BEGIN SOURCE TEXT" in c.prompt]
+    assert texts == ["Short note", "Another note"]
+    warnings = [e for e in parse_lines(buf.getvalue()) if e["type"] == "warning"]
+    assert len(warnings) == 1
+    assert "deck.pptx" in warnings[0]["message"] and "boom" in warnings[0]["message"]
+
+
+def test_a_cancel_while_waiting_to_render_the_slides_is_cancelled_not_failed(
+    git_repo: Path, make_pptx, monkeypatch, tmp_path: Path
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", [_RICH, _RICH, "Thin three"])
+    _no_slide_rendering(monkeypatch)
+    cancel = tmp_path / "cancel.flag"
+    from arbor_worker.pipeline import prepare_source as real_prepare
+
+    def prepare(source, source_type, source_hash, cache, *args, **kwargs):
+        if kwargs.get("force_images"):
+            # Another job on this file holds its cache lock while the user cancels this one.
+            with cache.lock(source_hash):
+                cancel.write_text("stop")
+                return real_prepare(source, source_type, source_hash, cache, *args, **kwargs)
+        return real_prepare(source, source_type, source_hash, cache, *args, **kwargs)
+
+    monkeypatch.setattr("arbor_worker.pipeline.prepare_source", prepare)
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(),
+        selections={"Biology/deck.pptx": [PageRange(3, 3)]},
+        cancel_file=cancel,
+    )
+
+    types = _event_types(buf)
+    assert res.processed == 0 and res.failed == 0, res.outcomes
+    assert "cancelled" in types and "source_failed" not in types
+    assert prov.calls == []
+    assert not (course / "digests").exists() or not list((course / "digests").glob("*.md"))

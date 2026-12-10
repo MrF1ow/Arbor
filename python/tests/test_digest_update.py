@@ -5,7 +5,12 @@ import pytest
 from arbor_worker.alignment import PageRange
 from arbor_worker.course_manifest import DigestRecord
 from arbor_worker.digest import DigestError, validate_digest
-from arbor_worker.digest_update import DigestAction, apply_digest_action, classify_digest_actions
+from arbor_worker.digest_update import (
+    DigestAction,
+    apply_digest_action,
+    classify_digest_actions,
+    provider_windows,
+)
 from arbor_worker.page_markers import parse_page_markers
 from arbor_worker.prepare import PrepareResult
 from arbor_worker.provider.base import ProviderRequest
@@ -430,3 +435,65 @@ def test_patch_request_carries_the_cancel_check():
     )
     assert provider.calls
     assert all(call.cancel_check is _flag for call in provider.calls)
+
+
+# --- text sources: every action kind prompts with the window's own pages ---
+
+_PAGES = [f"Paragraph {n} talks about topic {n}." for n in range(1, 6)]
+
+
+def _docx_prep() -> PrepareResult:
+    return PrepareResult("docx_text", text="\n\n".join(_PAGES), page_texts=list(_PAGES))
+
+
+def _source_text(prompt: str) -> str:
+    return prompt.split("-----BEGIN SOURCE TEXT-----")[1].split("-----END SOURCE TEXT-----")[0]
+
+
+def test_patch_on_a_docx_prompts_with_the_owning_block_pages_only():
+    original = _marked(3, 5)
+    provider = FakeProvider(_marked(3, 5, "Patched"))
+    apply_digest_action(
+        DigestAction("patch", PageRange(4, 5), digest_file="digests/2026-08-12.md"),
+        provider=provider,
+        model_id="fake-model",
+        source_name="notes.docx",
+        prep=_docx_prep(),
+        existing_markdown=original,
+        cwd=Path("."),
+    )
+    (req,) = provider.calls
+    assert "arbor-pages:3-5" in req.prompt
+    assert _source_text(req.prompt).strip() == "\n\n".join(_PAGES[2:5])
+
+
+def test_create_on_a_docx_prompts_with_its_own_pages_only():
+    provider = FakeProvider(_marked(2, 3, "Fresh"))
+    apply_digest_action(
+        DigestAction("create", PageRange(2, 3)),
+        provider=provider,
+        model_id="fake-model",
+        source_name="notes.docx",
+        prep=_docx_prep(),
+        cwd=Path("."),
+    )
+    (req,) = provider.calls
+    assert _source_text(req.prompt).strip() == "\n\n".join(_PAGES[1:3])
+
+
+def test_provider_windows_of_create_and_regenerate_is_the_action_range():
+    assert provider_windows(DigestAction("create", PageRange(4, 6)), None) == [PageRange(4, 6)]
+    regen = DigestAction("regenerate", PageRange(1, 5), digest_file="digests/a.md")
+    assert provider_windows(regen, "# whatever") == [PageRange(1, 5)]
+
+
+def test_provider_windows_of_a_patch_is_each_owning_block_not_the_action_range():
+    existing = _coverage_digest()  # blocks 1-3, 4-5, 6-10
+    patch = DigestAction("patch", PageRange(5, 6), digest_file="digests/a.md")
+    assert provider_windows(patch, existing) == [PageRange(4, 5), PageRange(6, 10)]
+
+
+def test_provider_windows_of_a_patch_without_usable_markdown_is_empty():
+    patch = DigestAction("patch", PageRange(5, 6), digest_file="digests/a.md")
+    assert provider_windows(patch, None) == []
+    assert provider_windows(patch, "<!-- arbor-pages:1-2 -->\nno close") == []

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import cache as memoize
 from pathlib import Path
 
 from arbor_worker.alignment import PageRange
@@ -12,7 +13,11 @@ from arbor_worker.course_manifest import CourseManifest, DigestRecord, SourceFin
 from arbor_worker.course_synthesis import build_course_index, build_course_toc, synthesize_course
 from arbor_worker.digest import validate_digest
 from arbor_worker.digest_files import next_digest_path
-from arbor_worker.digest_update import apply_digest_action, classify_digest_actions
+from arbor_worker.digest_update import (
+    apply_digest_action,
+    classify_digest_actions,
+    provider_windows,
+)
 from arbor_worker.errors import CourseSynthesisError, PlanError
 from arbor_worker.events import EventEmitter
 from arbor_worker.gitstate import GitStateError, commit_and_note
@@ -27,11 +32,11 @@ from arbor_worker.planning import (
     drop_already_digested,
     scope_plan,
 )
-from arbor_worker.prepare import prepare_source, PrepareResult
+from arbor_worker.prepare import prepare_source, PrepareError, PrepareResult
 from arbor_worker.provider.base import CliProvider
 from arbor_worker.provider.errors import ProviderCancelled, provider_failure_event_fields
 from arbor_worker.settings import WorkerSettings
-from arbor_worker.windowing import clip_window
+from arbor_worker.windowing import window_needs_images, window_prep
 
 
 @dataclass
@@ -66,23 +71,6 @@ def _cancel_check(cancel_file: Path | None) -> Callable[[], bool] | None:
 
 def _range_pairs(ranges: list[PageRange]) -> list[list[int]]:
     return [[r.start, r.end] for r in ranges]
-
-
-def _needs_image_window(sel: SelectedSource) -> bool:
-    if not sel.ranges:
-        return False
-    return not (
-        len(sel.ranges) == 1
-        and sel.ranges[0].start == 1
-        and sel.ranges[0].end == sel.page_count
-    )
-
-
-def _window_prep(prep: PrepareResult, page_range: PageRange) -> PrepareResult:
-    if prep.text is not None:
-        return prep
-    images = clip_window(prep.image_paths, page_range.start, page_range.end)
-    return replace(prep, image_paths=images)
 
 
 def _pages_in(page_range: PageRange) -> set[int]:
@@ -181,12 +169,64 @@ def _digest_one_source(
             cache,
             settings,
             on_warning=lambda m: emitter.warning(course_dir=course_rel, message=m),
-            force_images=_needs_image_window(sel),
             cancel_check=cancel_check,
         )
     except LockCancelled as exc:
         # Cancelled while waiting behind another job on the same file: nothing written.
         raise _Cancelled() from exc
+
+    @memoize
+    def render_slides() -> PrepareResult | PrepareError:
+        # The deck's slides rendered as images, once per source and only when a window of a
+        # text .pptx has too little text to read (see window_needs_images). The render can
+        # fail (no LibreOffice, no PDF out of it): the failure is returned, not raised, so it
+        # is kept for the source and the caller can still read a window that has text.
+        try:
+            slides = prepare_source(
+                abs_source,
+                sel.source_type,
+                source_hash,
+                cache,
+                settings,
+                on_warning=lambda m: emitter.warning(course_dir=course_rel, message=m),
+                force_images=True,
+                cancel_check=cancel_check,
+            )
+            # A block recorded past the end of a shortened deck is cut to the slides left.
+            return replace(slides, clamp_window=True)
+        except PrepareError as exc:
+            return exc
+
+    text_fallback_warned = False
+
+    def prep_for(windows_needing_images: list[PageRange]) -> PrepareResult:
+        """The slide images for thin windows; the windows' own text when they cannot be rendered.
+
+        A thin window with some text is read from that text, with a warning that says why.
+        A window with none (a slide that is only a picture) would send the model an empty
+        prompt and save a lecture of nothing: that fails the source with the render error.
+        """
+        nonlocal text_fallback_warned
+        rendered = render_slides()
+        if isinstance(rendered, PrepareResult):
+            return rendered
+        failure = rendered
+        if any(
+            not (window_prep(prep, w.start, w.end).text or "").strip()
+            for w in windows_needing_images
+        ):
+            raise failure
+        if not text_fallback_warned:
+            text_fallback_warned = True
+            emitter.warning(
+                course_dir=course_rel,
+                message=(
+                    f"{abs_source.name}: slides with little text could not be rendered as "
+                    f"images ({failure}); they are read from their text"
+                ),
+            )
+        return prep
+
     emitter.stage(
         course_dir=course_rel, source=sel.path, stage="prepare",
         status="ok", detail=prep.processing_path,
@@ -220,9 +260,19 @@ def _digest_one_source(
                 if digest_abs.is_file():
                     existing = digest_abs.read_text()
             try:
+                action_prep = prep
+                thin_windows = [
+                    w
+                    for w in provider_windows(action, existing)
+                    if window_needs_images(prep, w.start, w.end, settings.pptx_min_chars)
+                ]
+                if thin_windows:
+                    action_prep = prep_for(thin_windows)
                 windowed = None
-                if action.kind in ("create", "regenerate") and prep.text is None:
-                    windowed = _window_prep(prep, action.page_range)
+                if action.kind in ("create", "regenerate") and action_prep.text is None:
+                    windowed = window_prep(
+                        action_prep, action.page_range.start, action.page_range.end
+                    )
                 if (
                     windowed is not None
                     and len(windowed.image_paths) > settings.pdf_chunk_threshold_pages
@@ -259,14 +309,14 @@ def _digest_one_source(
                         provider=provider,
                         model_id=model_id,
                         source_name=abs_source.name,
-                        prep=prep,
+                        prep=action_prep,
                         existing_markdown=existing,
                         cwd=course_abs,
                         cancel_check=cancel_check,
                     )
                     generate_mode = "single"
                     chunk_count = None
-            except (ProviderCancelled, ChunkCancelled) as exc:
+            except (ProviderCancelled, ChunkCancelled, LockCancelled) as exc:
                 raise _Cancelled() from exc
             except Exception:
                 emitter.stage(
@@ -296,7 +346,7 @@ def _digest_one_source(
                     end_page=action.page_range.end,
                     digest_file=digest_rel,
                     model_id=model_id,
-                    processing_path=prep.processing_path,
+                    processing_path=action_prep.processing_path,
                     generate_mode=generate_mode,
                     chunk_count=chunk_count,
                     digested_at=now.isoformat(),

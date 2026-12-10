@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal, Mapping, Sequence
 
@@ -14,13 +14,15 @@ from arbor_worker.digest import (
     validate_digest,
 )
 from arbor_worker.page_markers import (
+    MarkerSpan,
     PageRange as MarkerPageRange,
+    ParseResult,
     parse_page_markers,
     replace_page_marker,
 )
 from arbor_worker.prepare import PrepareResult
 from arbor_worker.provider.base import CliProvider, ProviderRequest
-from arbor_worker.windowing import clip_window
+from arbor_worker.windowing import window_prep
 
 DigestActionKind = Literal["create", "patch", "regenerate"]
 
@@ -154,11 +156,7 @@ def _apply_patch(
     if parsed.status != "ok" or not parsed.spans:
         raise DigestError("digest is unpatchable: missing or malformed arbor-pages markers")
 
-    targets = [
-        span
-        for span in parsed.spans
-        if _ranges_overlap(_from_marker_range(span.page_range), page_range)
-    ]
+    targets = _overlapping_spans(parsed, page_range)
     if not targets:
         raise DigestError("no arbor-pages block overlaps the patch range")
 
@@ -196,15 +194,11 @@ def _run_provider(
     cwd: Path,
     cancel_check: Callable[[], bool] | None = None,
 ):
-    window_prep = prep
-    if prep.text is None and prep.image_paths:
-        window_prep = replace(
-            prep,
-            image_paths=clip_window(prep.image_paths, page_range.start, page_range.end),
-        )
+    # The one place a window's pages are cut, for every action kind: its images or its text.
+    windowed = window_prep(prep, page_range.start, page_range.end)
     prompt = build_prompt(
         source_name,
-        window_prep,
+        windowed,
         page_start=page_range.start,
         page_end=page_range.end,
     )
@@ -212,11 +206,40 @@ def _run_provider(
         ProviderRequest(
             prompt=prompt,
             model_id=model_id,
-            image_paths=[p.resolve() for p in window_prep.image_paths],
+            image_paths=[p.resolve() for p in windowed.image_paths],
             cwd=cwd,
             cancel_check=cancel_check,
         )
     )
+
+
+def provider_windows(action: DigestAction, existing_markdown: str | None) -> list[PageRange]:
+    """The page windows apply_digest_action prompts the provider with.
+
+    A create or regenerate prompts with its own range; a patch prompts once per
+    arbor-pages block it overlaps, with the whole block, which can be wider than the
+    patched range. A patch with no usable markdown prompts nothing (apply_digest_action
+    reports why).
+    """
+    if action.kind != "patch":
+        return [action.page_range]
+    if existing_markdown is None:
+        return []
+    parsed = parse_page_markers(existing_markdown)
+    if parsed.status != "ok":
+        return []
+    return [
+        _from_marker_range(span.page_range)
+        for span in _overlapping_spans(parsed, action.page_range)
+    ]
+
+
+def _overlapping_spans(parsed: ParseResult, page_range: PageRange) -> list[MarkerSpan]:
+    return [
+        span
+        for span in parsed.spans
+        if _ranges_overlap(_from_marker_range(span.page_range), page_range)
+    ]
 
 
 def _extract_inner(markdown: str, block: PageRange) -> str:

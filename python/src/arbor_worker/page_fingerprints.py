@@ -7,12 +7,10 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from pptx import Presentation
-
 from arbor_worker.course_manifest import FingerprintKind
 from arbor_worker.prepare import PrepareError
 from arbor_worker.prepare.pdf import render_pdf_to_images
-from arbor_worker.prepare.pptx import convert_pptx_to_pdf, extract_pptx_text
+from arbor_worker.prepare.pptx import convert_pptx_to_pdf, extract_pptx_text, slide_texts
 from arbor_worker.settings import WorkerSettings, default_settings
 from arbor_worker.sources import classify
 
@@ -38,11 +36,9 @@ def fingerprint_source(
     if source_type == "pptx":
         return _fingerprint_pptx(source, settings, runner=runner, which=which)
     if source_type == "docx":
-        from arbor_worker.prepare.docx import extract_docx_text
+        from arbor_worker.prepare.docx import docx_pages, extract_docx_text
 
-        text = extract_docx_text(source)
-        chunks = [c for c in text.split("\n\n") if c.strip()] or [text]
-        normalized = [_normalize_text(c) for c in chunks]
+        normalized = [_normalize_text(c) for c in docx_pages(extract_docx_text(source))]
         return PageFingerprintResult("docx_text", [_digest(c.encode()) for c in normalized])
     raise PrepareError(f"Unsupported source type: {source.suffix}")
 
@@ -69,20 +65,6 @@ def _fingerprint_pdf(source: Path, settings: WorkerSettings) -> PageFingerprintR
         return PageFingerprintResult("pdf_image", _hash_images(images))
 
 
-def _slide_texts(source: Path) -> list[str]:
-    slides: list[str] = []
-    for slide in Presentation(str(source)).slides:
-        chunks: list[str] = []
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                for para in shape.text_frame.paragraphs:
-                    line = "".join(run.text for run in para.runs)
-                    if line.strip():
-                        chunks.append(line)
-        slides.append("\n".join(chunks))
-    return slides
-
-
 def _fingerprint_pptx(
     source: Path,
     settings: WorkerSettings,
@@ -93,7 +75,7 @@ def _fingerprint_pptx(
     combined = extract_pptx_text(source)
     if _nonspace_len(combined) >= settings.pptx_min_chars:
         fingerprints = [
-            _digest(_normalize_text(text).encode()) for text in _slide_texts(source)
+            _digest(_normalize_text(text).encode()) for text in slide_texts(source)
         ]
         return PageFingerprintResult("pptx_text", fingerprints)
 

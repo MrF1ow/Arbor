@@ -122,3 +122,34 @@ def test_thin_pptx_falls_back_to_image_kind(make_pptx, make_pdf, tmp_path: Path)
     assert len(result.fingerprints) == 2
     assert result.fingerprints[0] != result.fingerprints[1]
     assert all(len(h) == 64 for h in result.fingerprints)
+
+
+def test_docx_fingerprints_hash_the_same_pages_a_window_is_cut_from(tmp_path: Path):
+    from arbor_worker.cache import CacheDir
+    from arbor_worker.hashing import hash_file
+    from arbor_worker.prepare import prepare_source
+    from docx_helpers import make_docx
+
+    src = make_docx(tmp_path / "a.docx", ["One  fish", "Two fish", "Red fish"])
+    settings = default_settings()
+    prep = prepare_source(
+        src, "docx", hash_file(src), CacheDir(tmp_path, settings.cache_dir_name), settings
+    )
+    expected = [hashlib.sha256(" ".join(p.split()).encode()).hexdigest() for p in prep.page_texts]
+    assert fingerprint_source(src).fingerprints == expected
+
+
+def test_pptx_fingerprints_hash_the_same_slides_a_window_is_cut_from(make_pptx, tmp_path: Path):
+    from arbor_worker.cache import CacheDir
+    from arbor_worker.hashing import hash_file
+    from arbor_worker.prepare import prepare_source
+
+    slides = ["The nervous system coordinates body activities. " * 4,
+              "Mitochondria produce ATP for eukaryotic cells. " * 4]
+    src = make_pptx(tmp_path / "rich.pptx", slides)
+    settings = default_settings()
+    prep = prepare_source(
+        src, "pptx", hash_file(src), CacheDir(tmp_path, settings.cache_dir_name), settings
+    )
+    expected = [hashlib.sha256(" ".join(p.split()).encode()).hexdigest() for p in prep.page_texts]
+    assert fingerprint_source(src).fingerprints == expected
