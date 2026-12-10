@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -9,6 +10,7 @@ from arbor_worker.digest_update import (
     DigestAction,
     apply_digest_action,
     classify_digest_actions,
+    merge_lecture_records,
     provider_windows,
 )
 from arbor_worker.page_markers import parse_page_markers
@@ -497,3 +499,239 @@ def test_provider_windows_of_a_patch_without_usable_markdown_is_empty():
     patch = DigestAction("patch", PageRange(5, 6), digest_file="digests/a.md")
     assert provider_windows(patch, None) == []
     assert provider_windows(patch, "<!-- arbor-pages:1-2 -->\nno close") == []
+
+
+# --- P4: one source is one lecture; a selection of several ranges is one create ---
+
+from arbor_worker.digest_update import merge_ranges, supersede_records
+
+
+def test_two_ranges_with_no_lecture_give_one_create():
+    actions = classify_digest_actions([PageRange(1, 3), PageRange(8, 10)], [])
+    assert _kinds(actions) == [("create", None, 1, 10)]
+    assert actions[0].page_runs == (PageRange(1, 3), PageRange(8, 10))
+
+
+def test_a_plain_create_is_one_run_of_its_own_range():
+    actions = classify_digest_actions(PageRange(11, 20), [])
+    assert actions[0].page_runs == (PageRange(11, 20),)
+
+
+def test_ranges_around_a_lecture_patch_it_and_still_give_only_one_create():
+    # The old lecture holds 4-7. Pages 1-3 and 8-10 are new: one create over both runs, not two.
+    actions = classify_digest_actions(
+        [PageRange(1, 3), PageRange(5, 6), PageRange(8, 10)],
+        [_record(start_page=4, end_page=7)],
+        markdown_by_file={"digests/2026-08-12.md": _marked(4, 7)},
+    )
+    assert _kinds(actions) == [
+        ("create", None, 1, 10),
+        ("patch", "digests/2026-08-12.md", 5, 6),
+    ]
+    create = next(a for a in actions if a.kind == "create")
+    assert create.page_runs == (PageRange(1, 3), PageRange(8, 10))
+
+
+def test_overlapping_confirmed_ranges_never_give_two_actions_for_one_page():
+    actions = classify_digest_actions([PageRange(1, 5), PageRange(3, 8)], [])
+    assert _kinds(actions) == [("create", None, 1, 8)]
+    assert actions[0].page_runs == (PageRange(1, 8),)
+
+
+def test_touching_confirmed_ranges_stay_two_runs_of_one_create():
+    actions = classify_digest_actions([PageRange(1, 3), PageRange(4, 6)], [])
+    assert _kinds(actions) == [("create", None, 1, 6)]
+    assert actions[0].page_runs == (PageRange(1, 3), PageRange(4, 6))
+
+
+def test_merge_ranges_joins_ranges_that_share_a_page_and_keeps_touching_ones_apart():
+    assert merge_ranges(
+        [PageRange(8, 10), PageRange(1, 3), PageRange(3, 5), PageRange(4, 4), PageRange(6, 7)]
+    ) == [PageRange(1, 5), PageRange(6, 7), PageRange(8, 10)]
+    assert merge_ranges([]) == []
+
+
+def test_provider_windows_of_a_create_is_each_run_not_the_bounds():
+    action = DigestAction(
+        "create", PageRange(1, 10), runs=(PageRange(1, 3), PageRange(8, 10))
+    )
+    assert provider_windows(action, None) == [PageRange(1, 3), PageRange(8, 10)]
+
+
+def _records_of(*specs: tuple[str, int, int]) -> list[dict]:
+    return [
+        {"digest_file": digest, "start_page": start, "end_page": end, "source_path": "a.pdf"}
+        for digest, start, end in specs
+    ]
+
+
+def test_a_regenerated_lecture_supersedes_the_records_inside_its_range():
+    # Carried note: a whole re-digest left the old records next to the new ones.
+    records = _records_of(
+        ("digests/a.md", 1, 1), ("digests/a.md", 3, 3), ("digests/b.md", 1, 3)
+    )
+    kept = supersede_records(records, "digests/a.md", PageRange(1, 3))
+    assert [(r["digest_file"], r["start_page"], r["end_page"]) for r in kept] == [
+        ("digests/b.md", 1, 3)
+    ]
+
+
+def test_superseding_keeps_records_of_the_lecture_outside_the_range():
+    records = _records_of(("digests/a.md", 1, 3), ("digests/a.md", 8, 10))
+    kept = supersede_records(records, "digests/a.md", PageRange(1, 3))
+    assert [(r["start_page"], r["end_page"]) for r in kept] == [(8, 10)]
+    assert records == _records_of(("digests/a.md", 1, 3), ("digests/a.md", 8, 10))  # not mutated
+
+
+# --- P4 fix 2 (F52): a digest with no usable markers is matched by every page its lecture holds ---
+
+_MARKERLESS = "# Lecture\n\nhand edited, no markers at all\n"
+
+
+def _multi_run_records() -> list[DigestRecord]:
+    # What a create over the selection 1-3 and 8-10 stores: one record per run, one digest.
+    return [
+        _record(start_page=1, end_page=3),
+        _record(start_page=8, end_page=10),
+    ]
+
+
+@pytest.mark.parametrize(
+    "confirmed",
+    [[PageRange(1, 3)], [PageRange(8, 10)], [PageRange(1, 10)], [PageRange(5, 5)]],
+)
+def test_a_markerless_multi_run_lecture_is_regenerated_whole_never_split_into_a_second_lecture(
+    confirmed,
+):
+    actions = classify_digest_actions(
+        confirmed,
+        _multi_run_records(),
+        markdown_by_file={"digests/2026-08-12.md": _MARKERLESS},
+        source_path="Biology/mega.pdf",
+    )
+
+    # One regenerate over every page the lecture holds: no create, and no stored part left out.
+    assert _kinds(actions) == [("regenerate", "digests/2026-08-12.md", 1, 10)]
+
+
+def test_a_gone_multi_run_digest_is_regenerated_whole_too():
+    actions = classify_digest_actions(
+        [PageRange(1, 3)],
+        _multi_run_records(),
+        markdown_by_file=None,
+        course_dir=Path("/nonexistent-course-dir"),
+        source_path="Biology/mega.pdf",
+    )
+
+    assert _kinds(actions) == [("regenerate", "digests/2026-08-12.md", 1, 10)]
+
+
+def test_a_markerless_lecture_is_left_alone_when_the_selection_misses_all_its_pages():
+    actions = classify_digest_actions(
+        [PageRange(20, 22)],
+        _multi_run_records(),
+        markdown_by_file={"digests/2026-08-12.md": _MARKERLESS},
+        source_path="Biology/mega.pdf",
+    )
+
+    assert _kinds(actions) == [("create", None, 20, 22)]
+
+
+def test_a_markerless_lectures_stored_part_ranges_beat_its_records():
+    # The records name only the last run; the lecture's entry lists both parts.
+    lectures = {
+        "digests/2026-08-12.md": {
+            "digest_sha": "old",
+            "parts": [
+                {"start": 1, "end": 3, "file": "digests/parts/2026-08-12/p1-3.md", "kind": "digest"},
+                {"start": 8, "end": 10, "file": "digests/parts/2026-08-12/p8-10.md", "kind": "digest"},
+            ],
+        }
+    }
+
+    actions = classify_digest_actions(
+        [PageRange(1, 3)],
+        [_record(start_page=8, end_page=10)],
+        markdown_by_file={"digests/2026-08-12.md": _MARKERLESS},
+        source_path="Biology/mega.pdf",
+        lectures=lectures,
+    )
+
+    assert _kinds(actions) == [("regenerate", "digests/2026-08-12.md", 1, 10)]
+
+
+def test_an_entry_the_manifest_could_not_have_written_falls_back_to_the_records():
+    lectures = {
+        "digests/2026-08-12.md": {
+            "digest_sha": "old",
+            "parts": [{"start": "1", "end": 3, "file": "x", "kind": "digest"}, "junk"],
+        }
+    }
+
+    actions = classify_digest_actions(
+        [PageRange(1, 3)],
+        _multi_run_records(),
+        markdown_by_file={"digests/2026-08-12.md": _MARKERLESS},
+        source_path="Biology/mega.pdf",
+        lectures=lectures,
+    )
+
+    assert _kinds(actions) == [("regenerate", "digests/2026-08-12.md", 1, 10)]
+
+
+# ---- council round 1: one set of records per lecture (C53) ----
+
+
+def _rec(start: int, end: int, **over) -> dict:
+    return asdict(_record(start_page=start, end_page=end, **over))
+
+
+def test_a_patch_record_joins_the_record_that_holds_its_pages():
+    old = _rec(1, 10, source_hash="old", digested_at="2026-01-01T00:00:00+00:00")
+    patch = _rec(2, 2, source_hash="new", digested_at="2026-03-01T00:00:00+00:00", model_id="m2")
+
+    merged = merge_lecture_records([old, patch], "digests/2026-08-12.md")
+
+    assert [(r["start_page"], r["end_page"]) for r in merged] == [(1, 10)]
+    assert merged[0]["source_hash"] == "new" and merged[0]["model_id"] == "m2"
+    # The lecture keeps its place among the class's lectures.
+    assert merged[0]["digested_at"] == "2026-01-01T00:00:00+00:00"
+
+
+def test_records_that_share_a_page_become_one_run_of_all_their_pages():
+    records = [_rec(1, 3), _rec(3, 5), _rec(5, 7), _rec(9, 10)]
+
+    merged = merge_lecture_records(records, "digests/2026-08-12.md")
+
+    assert [(r["start_page"], r["end_page"]) for r in merged] == [(1, 7), (9, 10)]
+
+
+def test_records_that_only_touch_stay_two_runs():
+    merged = merge_lecture_records([_rec(1, 3), _rec(4, 6)], "digests/2026-08-12.md")
+
+    assert [(r["start_page"], r["end_page"]) for r in merged] == [(1, 3), (4, 6)]
+
+
+def test_records_of_another_source_or_another_digest_are_not_merged():
+    mine_old, mine_patch = _rec(1, 10), _rec(2, 2)
+    other_source = _rec(2, 2, source_path="Biology/other.pdf")
+    other_digest = _rec(2, 2, digest_file="digests/2026-08-13.md")
+
+    merged = merge_lecture_records(
+        [other_digest, mine_old, other_source, mine_patch], "digests/2026-08-12.md"
+    )
+
+    assert merged[:2] == [other_digest, other_source]
+    assert [(r["source_path"], r["digest_file"], r["start_page"], r["end_page"]) for r in merged[2:]] == [
+        ("Biology/mega.pdf", "digests/2026-08-12.md", 1, 10)
+    ]
+
+
+def test_merging_records_leaves_its_input_alone_and_skips_a_record_it_cannot_read():
+    records = [_rec(1, 10), {"digest_file": "digests/2026-08-12.md", "source_path": "Biology/mega.pdf"}, _rec(2, 2)]
+    before = [dict(r) for r in records]
+
+    merged = merge_lecture_records(records, "digests/2026-08-12.md")
+
+    assert records == before
+    assert len(merged) == 2 and merged[0] == records[1]

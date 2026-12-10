@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import re
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -9,27 +12,40 @@ from pathlib import Path
 from arbor_worker.alignment import PageRange
 from arbor_worker.cache import CacheDir, LockCancelled, ensure_gitignored
 from arbor_worker.chunk_generate import ChunkCancelled, chunked_generate
+from arbor_worker.chunking import plan_chunks
 from arbor_worker.course_manifest import CourseManifest, DigestRecord, SourceFingerprintState
 from arbor_worker.course_synthesis import build_course_index, build_course_toc, synthesize_course
 from arbor_worker.digest import validate_digest
 from arbor_worker.digest_files import next_digest_path
 from arbor_worker.digest_update import (
+    DigestAction,
     apply_digest_action,
     classify_digest_actions,
+    merge_lecture_records,
     provider_windows,
+    supersede_records,
 )
-from arbor_worker.errors import CourseSynthesisError, PlanError
+from arbor_worker.errors import CourseSynthesisError, PlanError, SynthesisError
 from arbor_worker.events import EventEmitter
-from arbor_worker.gitstate import GitStateError, commit_and_note
+from arbor_worker.gitstate import GitStateError, commit_and_note, git_command, repo_lock
 from arbor_worker.hashing import hash_file
 from arbor_worker.page_fingerprints import fingerprint_source
 from arbor_worker.page_markers import PAGE_MARKERS_VERSION
 from arbor_worker.page_markers import PageRange as MarkerPageRange
+from arbor_worker.part_notes import (
+    PARTS_ROOT,
+    PartError,
+    StagedParts,
+    build_digest,
+    part_folder,
+)
 from arbor_worker.planning import (
     SelectedSource,
     apply_selections,
     build_plan,
     drop_already_digested,
+    git_stdout,
+    owed_paths,
     scope_plan,
 )
 from arbor_worker.prepare import prepare_source, PrepareError, PrepareResult
@@ -109,6 +125,12 @@ class _SourceUndo:
 
     Files the source created are deleted, digests it rewrote in place get their
     old bytes back, and the manifest returns to its state before the source.
+
+    A lecture's part notes go back too. The source's manifest is unsaved until the whole source
+    has succeeded, so the order matters (see part_notes): every lecture the source touched
+    `rollback()`s its parts and entry first, the last step first, and only then do the old digest
+    bytes go back. A crash between leaves a digest that doesn't match the saved entry's
+    `digest_sha`, which the next run reseeds from, rather than old parts under a new entry.
     """
 
     def __init__(self, manifest: CourseManifest):
@@ -116,6 +138,8 @@ class _SourceUndo:
         self._snapshot = manifest.snapshot()
         self._created: list[tuple[Path, bool]] = []
         self._rewritten: dict[Path, bytes] = {}
+        self._staged: list[StagedParts] = []
+        self._new_dirs: list[Path] = []
 
     def write(self, path: Path, markdown: str) -> None:
         if path in self._rewritten or any(path == created for created, _ in self._created):
@@ -126,9 +150,31 @@ class _SourceUndo:
             self._created.append((path, path.parent.is_dir()))
         _write_markdown(path, markdown)
 
-    def rollback(self) -> None:
-        for path, data in self._rewritten.items():
-            path.write_bytes(data)
+    def guard_dirs(self, *folders: Path) -> None:
+        """Folders that don't exist yet: removed again, if empty, when the source is undone."""
+        self._new_dirs.extend(f for f in folders if not f.exists())
+
+    def track(self, staged: StagedParts) -> None:
+        """A lecture's staged parts, undone with the source whether or not they were committed."""
+        self._staged.append(staged)
+
+    def rollback(self) -> list[str]:
+        """Put everything back. Returns what could not be undone; the rest is undone anyway."""
+        problems: list[str] = []
+        for staged in reversed(self._staged):
+            try:
+                staged.rollback()
+            except PartError as exc:
+                problems.append(str(exc))
+        if problems:
+            # A part note that couldn't be put back would sit under the old entry once the old
+            # digest is back, and the next build would use it unnoticed (the mix part_notes
+            # forbids). Leaving the rewritten digest in place makes it differ from the old
+            # entry's `digest_sha`, so the next run reseeds that lecture from it instead.
+            problems.append("The rewritten digest was left in place; its lecture is rebuilt next run.")
+        else:
+            for path, data in self._rewritten.items():
+                path.write_bytes(data)
         for path, parent_existed in reversed(self._created):
             path.unlink(missing_ok=True)
             if not parent_existed:
@@ -136,7 +182,38 @@ class _SourceUndo:
                     path.parent.rmdir()
                 except OSError:
                     pass
+        for folder in reversed(self._new_dirs):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
         self._manifest.restore(self._snapshot)
+        return problems
+
+
+@dataclass(frozen=True)
+class _Generated:
+    """One page run, digested."""
+
+    markdown: str
+    mode: str  # "single" or "chunked"
+    chunk_count: int | None
+    processing_path: str
+    # A chunked run: the chunk notes, (first page, last page, notes), in page order.
+    chunk_notes: tuple[tuple[int, int, str], ...] = ()
+
+
+@dataclass
+class _SourceWork:
+    """What digesting one source produced, for the caller to save and commit."""
+
+    source_hash: str
+    digest_rels: list[str] = field(default_factory=list)
+    successful_pages: set[int] = field(default_factory=set)
+    # Lectures whose parts are committed in memory: `finish()` each once the manifest is saved.
+    staged: list[StagedParts] = field(default_factory=list)
+    # Part files written or dropped, relative to the class folder, for the job's git commit.
+    part_paths: list[str] = field(default_factory=list)
 
 
 def _digest_one_source(
@@ -152,15 +229,23 @@ def _digest_one_source(
     manifest: CourseManifest,
     course_abs: Path,
     undo: _SourceUndo,
-) -> tuple[list[str], set[int], str]:
+) -> _SourceWork:
+    """Digest one source into its lecture(s): the manifest and the files are written, not saved.
+
+    A source with no lecture gets one (a `create` over all its selected page runs); a lecture it
+    already has is patched or regenerated in place. Every lecture's part notes are staged with
+    the job's one `manifest` and committed here; the caller saves the manifest and then calls
+    `finish()` on `staged`.
+    """
+    from arbor_worker.lecture_rename import set_markdown_title, title_override
+
     cancel_check = _cancel_check(cancel_file)
     abs_source = root / sel.path
     course_rel = sel.course
-    successful_pages: set[int] = set()
-    digest_rels: list[str] = []
+    work = _SourceWork(source_hash=hash_file(abs_source))
+    source_hash = work.source_hash
 
     emitter.stage(course_dir=course_rel, source=sel.path, stage="prepare", status="start")
-    source_hash = hash_file(abs_source)
     try:
         prep: PrepareResult = prepare_source(
             abs_source,
@@ -232,135 +317,482 @@ def _digest_one_source(
         status="ok", detail=prep.processing_path,
     )
 
-    for page_range in sel.ranges:
-        if _cancel_requested(cancel_file):
-            raise _Cancelled()
-        actions = classify_digest_actions(
-            page_range,
-            manifest.records(),
-            course_dir=course_abs,
-            source_path=sel.path,
+    def generate(action: DigestAction, existing: str | None) -> _Generated:
+        """Digest one page run (one provider call, or chunked) or patch one block."""
+        action_prep = prep
+        thin_windows = [
+            w
+            for w in provider_windows(action, existing)
+            if window_needs_images(prep, w.start, w.end, settings.pptx_min_chars)
+        ]
+        if thin_windows:
+            action_prep = prep_for(thin_windows)
+        windowed = None
+        if action.kind in ("create", "regenerate") and action_prep.text is None:
+            windowed = window_prep(action_prep, action.page_range.start, action.page_range.end)
+        if windowed is not None and len(windowed.image_paths) > settings.pdf_chunk_threshold_pages:
+            chunk_cache = cache.for_hash(
+                f"{source_hash}-p{action.page_range.start}-{action.page_range.end}"
+            )
+            chunked = chunked_generate(
+                provider,
+                source_name=abs_source.name,
+                image_paths=windowed.image_paths,
+                model_id=model_id,
+                cwd=course_abs,
+                cache_dir=chunk_cache,
+                chunk_size=settings.pdf_chunk_size_pages,
+                concurrency=settings.pdf_chunk_concurrency,
+                emitter=emitter,
+                course_dir=course_rel,
+                cancel_requested=lambda: _cancel_requested(cancel_file),
+                page_offset=action.page_range.start - 1,
+                total_pages=sel.page_count,
+            )
+            validate_digest(
+                chunked.markdown,
+                page_range=MarkerPageRange(action.page_range.start, action.page_range.end),
+            )
+            # The chunk notes the run just stored are the lecture's part notes (D13).
+            notes = tuple(
+                (
+                    plan.page_start,
+                    plan.page_end,
+                    (chunk_cache / f"chunk-{plan.chunk_id}.md").read_text(),
+                )
+                for plan in plan_chunks(
+                    windowed.image_paths,
+                    settings.pdf_chunk_size_pages,
+                    page_offset=action.page_range.start - 1,
+                )
+            )
+            return _Generated(
+                chunked.markdown, "chunked", chunked.chunk_count,
+                action_prep.processing_path, notes,
+            )
+        markdown = apply_digest_action(
+            action,
+            provider=provider,
+            model_id=model_id,
+            source_name=abs_source.name,
+            prep=action_prep,
+            existing_markdown=existing,
+            cwd=course_abs,
+            cancel_check=cancel_check,
         )
-        for action in actions:
+        return _Generated(markdown, "single", None, action_prep.processing_path)
+
+    def build(parts) -> str:
+        """The lecture's digest from its parts: a lone digest part is the digest, else one synthesis."""
+        synthesises = not (len(parts) == 1 and parts[0].kind == "digest")
+        if synthesises:
+            emitter.synthesis_started(course_dir=course_rel, chunk_count=len(parts))
+        try:
+            markdown = build_digest(
+                parts,
+                provider=provider,
+                model_id=model_id,
+                source_name=abs_source.name,
+                cwd=course_abs,
+                cancel_check=cancel_check,
+            )
+        except ProviderCancelled:
+            raise
+        except Exception as e:
+            if not synthesises:
+                raise
+            emitter.synthesis_failed(
+                course_dir=course_rel,
+                code=SynthesisError.code,
+                message=str(e),
+                **provider_failure_event_fields(e),
+            )
+            raise SynthesisError(f"Synthesis failed: {e}") from e
+        if synthesises:
+            emitter.synthesis_done(course_dir=course_rel)
+        return markdown
+
+    def record(run: PageRange, digest_rel: str, gen: _Generated, now: datetime) -> None:
+        manifest.record(
+            DigestRecord(
+                source_path=sel.path,
+                source_hash=source_hash,
+                page_count=sel.page_count,
+                start_page=run.start,
+                end_page=run.end,
+                digest_file=digest_rel,
+                model_id=model_id,
+                processing_path=gen.processing_path,
+                generate_mode=gen.mode,
+                chunk_count=gen.chunk_count,
+                digested_at=now.isoformat(),
+                page_markers_version=PAGE_MARKERS_VERSION,
+            )
+        )
+
+    def with_title(markdown: str, digest_rel: str) -> str:
+        # A lecture someone renamed keeps that title whenever its digest is written (D15).
+        renamed = title_override(root, course_rel, digest_rel)
+        return set_markdown_title(markdown, renamed) if renamed else markdown
+
+    def commit_lecture(staged: StagedParts, digest_abs: Path) -> None:
+        # The digest is written (title and all) before this: the hash must be of the final file.
+        work.part_paths.extend(staged.commit(manifest, hash_file(digest_abs)))
+        work.staged.append(staged)
+
+    def create(action: DigestAction) -> str:
+        """One lecture from every page run of the action: a part per run (or chunk), then one build."""
+        digests_dir = course_abs / settings.digests_dirname
+        undo.guard_dirs(digests_dir, course_abs / PARTS_ROOT)
+        digest_abs = next_digest_path(course_abs, settings.digests_dirname, datetime.now(timezone.utc))
+        digest_rel = digest_abs.relative_to(course_abs).as_posix()
+        undo.guard_dirs(course_abs / part_folder(digest_rel))
+        staged = StagedParts(course_abs, digest_rel, manifest)
+        undo.track(staged)
+
+        runs: list[tuple[PageRange, _Generated]] = []
+        for run in action.page_runs:
             if _cancel_requested(cancel_file):
                 raise _Cancelled()
+            gen = generate(DigestAction("create", run), None)
+            runs.append((run, gen))
+            if gen.chunk_notes:
+                for start, end, note in gen.chunk_notes:
+                    staged.write_part(start, end, "chunk", note)
+            else:
+                staged.write_part(run.start, run.end, "digest", gen.markdown)
+
+        if len(runs) == 1 and runs[0][1].chunk_notes:
+            # The chunk run already joined its chunk notes, and they are all the lecture has:
+            # that digest is the build, so it is not synthesised a second time.
+            markdown = runs[0][1].markdown
+        else:
+            markdown = build(staged.parts())
+        undo.write(digest_abs, with_title(markdown, digest_rel))
+        commit_lecture(staged, digest_abs)
+        now = datetime.now(timezone.utc)
+        for run, gen in runs:
+            record(run, digest_rel, gen, now)
+            work.successful_pages.update(_pages_in(run))
+        return digest_rel
+
+    rewritten: list[str] = []
+
+    def rewrite_in_place(action: DigestAction) -> str:
+        """Patch or regenerate a lecture's digest where it is."""
+        assert action.digest_file is not None
+        digest_abs = course_abs / action.digest_file
+        existing = digest_abs.read_text() if digest_abs.is_file() else None
+        gen = generate(action, existing)
+        # The provider's own text: the lecture's part note is seeded from it below, and the
+        # hand-set title goes on afterwards (D15: part notes keep the provider's title).
+        undo.write(digest_abs, gen.markdown)
+        if action.kind == "regenerate":
+            manifest.data["records"] = supersede_records(
+                manifest.records(), action.digest_file, action.page_range
+            )
+        record(action.page_range, action.digest_file, gen, datetime.now(timezone.utc))
+        # One set of records per lecture: the record just added joins the one that holds its pages.
+        manifest.data["records"] = merge_lecture_records(manifest.records(), action.digest_file)
+        work.successful_pages.update(_pages_in(action.page_range))
+        if action.digest_file not in rewritten:
+            rewritten.append(action.digest_file)
+        return action.digest_file
+
+    if _cancel_requested(cancel_file):
+        raise _Cancelled()
+    actions = classify_digest_actions(
+        sel.ranges,
+        manifest.records(),
+        course_dir=course_abs,
+        source_path=sel.path,
+        lectures=manifest.lectures(),
+    )
+    for action in actions:
+        if _cancel_requested(cancel_file):
+            raise _Cancelled()
+        emitter.stage(
+            course_dir=course_rel,
+            source=sel.path,
+            stage="generate",
+            status="start",
+            action=action.kind,
+            page_start=action.page_range.start,
+            page_end=action.page_range.end,
+        )
+        try:
+            digest_rel = create(action) if action.kind == "create" else rewrite_in_place(action)
+        except (ProviderCancelled, ChunkCancelled, LockCancelled) as exc:
+            raise _Cancelled() from exc
+        except Exception:
             emitter.stage(
+                course_dir=course_rel, source=sel.path, stage="generate", status="fail",
+            )
+            raise
+        if digest_rel not in work.digest_rels:
+            work.digest_rels.append(digest_rel)
+        emitter.stage(
+            course_dir=course_rel, source=sel.path, stage="generate", status="ok",
+            action=action.kind, digest=digest_rel,
+        )
+
+    def retitle(digest_rel: str) -> None:
+        """The hand-set title goes on a digest rewritten in place (D15), once its parts are seeded."""
+        digest_abs = course_abs / digest_rel
+        text = digest_abs.read_text()
+        titled = with_title(text, digest_rel)
+        if titled != text:
+            undo.write(digest_abs, titled)
+
+    # A lecture whose digest was rewritten in place has parts that no longer match it: store the
+    # new digest as its parts (D11), so its entry names the hash of the file as it is now. The
+    # digest on disk is still the provider's text here, so the part note keeps the provider's
+    # title; the title is set on the file next, and its hash is taken after that.
+    for digest_rel in rewritten:
+        if manifest.get_lecture(digest_rel) is None:
+            retitle(digest_rel)  # a lecture from before part notes: the next growth seeds it
+            continue
+        staged = StagedParts(course_abs, digest_rel, manifest)
+        undo.track(staged)
+        try:
+            staged.seed_from_digest(reseed=True)
+        except PartError as exc:
+            # A block too short to be a part note: keep the digest, forget the stale parts.
+            staged.discard()
+            manifest.drop_lecture(digest_rel)
+            emitter.warning(
                 course_dir=course_rel,
-                source=sel.path,
-                stage="generate",
-                status="start",
-                action=action.kind,
-                page_start=action.page_range.start,
-                page_end=action.page_range.end,
+                message=f"{digest_rel}: its part notes were dropped ({exc})",
             )
-            existing = None
-            digest_abs = None
-            if action.digest_file:
-                digest_abs = course_abs / action.digest_file
-                if digest_abs.is_file():
-                    existing = digest_abs.read_text()
-            try:
-                action_prep = prep
-                thin_windows = [
-                    w
-                    for w in provider_windows(action, existing)
-                    if window_needs_images(prep, w.start, w.end, settings.pptx_min_chars)
-                ]
-                if thin_windows:
-                    action_prep = prep_for(thin_windows)
-                windowed = None
-                if action.kind in ("create", "regenerate") and action_prep.text is None:
-                    windowed = window_prep(
-                        action_prep, action.page_range.start, action.page_range.end
-                    )
-                if (
-                    windowed is not None
-                    and len(windowed.image_paths) > settings.pdf_chunk_threshold_pages
+            retitle(digest_rel)
+            continue
+        retitle(digest_rel)
+        commit_lecture(staged, course_abs / digest_rel)
+
+    return work
+
+
+# A manifest key kept only while a source is digested and saved but not yet deleted
+# (`delete_sources_after_digest`): {source path: the hash of the file that was digested}. A kill in
+# that window leaves the source on disk with every record saved, so no later plan finds it
+# pending; the key is how the next job in the class knows it, and only it, is still to go.
+DELETE_PENDING_KEY = "delete_pending"
+
+
+def _owe_source_deletion(manifest: CourseManifest, source_path: str, source_hash: str) -> None:
+    manifest.data.setdefault(DELETE_PENDING_KEY, {})[source_path] = source_hash
+
+
+def _forget_source_deletion(manifest: CourseManifest, source_path: str) -> bool:
+    """Drop one entry (and the key once it is empty). True when there was one."""
+    owed = manifest.data.get(DELETE_PENDING_KEY)
+    if not isinstance(owed, dict) or source_path not in owed:
+        return False
+    del owed[source_path]
+    if not owed:
+        del manifest.data[DELETE_PENDING_KEY]
+    return True
+
+
+def _delete_left_sources(
+    root: Path,
+    course_rel: str,
+    manifest: CourseManifest,
+    settings: WorkerSettings,
+    emitter: EventEmitter,
+) -> list[Path]:
+    """Finish the deletions an earlier job digested and saved but was killed before completing.
+
+    Only a source still the file that was digested (its hash is the recorded one), whose records
+    are complete (`is_current`), and that lies inside the class folder, is deleted: a file
+    someone put there since is new work and is never deleted here. A source already gone (the
+    kill came after the deletion) has its deletion left to commit. With the setting off again
+    nothing is deleted, and the entries are dropped. Returns the paths gone (relative to the
+    library root), for the commit; the manifest is saved when anything in it changed.
+    """
+    owed = manifest.data.get(DELETE_PENDING_KEY)
+    if owed is None:
+        return []
+    if not isinstance(owed, dict):
+        del manifest.data[DELETE_PENDING_KEY]
+        manifest.save()
+        return []
+    gone: list[Path] = []
+    class_folder = (root / course_rel).resolve()
+    for source_path, recorded_hash in list(owed.items()):
+        source = root / source_path
+        keep_entry = False
+        try:
+            if settings.delete_sources_after_digest and class_folder in source.resolve().parents:
+                if not os.path.lexists(source):
+                    gone.append(Path(source_path))
+                elif (
+                    source.is_file()
+                    and not source.is_symlink()
+                    and recorded_hash == hash_file(source)
+                    and manifest.is_current(source_path, recorded_hash)
                 ):
-                    chunked = chunked_generate(
-                        provider,
-                        source_name=abs_source.name,
-                        image_paths=windowed.image_paths,
-                        model_id=model_id,
-                        cwd=course_abs,
-                        cache_dir=cache.for_hash(
-                            f"{source_hash}-p{action.page_range.start}-{action.page_range.end}"
-                        ),
-                        chunk_size=settings.pdf_chunk_size_pages,
-                        concurrency=settings.pdf_chunk_concurrency,
-                        emitter=emitter,
-                        course_dir=course_rel,
-                        cancel_requested=lambda: _cancel_requested(cancel_file),
-                        page_offset=action.page_range.start - 1,
-                        total_pages=sel.page_count,
-                    )
-                    markdown = chunked.markdown
-                    validate_digest(
-                        markdown,
-                        page_range=MarkerPageRange(
-                            action.page_range.start, action.page_range.end
-                        ),
-                    )
-                    generate_mode = "chunked"
-                    chunk_count = chunked.chunk_count
-                else:
-                    markdown = apply_digest_action(
-                        action,
-                        provider=provider,
-                        model_id=model_id,
-                        source_name=abs_source.name,
-                        prep=action_prep,
-                        existing_markdown=existing,
-                        cwd=course_abs,
-                        cancel_check=cancel_check,
-                    )
-                    generate_mode = "single"
-                    chunk_count = None
-            except (ProviderCancelled, ChunkCancelled, LockCancelled) as exc:
-                raise _Cancelled() from exc
-            except Exception:
-                emitter.stage(
-                    course_dir=course_rel, source=sel.path,
-                    stage="generate", status="fail",
-                )
-                raise
+                    source.unlink()
+                    emitter.source_deleted(course_dir=course_rel, source=source_path)
+                    gone.append(Path(source_path))
+        except OSError:
+            keep_entry = True  # try again next job
+        if not keep_entry:
+            _forget_source_deletion(manifest, source_path)
+    manifest.save()
+    return gone
 
-            if action.kind != "create" and action.digest_file:
-                # A lecture someone renamed keeps that title when its digest is rebuilt.
-                from arbor_worker.lecture_rename import set_markdown_title, title_override
 
-                renamed = title_override(root, course_rel, action.digest_file)
-                if renamed:
-                    markdown = set_markdown_title(markdown, renamed)
-            now = datetime.now(timezone.utc)
-            if action.kind == "create" or digest_abs is None:
-                digest_abs = next_digest_path(course_abs, settings.digests_dirname, now)
-            undo.write(digest_abs, markdown)
-            digest_rel = str(digest_abs.relative_to(course_abs))
-            manifest.record(
-                DigestRecord(
-                    source_path=sel.path,
-                    source_hash=source_hash,
-                    page_count=sel.page_count,
-                    start_page=action.page_range.start,
-                    end_page=action.page_range.end,
-                    digest_file=digest_rel,
-                    model_id=model_id,
-                    processing_path=action_prep.processing_path,
-                    generate_mode=generate_mode,
-                    chunk_count=chunk_count,
-                    digested_at=now.isoformat(),
-                    page_markers_version=PAGE_MARKERS_VERSION,
-                )
+def _remove_stray_temp_parts(course_abs: Path) -> None:
+    """Remove the `*.md.tmp` files under the class's `digests/parts/`, and any folder that empties.
+
+    A part note is staged as a temp file and renamed into place. A job killed in between leaves
+    the temp file, in a folder no later job stages into (its lecture was never saved), for good.
+    Only those files and the folders they leave empty go.
+    """
+    parts_root = course_abs / PARTS_ROOT
+    for folder, _subfolders, names in os.walk(parts_root, topdown=False):
+        folder_path = Path(folder)
+        removed = False
+        for name in names:
+            if name.endswith(".md.tmp"):
+                try:
+                    (folder_path / name).unlink()
+                    removed = True
+                except OSError:
+                    continue
+        if removed and folder_path != parts_root:
+            try:
+                folder_path.rmdir()  # only if it is empty now
+            except OSError:
+                pass
+
+
+# The temp name CourseManifest.save writes before it renames over the manifest
+# (course_manifest.py: `.{FILENAME}.tmp-{pid}-{uuid4().hex[:8]}`): nothing else has this shape.
+_MANIFEST_TEMP = re.compile(rf"\.{re.escape(CourseManifest.FILENAME)}\.tmp-(\d+)-[0-9a-f]{{8}}")
+
+
+def _process_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)  # signal 0 only asks whether the process exists
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError, OSError):
+        return True  # another user's process (or a pid we cannot ask about): assume it is live
+    return True
+
+
+def _remove_stray_manifest_temps(course_abs: Path) -> None:
+    """Remove the temp manifests a kill inside `CourseManifest.save` left in the class folder.
+
+    The save writes a temp file and renames it; a kill in between leaves the temp file, which no
+    later save reuses (its name has the dead process's id). Only that name, only in the class
+    folder itself, and not one whose process is still running (a save of another process, e.g. a
+    rename, may be between its write and its rename).
+    """
+    try:
+        names = os.listdir(course_abs)
+    except OSError:
+        return
+    for name in names:
+        found = _MANIFEST_TEMP.fullmatch(name)
+        if found is None:
+            continue
+        pid = int(found.group(1))
+        if pid != os.getpid() and _process_is_alive(pid):
+            continue
+        try:
+            (course_abs / name).unlink()
+        except OSError:
+            continue
+
+
+def _undo_source(undo: _SourceUndo, emitter: EventEmitter, course_rel: str) -> None:
+    for problem in undo.rollback():
+        emitter.warning(
+            course_dir=course_rel, message=f"A source could not be undone completely: {problem}"
+        )
+
+
+def _git_names(root: Path, args: list[str]) -> set[str] | None:
+    """The NUL-separated names a read-only git call prints; None when git could not answer."""
+    out = git_stdout(root, args)
+    if out is None:
+        return None
+    return {name for name in out.split("\0") if name}
+
+
+def _without_unknown_paths(root: Path, commit_paths: list[Path], maybe_gone: set[Path]) -> list[Path]:
+    """The commit paths git can add: each one in `maybe_gone` that is no file now is checked.
+
+    `git add -- <path>` stages the deletion of a file git holds in both HEAD and the index, so
+    that path stays. Three other states of a missing path would make `git add` or the
+    `git commit -- <path>` after it fail the whole commit, every later job's too:
+    - Held by HEAD but not by the index (`D `): a commit that failed after its `git add` left the
+      deletion staged. It is unstaged (`git reset`), which leaves the plain deletion `git add`
+      accepts, and the path stays to be committed.
+    - Held by the index but not by HEAD (`AD`): a part staged by a commit that failed, then dropped.
+      There is nothing to commit; the stale entry is unstaged and the path is left out.
+    - Held by neither (a part written and dropped in one job, a crash leftover): left out.
+    When git cannot say what it holds, or the index cannot be written, nothing is changed: a
+    deletion is never hidden, and the commit that follows reports git's own error.
+    """
+    paths = list(dict.fromkeys(commit_paths))
+    missing = [p for p in paths if p in maybe_gone and not os.path.lexists(root / p)]
+    if not missing:
+        return paths
+    names = [p.as_posix() for p in missing]
+    in_index = _git_names(root, ["ls-files", "-z", "--", *names])
+    if in_index is None:
+        return paths
+    if git_stdout(root, ["rev-parse", "--verify", "-q", "HEAD"]) is None:
+        in_head: set[str] | None = set()  # an unborn HEAD holds nothing
+    else:
+        in_head = _git_names(root, ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *names])
+    if in_head is None:
+        return paths
+    unstage = [n for n in names if (n in in_head) != (n in in_index)]
+    if unstage:
+        with repo_lock(root):
+            reset = subprocess.run(
+                git_command(root, ["reset", "-q", "--", *unstage]), capture_output=True, text=True
             )
-            digest_rels.append(digest_rel)
-            successful_pages.update(_pages_in(action.page_range))
-            emitter.stage(
-                course_dir=course_rel, source=sel.path, stage="generate", status="ok",
-                action=action.kind, digest=digest_rel,
-            )
+        if reset.returncode != 0:
+            return paths
+    skip = {p for p in missing if p.as_posix() not in in_head}
+    return [p for p in paths if p not in skip]
 
-    return digest_rels, successful_pages, source_hash
+
+def _take_owed(
+    root: Path,
+    course_rel: str,
+    manifest: CourseManifest,
+    settings: WorkerSettings,
+    commit_paths: list[Path],
+    maybe_gone: set[Path],
+    done_courses: list[str],
+) -> bool:
+    """Put what the class still owes git, and the manifest that names it, into the job's commit.
+
+    True when the class owed anything. The paths may include a part or a digested source that is
+    gone from disk: they are checked at commit time (see _without_unknown_paths).
+    """
+    owed = owed_paths(
+        root,
+        course_rel,
+        manifest,
+        with_sources=not settings.delete_sources_after_digest,
+        course_file=settings.course_file_name,
+    )
+    if not owed:
+        return False
+    commit_paths.append(Path(course_rel) / CourseManifest.FILENAME)
+    commit_paths.extend(owed)
+    maybe_gone.update(owed)
+    if course_rel not in done_courses:
+        done_courses.append(course_rel)
+    return True
 
 
 def run_update(
@@ -403,7 +835,7 @@ def run_update(
         return RunResult(0, 0, 0, None, [])
 
     selected = [sel for sel in selected if sel.ranges]
-    if not selected and not plan.synthesis_pending:
+    if not selected and not plan.synthesis_pending and not plan.commit_owed:
         emitter.nothing_to_process(already_digested=already_digested)
         emitter.run_done(processed=0, failed=0, skipped=0)
         return RunResult(0, 0, 0, None, [])
@@ -411,6 +843,8 @@ def run_update(
     cache = CacheDir(root, settings.cache_dir_name)
     outcomes: list[SourceOutcome] = []
     commit_paths: list[Path] = []
+    # Paths that may be gone from disk and unknown to git by commit time (see _without_unknown_paths).
+    maybe_gone: set[Path] = set()
     done_courses: list[str] = []
     processed = failed = 0
     skipped = len(plan.pending) - len(selected)
@@ -423,8 +857,9 @@ def run_update(
     by_course: dict[str, list[SelectedSource]] = {}
     for sel in selected:
         by_course.setdefault(sel.course, []).append(sel)
-    # A course whose notebook a cancel skipped is rebuilt even with no source to digest.
-    for course_rel in plan.synthesis_pending:
+    # A course whose notebook a cancel skipped is rebuilt even with no source to digest, and
+    # one whose saved work git does not hold is committed.
+    for course_rel in [*plan.synthesis_pending, *plan.commit_owed]:
         by_course.setdefault(course_rel, [])
 
     source_index = 0
@@ -433,9 +868,23 @@ def run_update(
             break
         course_abs = root / course_rel
         manifest = CourseManifest.load(course_abs)
+        # Whether the class owed its notebook before this job: kept if the notebook fails again.
+        notebook_owed_before = manifest.synthesis_pending()
         emitter.course_started(course_dir=course_rel, sources=len(course_sels))
+        _remove_stray_temp_parts(course_abs)
+        _remove_stray_manifest_temps(course_abs)
         new_digests: list[str] = []
+        new_parts: list[Path] = []
         digested_sources: list[Path] = []
+        left_sources = _delete_left_sources(root, course_rel, manifest, settings, emitter)
+        if left_sources:
+            # The deletion is committed with the class, also when nothing else is left to do, and
+            # with whatever the class still owes: the manifest that goes in names those files.
+            commit_paths.extend([Path(course_rel) / CourseManifest.FILENAME, *left_sources])
+            maybe_gone.update(left_sources)
+            if course_rel not in done_courses:
+                done_courses.append(course_rel)
+            _take_owed(root, course_rel, manifest, settings, commit_paths, maybe_gone, done_courses)
 
         for sel in course_sels:
             if _cancel_requested(cancel_file):
@@ -452,7 +901,7 @@ def run_update(
                 total=total_sources,
             )
             try:
-                digest_rels, successful_pages, source_hash = _digest_one_source(
+                work = _digest_one_source(
                     root=root,
                     sel=sel,
                     provider=provider,
@@ -465,8 +914,41 @@ def run_update(
                     course_abs=course_abs,
                     undo=undo,
                 )
+                if work.digest_rels:
+                    fp = fingerprint_source(root / sel.path, settings)
+                    fingerprints = _merge_fingerprints(
+                        manifest.get_source(sel.path),
+                        fp.fingerprints,
+                        sel.page_count,
+                        work.successful_pages,
+                    )
+                    manifest.set_source(
+                        sel.path,
+                        SourceFingerprintState(
+                            source_hash=work.source_hash,
+                            page_count=sel.page_count,
+                            fingerprint_kind=fp.kind,
+                            page_fingerprints=fingerprints,
+                            updated_at=datetime.now(timezone.utc).isoformat(),
+                        ),
+                    )
+                    # Saved with each source, not once per class: a kill later in the job must
+                    # find this source's lecture entries next to their digests (the saved entry's
+                    # `digest_sha` matches), or each of them reseeds from its digest and loses
+                    # its parts. The source's fingerprints go in the same save, so a source is
+                    # never recorded without them.
+                    # The job's git commit and the class's notebook come later, and a kill before
+                    # them leaves this source digested and saved but not committed. The class
+                    # owes its notebook from this save on, so the next job, even one with no page
+                    # left to digest, builds it and commits what is owed (see owed_paths).
+                    manifest.set_synthesis_pending(True)
+                    if settings.delete_sources_after_digest:
+                        # Saved with the records: a kill before the deletion below leaves this
+                        # entry for the next job in the class to finish (see _delete_left_sources).
+                        _owe_source_deletion(manifest, sel.path, work.source_hash)
+                    manifest.save()
             except _Cancelled:
-                undo.rollback()
+                _undo_source(undo, emitter, course_rel)
                 cancelled = True
                 emitter.cancelled(after_sources=len(outcomes))
                 break
@@ -474,7 +956,7 @@ def run_update(
                 # A failed source leaves nothing behind, like a cancelled one:
                 # its files, its manifest records and git all match the failure,
                 # so the next Update retries it from the start.
-                undo.rollback()
+                _undo_source(undo, emitter, course_rel)
                 failed += 1
                 emitter.source_failed(
                     course_dir=course_rel,
@@ -485,26 +967,19 @@ def run_update(
                 outcomes.append(SourceOutcome(course_rel, sel.path, False, "generate", str(e)))
                 continue
 
-            if not digest_rels:
+            if not work.digest_rels:
                 continue
 
-            fp = fingerprint_source(root / sel.path, settings)
-            fingerprints = _merge_fingerprints(
-                manifest.get_source(sel.path),
-                fp.fingerprints,
-                sel.page_count,
-                successful_pages,
-            )
-            manifest.set_source(
-                sel.path,
-                SourceFingerprintState(
-                    source_hash=source_hash,
-                    page_count=sel.page_count,
-                    fingerprint_kind=fp.kind,
-                    page_fingerprints=fingerprints,
-                    updated_at=datetime.now(timezone.utc).isoformat(),
-                ),
-            )
+            # The manifest no longer lists the parts a lecture dropped: now they can go.
+            for staged in work.staged:
+                try:
+                    staged.finish()
+                except PartError as e:
+                    emitter.warning(course_dir=course_rel, message=str(e))
+            part_paths = [Path(course_rel) / rel for rel in work.part_paths]
+            new_parts.extend(part_paths)
+            maybe_gone.update(part_paths)
+            digest_rels = work.digest_rels
 
             processed += 1
             new_digests.extend(digest_rels)
@@ -518,6 +993,9 @@ def run_update(
 
         redo_only = not new_digests
         if redo_only and not manifest.synthesis_pending():
+            # No file to digest and no notebook owed. A class that a dead job saved and never
+            # committed is committed now, with no provider call.
+            _take_owed(root, course_rel, manifest, settings, commit_paths, maybe_gone, done_courses)
             emitter.course_done(course_dir=course_rel, digests=0)
             continue
 
@@ -525,7 +1003,9 @@ def run_update(
             cancelled = True
             emitter.cancelled(after_sources=len(outcomes))
         if redo_only and cancelled:
-            # Nothing new was digested and the notebook is still owed: no change to save.
+            # Nothing new was digested and the notebook is still owed: no change to save. What a
+            # dead job left uncommitted is still committed (no provider call is needed for it).
+            _take_owed(root, course_rel, manifest, settings, commit_paths, maybe_gone, done_courses)
             emitter.course_done(course_dir=course_rel, digests=0)
             continue
 
@@ -569,18 +1049,37 @@ def run_update(
                     course_markdown = None
 
         if cancelled:
-            manifest.set_synthesis_pending(True)
+            notebook_owed_after = True
         elif synthesis_ok:
-            manifest.set_synthesis_pending(False)
+            notebook_owed_after = False
+        else:
+            # The notebook failed: the table of contents stands in, and the class owes what
+            # it owed before the job (a source's save marked it owed for the kill window only).
+            notebook_owed_after = notebook_owed_before
         if redo_only and course_markdown is None and not synthesis_ok:
+            # The notebook call failed and the class has one: nothing to write. What a dead job
+            # left uncommitted is committed anyway; the class still owes its notebook.
+            _take_owed(root, course_rel, manifest, settings, commit_paths, maybe_gone, done_courses)
             emitter.course_done(course_dir=course_rel, digests=0)
             continue
 
+        # The flag stays set until the notebook is on disk: a kill between this save and the
+        # write below leaves the next job a notebook to build, not a class that thinks it has one.
+        manifest.set_synthesis_pending(True)
         manifest.save()
         for digest_rel in new_digests:
             commit_paths.append(Path(course_rel) / digest_rel)
+        commit_paths.extend(new_parts)  # part notes are committed with their digest
         commit_paths.append(Path(course_rel) / CourseManifest.FILENAME)
-        done_courses.append(course_rel)
+        # The manifest is committed with the files it names, also those an earlier job saved
+        # and was killed before it committed. The notebook is named below, once it is written.
+        owed = owed_paths(
+            root, course_rel, manifest, with_sources=not settings.delete_sources_after_digest
+        )
+        commit_paths.extend(owed)
+        maybe_gone.update(owed)
+        if course_rel not in done_courses:
+            done_courses.append(course_rel)
 
         course_file = course_abs / settings.course_file_name
         if cancelled:
@@ -594,6 +1093,10 @@ def run_update(
                 course_markdown if course_markdown.endswith("\n") else course_markdown + "\n"
             )
             commit_paths.append(Path(course_rel) / settings.course_file_name)
+        if not notebook_owed_after:
+            # The notebook is down (or the class owed none): now the class may stop owing it.
+            manifest.set_synthesis_pending(False)
+            manifest.save()
         if synthesis_ok:
             emitter.course_synthesis_done(course_dir=course_rel)
 
@@ -601,12 +1104,22 @@ def run_update(
             for src_abs in digested_sources:
                 try:
                     src_abs.unlink()
+                except FileNotFoundError:
+                    _forget_source_deletion(manifest, str(src_abs.relative_to(root)))
+                    continue
                 except OSError:
                     continue
+                _forget_source_deletion(manifest, str(src_abs.relative_to(root)))
                 emitter.source_deleted(
                     course_dir=course_rel, source=str(src_abs.relative_to(root))
                 )
-            commit_paths.append(Path(course_rel))
+                # Named one by one, never the whole class folder: that would also commit any
+                # `*.md.tmp` a crashed run left in a part folder. A source git never saw has no
+                # deletion to stage.
+                commit_paths.append(src_abs.relative_to(root))
+                maybe_gone.add(src_abs.relative_to(root))
+            # The entries for the sources just deleted go with the commit, not into it.
+            manifest.save()
         else:
             for src_abs in digested_sources:
                 if src_abs.is_file():
@@ -614,10 +1127,10 @@ def run_update(
 
         emitter.course_done(course_dir=course_rel, digests=len(new_digests))
 
+    commit_paths = _without_unknown_paths(root, commit_paths, maybe_gone)
     commit_rev: str | None = None
     if commit_paths:
         if commit:
-            from arbor_worker.gitstate import repo_lock
             from arbor_worker.sync import derived_gitignore_extras, maybe_sync_after_commit
 
             with repo_lock(root):

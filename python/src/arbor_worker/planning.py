@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from arbor_worker.alignment import AlignmentStatus, PageRange, align_fingerprints
 from arbor_worker.course_manifest import CourseManifest
 from arbor_worker.courses import IGNORED_DIR_NAMES, discover_sources
+from arbor_worker.digest_update import merge_ranges
 from arbor_worker.errors import PlanError
+from arbor_worker.gitstate import git_command
 from arbor_worker.hashing import hash_file
 from arbor_worker.page_fingerprints import fingerprint_source
+from arbor_worker.part_notes import PARTS_ROOT, PartError, part_file
 from arbor_worker.probe import count_pages
 from arbor_worker.settings import WorkerSettings
 
@@ -33,6 +40,9 @@ class UpdatePlan:
     # Courses whose notebook a cancel left unbuilt: Update rebuilds each one
     # even when no source changed (see CourseManifest.synthesis_pending).
     synthesis_pending: list[str] = field(default_factory=list)
+    # Courses whose saved work git does not hold yet: a job that was killed, or whose commit
+    # failed, after it saved them (see owed_paths). Update commits it, with no provider call.
+    commit_owed: list[str] = field(default_factory=list)
     # Sources found on disk whose digest is current: a queued job whose selection
     # an earlier job already digested drops them instead of failing (plan Q22).
     # Not part of plan_to_dict: only run_update reads it.
@@ -98,9 +108,11 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
             )
         )
 
+    notebook_owed, commit_owed = _classes_owing_work(root, settings)
     return UpdatePlan(
         pending=pending,
-        synthesis_pending=_synthesis_pending_courses(root, settings),
+        synthesis_pending=notebook_owed,
+        commit_owed=commit_owed,
         current=current,
     )
 
@@ -117,31 +129,231 @@ def scope_plan(plan: UpdatePlan, courses: list[str]) -> UpdatePlan:
         plan,
         pending=[p for p in plan.pending if p.course in wanted],
         synthesis_pending=[c for c in plan.synthesis_pending if c in wanted],
+        commit_owed=[c for c in plan.commit_owed if c in wanted],
         current=[c for c in plan.current if c.split("/", 1)[0] in wanted],
     )
 
 
-def _synthesis_pending_courses(root: Path, settings: WorkerSettings) -> list[str]:
-    """Courses flagged synthesis_pending that still have a digest to build from.
+def _classes_owing_work(root: Path, settings: WorkerSettings) -> tuple[list[str], list[str]]:
+    """The classes with work and no file to digest: (notebook owed, commit owed).
 
-    Found by scanning the course folders, not the sources: a course whose
-    sources were deleted after digesting has none left to discover.
+    A notebook is owed by a course flagged synthesis_pending that still has a digest to build
+    from. A commit is owed by a class whose saved lectures git does not hold (see owed_paths);
+    a class that owes its notebook is visited anyway and commits what it owes with it.
+
+    Found by scanning the course folders, not the sources: a course whose sources were deleted
+    after digesting has none left to discover.
     """
     skip = IGNORED_DIR_NAMES | {settings.cache_dir_name, settings.digests_dirname}
-    flagged: list[str] = []
+    notebook_owed: list[str] = []
+    commit_owed: list[str] = []
     for course in sorted(p for p in root.iterdir() if p.is_dir()):
         if course.name in skip or not (course / CourseManifest.FILENAME).is_file():
             continue
         try:
             manifest = CourseManifest.load(course)
             pending = manifest.synthesis_pending() and bool(manifest.read_digests())
+            owes_commit = not pending and bool(
+                owed_paths(
+                    root,
+                    course.name,
+                    manifest,
+                    with_sources=not settings.delete_sources_after_digest,
+                )
+            )
         except (OSError, ValueError, AttributeError, TypeError):
             # An unreadable manifest (e.g. merge-conflict markers) in a class with no
             # sources left must not break planning for the whole library.
             continue
         if pending:
-            flagged.append(course.name)
-    return flagged
+            notebook_owed.append(course.name)
+        elif owes_commit:
+            commit_owed.append(course.name)
+    return notebook_owed, commit_owed
+
+
+def git_stdout(root: Path, args: list[str]) -> str | None:
+    """stdout of a read-only git call, or None when git could not answer (no git, or it failed).
+
+    The argv is gitstate's own `git_command`, so the call never takes the index lock a committer
+    needs. gitstate's `_git` does the same but is that module's private runner, and this one
+    is shared by the planner and the pipeline.
+
+    Output is decoded as the filesystem decodes names (`surrogateescape`), so a file whose name
+    is not UTF-8 (an old zip's latin-1 name) round-trips into a path instead of failing the job.
+    """
+    try:
+        proc = subprocess.run(
+            git_command(root, args),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+        )
+    except OSError:
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def owed_paths(
+    root: Path,
+    course_rel: str,
+    manifest: CourseManifest,
+    *,
+    with_sources: bool,
+    course_file: str | None = None,
+) -> list[Path]:
+    """Files the class's manifest names that git does not hold yet: a commit the class still owes.
+
+    The manifest is saved after each source and the job commits once, at its end, so a job
+    killed in between, or whose commit failed, leaves the saved lectures untracked: their
+    digest, their part notes and their source. The next job that visits the class takes them
+    along (and the plan lists the class when it has nothing else to do), or the committed
+    manifest would name lectures whose files nobody else has.
+
+    Taken, when git has never seen the file: a digest or part file the manifest names. Taken,
+    when git tracks it and it has changed: a part file a lecture's entry lists, and a lecture's
+    digest only while its hash is still the entry's `digest_sha` (Arbor wrote it, nobody has
+    edited it since): a hand edit of a digest, even one the manifest names, stays the user's own
+    uncommitted change. Also a source the manifest digested as it is now (`with_sources`), and a
+    part file git tracks that is gone from disk (a part the lecture dropped).
+
+    With `with_sources` off (`delete_sources_after_digest`) a source is never taken, but its
+    deletion is: a tracked source gone from disk whose committed bytes are exactly a file the
+    manifest's records digested (the same file as `hash_file` saw). That is what the setting makes
+    of every digested source, and git still holds the file in history; a deleted source the
+    manifest never digested, or whose committed bytes it did not digest (a newer file under the
+    same name), stays the user's own uncommitted change. So does any deletion while the manifest
+    is as HEAD holds it: then no job of Arbor's left work behind, and a source digested before the
+    setting was turned on is one only the user deletes.
+
+    Part files are Arbor's own: a changed part a lecture lists is taken with the class's next
+    commit, hand edits included (they carry no hash to tell them apart).
+
+    A manifest whose `synthesis_pending` was cleared since HEAD but is not committed is owed too:
+    the job that built the class's notebook was killed, or its commit failed, after it saved the
+    manifest (a notebook-only job has no other file to name the work).
+
+    Never taken: a `*.md.tmp` leftover, a part no entry lists, a file in a merge conflict, a part
+    staged and then gone (`AD`: no commit can hold it, and `git commit -- <path>` fails on it), or
+    anything else the manifest does not name.
+
+    The class notebook (`course_file`), when it has changed, goes with real work but is never
+    work of its own: a hand edit of it alone is no commit owed.
+    """
+    prefix = f"{course_rel}/"
+    manifest_path = prefix + CourseManifest.FILENAME
+    named = {prefix + rel for rel in manifest.digest_files()}
+    listed_parts: set[str] = set()
+    written_digests: dict[str, object] = {}  # a lecture's digest -> the sha its entry holds
+    for digest_rel, entry in manifest.lectures().items():
+        named.add(prefix + digest_rel)
+        written_digests[prefix + digest_rel] = entry.get("digest_sha") if isinstance(entry, dict) else None
+        for part in entry.get("parts", []) if isinstance(entry, dict) else []:
+            try:
+                start, end = part["start"], part["end"]
+                if type(start) is int and type(end) is int:
+                    listed_parts.add(prefix + part_file(digest_rel, start, end))
+            except (PartError, KeyError, TypeError):
+                continue
+    named |= listed_parts
+    digested: dict[str, set[str]] = {}  # a source the records digested -> the hashes it had
+    for rec in manifest.records():
+        if rec.get("source_path") and rec.get("source_hash"):
+            digested.setdefault(rec["source_path"], set()).add(rec["source_hash"])
+    if not named and not digested:
+        return []  # the manifest names nothing: no need to ask git
+
+    status = git_stdout(
+        root, ["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--", course_rel]
+    )
+    if status is None:
+        return []
+
+    def is_arbors_digest(path: str) -> bool:
+        if path not in written_digests:
+            return False
+        try:
+            return hash_file(root / path) == written_digests[path]
+        except OSError:
+            return False
+
+    owed: list[Path] = []
+    deleted_sources: list[Path] = []  # owed only with work of Arbor's on the manifest
+    notebook_changed: Path | None = None
+    manifest_changed = False
+    manifest_dirty = False
+    for line in status.split("\0"):
+        if len(line) < 4:
+            continue
+        flags, path = line[:2], line[3:]
+        if path.endswith(".md.tmp") or "U" in flags or flags in ("AA", "DD", "AD"):
+            continue  # a leftover, a file in a merge conflict, or a staged add that is gone
+        if course_file is not None and path == prefix + course_file:
+            if "D" not in flags:
+                notebook_changed = Path(path)
+        elif path == manifest_path:
+            manifest_changed = "D" not in flags and flags != "??"
+            manifest_dirty = "D" not in flags
+        elif "D" in flags:
+            if path.startswith(f"{prefix}{PARTS_ROOT}/"):
+                owed.append(Path(path))
+            elif (
+                not with_sources
+                and path in digested
+                and not os.path.lexists(root / path)
+                and _committed_hash(root, path) in digested[path]
+            ):
+                deleted_sources.append(Path(path))
+        elif path in named and (flags == "??" or path in listed_parts or is_arbors_digest(path)):
+            owed.append(Path(path))
+        elif with_sources and path in digested:
+            try:
+                if hash_file(root / path) in digested[path]:
+                    owed.append(Path(path))
+            except OSError:
+                continue
+    if manifest_dirty:
+        owed.extend(deleted_sources)
+    if (
+        not owed
+        and manifest_changed
+        and not manifest.synthesis_pending()
+        and _committed_notebook_owed(root, manifest_path)
+    ):
+        owed.append(Path(manifest_path))
+    if owed and notebook_changed is not None:
+        owed.append(notebook_changed)
+    return owed
+
+
+def _committed_hash(root: Path, rel: str) -> str | None:
+    """The sha256 of the file as HEAD holds it (the digest `hash_file` gives the same bytes); None
+    when HEAD holds no such file or git could not answer. Streamed: a source can be large."""
+    try:
+        with subprocess.Popen(
+            git_command(root, ["show", f"HEAD:{rel}"]), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        ) as proc:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
+                digest.update(chunk)
+            if proc.wait() != 0:
+                return None
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _committed_notebook_owed(root: Path, manifest_rel: str) -> bool:
+    """Whether the manifest HEAD holds still flagged its class's notebook as owed."""
+    text = git_stdout(root, ["show", f"HEAD:{manifest_rel}"])
+    if text is None:
+        return False
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(data, dict) and bool(data.get("synthesis_pending"))
 
 
 def plan_to_dict(plan: UpdatePlan) -> dict:
@@ -152,11 +364,13 @@ def plan_to_dict(plan: UpdatePlan) -> dict:
     ``changed``, ``ambiguous``, or ``identical``). Empty ``suggested_ranges``
     with ``changed`` is truncation/delete-only — not a full-file ingest hint.
     Blank/empty selection ranges still mean ingest-all except for that case.
-    ``synthesis_pending`` names the courses whose notebook a cancel left unbuilt;
-    Update rebuilds them even when ``pending`` is empty.
+    ``synthesis_pending`` names the courses with work and no file to review: a notebook a
+    cancel left unbuilt, or a commit a killed job left owed (those are only committed, with no
+    provider call). Update runs them even when ``pending`` is empty. The app starts an update
+    for exactly the classes this key lists, so the one key carries both.
     """
     return {
-        "synthesis_pending": list(plan.synthesis_pending),
+        "synthesis_pending": sorted({*plan.synthesis_pending, *plan.commit_owed}),
         "pending": [
             {
                 "path": p.path,
@@ -242,6 +456,9 @@ def apply_selections(
         requested = selections.get(p.path)
         ranges = _effective_ranges(p, requested)
         _validate_ranges(p.path, ranges, p.page_count)
+        # One source is one lecture, and a page can be in one part only: ranges that share a
+        # page are one run, and the runs are in page order.
+        ranges = merge_ranges(ranges)
         out.append(
             SelectedSource(
                 path=p.path,

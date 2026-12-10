@@ -30,39 +30,78 @@ DigestActionKind = Literal["create", "patch", "regenerate"]
 @dataclass(frozen=True)
 class DigestAction:
     kind: DigestActionKind
-    page_range: PageRange
+    page_range: PageRange  # the action's bounds: its first page to its last
     digest_file: str | None = None
+    # A create over several separate page runs (a selection of 1-3 and 8-10) keeps them here;
+    # `page_range` is then their bounds. Empty means the one run `page_range`.
+    runs: tuple[PageRange, ...] = ()
+
+    @property
+    def page_runs(self) -> tuple[PageRange, ...]:
+        """The page runs the action digests, in page order."""
+        return self.runs or (self.page_range,)
+
+
+def merge_ranges(ranges: Sequence[PageRange]) -> list[PageRange]:
+    """The ranges in page order, with any that share a page joined into one run.
+
+    Ranges that only touch (1-3 and 4-6) stay two runs: each is read on its own and stored as
+    its own part, but a page can only be in one part.
+    """
+    merged: list[PageRange] = []
+    for r in sorted(ranges, key=lambda r: (r.start, r.end)):
+        if merged and r.start <= merged[-1].end:
+            if r.end > merged[-1].end:
+                merged[-1] = PageRange(merged[-1].start, r.end)
+        else:
+            merged.append(r)
+    return merged
 
 
 def classify_digest_actions(
-    confirmed: PageRange,
+    confirmed: PageRange | Sequence[PageRange],
     records: Sequence[DigestRecord | dict],
     *,
     course_dir: Path | None = None,
     markdown_by_file: Mapping[str, str] | None = None,
     source_path: str | None = None,
+    lectures: Mapping[str, dict] | None = None,
 ) -> list[DigestAction]:
+    """What digesting the confirmed page ranges of one source takes.
+
+    One source is one lecture, so every page not covered by an existing digest becomes part of
+    one `create` (its separate runs kept in `runs`), never one create per range or gap.
+
+    A digest whose markers are gone (a hand edit, or no file) is matched by every page its
+    lecture holds, first stored page to last, like a digest of one block over those pages: the
+    lecture's own part ranges when `lectures` (the manifest's entries) lists them, else all the
+    digest's records. A selection touching any of those pages regenerates the lecture whole, so a
+    rebuild never leaves a stored part out and never starts a second lecture beside it.
+    """
+    runs = merge_ranges([confirmed] if isinstance(confirmed, PageRange) else list(confirmed))
     actions: list[DigestAction] = []
     covered: list[PageRange] = []
 
-    for rec in _unique_records(records, source_path):
-        digest_file = rec["digest_file"]
-        record_range = PageRange(int(rec["start_page"]), int(rec["end_page"]))
+    for digest_file, held in _held_pages(records, source_path, lectures).items():
         markdown = _lookup_markdown(digest_file, course_dir, markdown_by_file)
-        status, coverage = _record_coverage(markdown, record_range)
+        status, coverage = _record_coverage(markdown, held)
 
         if status in ("missing", "malformed"):
-            if _intersect(confirmed, record_range) is None:
+            if not any(_intersect(run, held) for run in runs):
                 continue
-            actions.append(DigestAction("regenerate", record_range, digest_file))
-            covered.append(record_range)
+            actions.append(DigestAction("regenerate", held, digest_file))
+            covered.append(held)
             continue
 
-        overlaps = [inter for r in coverage if (inter := _intersect(confirmed, r)) is not None]
-        if not overlaps:
+        # Per block of the digest: what the confirmed runs share with it.
+        overlaps_by_block = [
+            [inter for run in runs if (inter := _intersect(run, block)) is not None]
+            for block in coverage
+        ]
+        if not any(overlaps_by_block):
             continue
 
-        if all(_contains(confirmed, r) for r in coverage):
+        if all(any(_contains(run, block) for run in runs) for block in coverage):
             bounds = PageRange(
                 min(r.start for r in coverage),
                 max(r.end for r in coverage),
@@ -71,14 +110,85 @@ def classify_digest_actions(
             covered.extend(coverage)
             continue
 
-        actions.extend(DigestAction("patch", overlap, digest_file) for overlap in overlaps)
-        covered.extend(overlaps)
+        for overlaps in overlaps_by_block:
+            if not overlaps:
+                continue
+            # One patch per block: it prompts with the whole block once, however many runs hit it.
+            hull = PageRange(min(o.start for o in overlaps), max(o.end for o in overlaps))
+            actions.append(DigestAction("patch", hull, digest_file))
+            covered.extend(overlaps)
 
-    actions.extend(
-        DigestAction("create", gap, None) for gap in _subtract(confirmed, covered)
-    )
+    gaps = [gap for run in runs for gap in _subtract(run, covered)]
+    if gaps:
+        bounds = PageRange(gaps[0].start, gaps[-1].end)
+        actions.append(
+            DigestAction("create", bounds, None, tuple(gaps) if len(gaps) > 1 else ())
+        )
     actions.sort(key=lambda a: (a.page_range.start, a.page_range.end, a.kind))
     return actions
+
+
+def supersede_records(
+    records: Sequence[dict], digest_file: str, page_range: PageRange
+) -> list[dict]:
+    """The records minus those a rebuild of `digest_file` over `page_range` replaces.
+
+    A whole re-digest of a lecture used to leave its old records next to the new one; every
+    record of that digest lying inside the rebuilt pages goes. The input is not changed.
+    """
+    return [
+        r
+        for r in records
+        if not (
+            r.get("digest_file") == digest_file
+            and page_range.start <= int(r["start_page"])
+            and int(r["end_page"]) <= page_range.end
+        )
+    ]
+
+
+def merge_lecture_records(records: Sequence[dict], digest_file: str) -> list[dict]:
+    """The records with each source's overlapping records of `digest_file` joined into one.
+
+    A patch adds a record for the pages it rewrote beside the record that already holds them, so
+    records piled up with every patch. A lecture keeps one record per source and run of pages:
+    records of one source and this digest that share a page become one, with all their pages
+    and the newest record's other fields (the file as it is now). `digested_at` stays the
+    earliest, because it orders the class's lectures. Records that only touch, and the records
+    of other digests and other sources, are left as they are. The input is not changed.
+    """
+    groups: dict[str, list[tuple[int, int, int]]] = {}
+    for index, rec in enumerate(records):
+        if rec.get("digest_file") != digest_file:
+            continue
+        try:
+            start, end = int(rec["start_page"]), int(rec["end_page"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        groups.setdefault(str(rec.get("source_path")), []).append((start, end, index))
+
+    replaced: dict[int, dict] = {}
+    dropped: set[int] = set()
+    for members in groups.values():
+        cluster: list[tuple[int, int, int]] = []
+        reach = 0
+        for member in sorted(members) + [(0, 0, -1)]:  # the sentinel closes the last cluster
+            if cluster and (member[2] < 0 or member[0] > reach):
+                if len(cluster) > 1:
+                    newest = max(index for _, _, index in cluster)
+                    merged = dict(records[newest])
+                    merged["start_page"] = min(start for start, _, _ in cluster)
+                    merged["end_page"] = max(end for _, end, _ in cluster)
+                    merged["digested_at"] = min(
+                        str(records[index].get("digested_at", "")) for _, _, index in cluster
+                    )
+                    replaced[newest] = merged
+                    dropped.update(index for _, _, index in cluster if index != newest)
+                cluster = []
+            if member[2] >= 0:
+                reach = member[1] if not cluster else max(reach, member[1])
+                cluster.append(member)
+    return [replaced.get(i, rec) for i, rec in enumerate(records) if i not in dropped]
 
 
 def apply_digest_action(
@@ -216,11 +326,13 @@ def _run_provider(
 def provider_windows(action: DigestAction, existing_markdown: str | None) -> list[PageRange]:
     """The page windows apply_digest_action prompts the provider with.
 
-    A create or regenerate prompts with its own range; a patch prompts once per
-    arbor-pages block it overlaps, with the whole block, which can be wider than the
+    A regenerate prompts with its own range, a create once per page run; a patch prompts once
+    per arbor-pages block it overlaps, with the whole block, which can be wider than the
     patched range. A patch with no usable markdown prompts nothing (apply_digest_action
     reports why).
     """
+    if action.kind == "create":
+        return list(action.page_runs)
     if action.kind != "patch":
         return [action.page_range]
     if existing_markdown is None:
@@ -257,21 +369,47 @@ def _extract_inner(markdown: str, block: PageRange) -> str:
     return markdown.strip("\n")
 
 
-def _unique_records(
+def _held_pages(
     records: Sequence[DigestRecord | dict],
     source_path: str | None,
-) -> list[dict]:
-    latest: dict[str, dict] = {}
-    order: list[str] = []
+    lectures: Mapping[str, dict] | None,
+) -> dict[str, PageRange]:
+    """Each digest file of the source and the pages its lecture holds: first stored page to last.
+
+    The ranges come from the lecture's part entry when it lists sound parts, else from every
+    record of the digest (a create over several runs stores one record per run); never from
+    the last record alone. Digest files keep the order of their first record.
+    """
+    from_records: dict[str, list[PageRange]] = {}
     for rec in records:
         data = asdict(rec) if isinstance(rec, DigestRecord) else dict(rec)
         if source_path is not None and data.get("source_path") != source_path:
             continue
-        key = data["digest_file"]
-        if key not in latest:
-            order.append(key)
-        latest[key] = data
-    return [latest[key] for key in order]
+        from_records.setdefault(data["digest_file"], []).append(
+            PageRange(int(data["start_page"]), int(data["end_page"]))
+        )
+    held: dict[str, PageRange] = {}
+    for digest_file, ranges in from_records.items():
+        stored = _part_ranges((lectures or {}).get(digest_file)) or ranges
+        held[digest_file] = PageRange(
+            min(r.start for r in stored), max(r.end for r in stored)
+        )
+    return held
+
+
+def _part_ranges(entry: object) -> list[PageRange]:
+    """The page ranges a manifest lecture entry lists, or [] unless every item is a sound range."""
+    items = entry.get("parts") if isinstance(entry, dict) else None
+    if not isinstance(items, list) or not items:
+        return []
+    ranges: list[PageRange] = []
+    for item in items:
+        start = item.get("start") if isinstance(item, dict) else None
+        end = item.get("end") if isinstance(item, dict) else None
+        if type(start) is not int or type(end) is not int or start < 1 or end < start:
+            return []
+        ranges.append(PageRange(start, end))
+    return ranges
 
 
 def _lookup_markdown(
@@ -290,15 +428,15 @@ def _lookup_markdown(
 
 def _record_coverage(
     markdown: str | None,
-    record_range: PageRange,
+    held: PageRange,
 ) -> tuple[str, list[PageRange]]:
     if markdown is None:
-        return "missing", [record_range]
+        return "missing", [held]
     parsed = parse_page_markers(markdown)
     if parsed.status == "malformed":
-        return "malformed", [record_range]
+        return "malformed", [held]
     if not parsed.spans:
-        return "missing", [record_range]
+        return "missing", [held]
     return "ok", [_from_marker_range(span.page_range) for span in parsed.spans]
 
 
