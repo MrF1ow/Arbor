@@ -3,6 +3,8 @@ import contextlib
 import json as _json
 from pathlib import Path
 
+import pytest
+
 from arbor_worker import cli
 
 
@@ -33,6 +35,7 @@ def test_subcommands_registered():
         "update",
         "plan-update",
         "generate",
+        "classify-import",
     }.issubset(choices)
     assert "embed" not in choices
     assert "embed-search" not in choices
@@ -327,7 +330,12 @@ def test_two_concurrent_no_commit_updates_then_serial_commit_written_leave_a_cle
     tracked = git("ls-files").splitlines()
     for course, sources in (("Alpha", ("a1", "a2")), ("Beta", ("b1", "b2"))):
         assert f"{course}/arbor-course.json" in tracked
-        assert len([p for p in tracked if p.startswith(f"{course}/digests/")]) == 2
+        # Part notes (`digests/parts/...`) are per-lecture files kept beside the digests; only
+        # the digests themselves are counted, so this holds with or without them.
+        digests = [
+            p for p in tracked if p.startswith(f"{course}/digests/") and not p.startswith(f"{course}/digests/parts/")
+        ]
+        assert len(digests) == 2
         for name in sources:
             assert f"{course}/{name}.pdf" in tracked
 
@@ -452,3 +460,292 @@ def test_a_queued_update_for_a_range_just_digested_makes_no_second_commit(tmp_pa
     ]
     assert "nothing_to_process" in types and "commit_paths" not in types
     assert commit_subjects() == commits_after_a
+
+
+def _library_with_digested_docx(tmp_path, paragraphs, course="Bio"):
+    """A class (`Bio` unless named) holding a digested `notes.docx`, recorded the way an update records it."""
+    from arbor_worker.course_manifest import CourseManifest, DigestRecord, SourceFingerprintState
+    from arbor_worker.hashing import hash_file
+    from arbor_worker.page_fingerprints import fingerprint_source
+    from docx_helpers import make_docx
+
+    root = tmp_path / "Knowledge"
+    (root / course / "digests").mkdir(parents=True)
+    stored = make_docx(root / course / "notes.docx", paragraphs)
+    fp = fingerprint_source(stored)
+    manifest = CourseManifest.load(root / course)
+    manifest.record(
+        DigestRecord(
+            source_path=f"{course}/notes.docx",
+            source_hash=hash_file(stored),
+            page_count=len(fp.fingerprints),
+            start_page=1,
+            end_page=len(fp.fingerprints),
+            digest_file="digests/2026-01-01-0900.md",
+            model_id="m",
+            processing_path="text",
+            generate_mode="single",
+            chunk_count=None,
+            digested_at="2026-01-01T09:00:00+00:00",
+        )
+    )
+    manifest.set_source(
+        f"{course}/notes.docx",
+        SourceFingerprintState(
+            hash_file(stored), len(fp.fingerprints), fp.kind, fp.fingerprints, "2026-01-01T09:00:00+00:00"
+        ),
+    )
+    manifest.save()
+    (root / course / "digests" / "2026-01-01-0900.md").write_text("# Cell Respiration\n\nNotes.\n")
+    return root
+
+
+def _files_file(tmp_path, paths):
+    listing = tmp_path / "files.json"
+    listing.write_text(_json.dumps([str(p) for p in paths]))
+    return listing
+
+
+def test_classify_import_prints_the_check_for_each_file(tmp_path):
+    from docx_helpers import make_docx
+
+    paragraphs = [f"Page {i} about cells and energy." for i in range(1, 7)]
+    root = _library_with_digested_docx(tmp_path, paragraphs)
+    (tmp_path / "in").mkdir()
+    grown = make_docx(tmp_path / "in" / "notes.docx", paragraphs + ["Page 7 is new.", "Page 8 is new."])
+    other = make_docx(tmp_path / "in" / "other.docx", paragraphs)
+    listing = _files_file(tmp_path, [grown, other])
+
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+
+    assert code == 0, err
+    assert _json.loads(out) == [
+        {
+            "path": str(grown),
+            "name": "notes.docx",
+            "clash": True,
+            "status": "contains_old",
+            "old_pages": 6,
+            "new_pages": 8,
+            "lectures": [{"digest_file": "digests/2026-01-01-0900.md", "title": "Cell Respiration"}],
+        },
+        {
+            "path": str(other),
+            "name": "other.docx",
+            "clash": False,
+            "status": None,
+            "old_pages": None,
+            "new_pages": None,
+            "lectures": [],
+        },
+    ]
+
+
+def test_classify_import_takes_a_subfolder(tmp_path):
+    from docx_helpers import make_docx
+
+    paragraphs = [f"Page {i} about cells." for i in range(1, 4)]
+    root = _library_with_digested_docx(tmp_path, paragraphs)
+    (tmp_path / "in").mkdir()
+    incoming = make_docx(tmp_path / "in" / "notes.docx", paragraphs)
+    listing = _files_file(tmp_path, [incoming])
+    base = ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+
+    code, out, _ = run(base)
+    assert code == 0 and _json.loads(out)[0]["clash"] is True
+
+    code, out, _ = run([*base, "--subfolder", "week3"])
+    assert code == 0 and _json.loads(out)[0]["clash"] is False
+
+
+def test_classify_import_refuses_a_path_that_is_not_a_file(tmp_path):
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    listing = _files_file(tmp_path, [tmp_path / "missing.docx"])
+
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+
+    assert code == 1
+    assert out == ""
+    assert "Invalid path" in err
+
+
+def test_classify_import_refuses_a_files_file_that_is_not_a_list_of_paths(tmp_path):
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    base = ["classify-import", "--root", str(root), "--course", "Bio"]
+    for text in ("not json", '{"a": 1}', "[1, 2]"):
+        listing = tmp_path / "files.json"
+        listing.write_text(text)
+        code, out, err = run([*base, "--files-file", str(listing)])
+        assert (code, out) == (1, "")
+        assert "files list" in err
+    code, out, err = run([*base, "--files-file", str(tmp_path / "gone.json")])
+    assert (code, out) == (1, "")
+    assert "files list" in err
+
+
+def test_classify_import_refuses_a_missing_class(tmp_path):
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    listing = _files_file(tmp_path, [])
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Chemistry", "--files-file", str(listing)]
+    )
+    assert (code, out) == (1, "")
+    assert "Class not found" in err
+
+
+def test_classify_import_with_no_files_prints_an_empty_list(tmp_path):
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    listing = _files_file(tmp_path, [])
+    code, out, _ = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+    assert code == 0
+    assert _json.loads(out) == []
+
+
+def test_classify_import_refuses_a_course_name_that_is_not_a_class_folder(tmp_path):
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    listing = _files_file(tmp_path, [])
+    for course in (".", ".."):
+        code, out, err = run(
+            ["classify-import", "--root", str(root), "--course", course, "--files-file", str(listing)]
+        )
+        assert (code, out) == (1, "")
+        assert "Invalid course name" in err
+
+
+def test_classify_import_reads_the_libraries_settings(tmp_path, monkeypatch):
+    from arbor_worker import commands, import_check
+    from arbor_worker.settings import WorkerSettings
+
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    listing = _files_file(tmp_path, [])
+    loaded = WorkerSettings(pdf_render_dpi=96)
+    seen = {}
+
+    def fake_classify(root_arg, course, paths, subfolder=None, settings=None):
+        seen["settings"] = settings
+        return []
+
+    monkeypatch.setattr(commands, "load_settings", lambda r: loaded if Path(r) == root else None)
+    monkeypatch.setattr(import_check, "classify_import", fake_classify)
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+    assert code == 0, err
+    assert seen["settings"] is loaded
+
+
+def test_classify_import_refuses_unreadable_settings(tmp_path):
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    (root / ".arbor").mkdir()
+    (root / ".arbor" / "settings.json").write_text("{not json")
+    listing = _files_file(tmp_path, [])
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+    assert (code, out) == (1, "")
+    assert "settings" in err
+
+
+@pytest.mark.parametrize("text", ["[]", '"text"', "7", "null"])
+def test_classify_import_refuses_settings_that_are_not_an_object_in_one_line(tmp_path, text):
+    # C36: a settings file that parses but isn't an object is as unreadable as one that doesn't parse.
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    (root / ".arbor").mkdir()
+    (root / ".arbor" / "settings.json").write_text(text)
+    listing = _files_file(tmp_path, [])
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+    assert (code, out) == (1, "")
+    assert "Traceback" not in err and len(err.strip().splitlines()) == 1
+    assert err.startswith("Couldn't read the library's settings:")
+
+
+def test_classify_import_reports_a_record_without_a_page_count_in_one_line(tmp_path):
+    # C35
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    manifest_path = root / "Bio" / "arbor-course.json"
+    data = _json.loads(manifest_path.read_text())
+    del data["sources"]
+    data["records"][0]["page_count"] = None
+    manifest_path.write_text(_json.dumps(data))
+    listing = _files_file(tmp_path, [])
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+    assert (code, out) == (1, "")
+    assert "Traceback" not in err and len(err.strip().splitlines()) == 1
+    assert err.startswith("Couldn't read Bio/arbor-course.json:")
+
+
+def test_classify_import_echoes_each_path_as_it_was_given(tmp_path):
+    # C37
+    from docx_helpers import make_docx
+
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    (tmp_path / "in").mkdir()
+    make_docx(tmp_path / "in" / "notes.docx", ["One page."])
+    given = f"{tmp_path}//in/./notes.docx"
+    listing = tmp_path / "files.json"
+    listing.write_text(_json.dumps([given]))
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+    assert code == 0, err
+    assert [row["path"] for row in _json.loads(out)] == [given]
+
+
+def test_classify_import_checks_a_legacy_class_named_like_a_reserved_scope(tmp_path):
+    from docx_helpers import make_docx
+
+    paragraphs = [f"Page {i} about cells and energy." for i in range(1, 7)]
+    (tmp_path / "in").mkdir()
+    grown = make_docx(tmp_path / "in" / "notes.docx", paragraphs + ["Page 7 is new.", "Page 8 is new."])
+    listing = _files_file(tmp_path, [grown])
+    results = {}
+    for course in ("Fine", "Local", "Chat"):
+        root = _library_with_digested_docx(tmp_path / course, paragraphs, course=course)
+        code, out, err = run(
+            ["classify-import", "--root", str(root), "--course", course, "--files-file", str(listing)]
+        )
+        assert code == 0, (course, err)
+        results[course] = _json.loads(out)
+    assert results["Fine"][0]["status"] == "contains_old"
+    assert results["Local"] == results["Fine"] == results["Chat"]
+
+
+def test_classify_import_refuses_dot_class_names_and_reserved_subfolders(tmp_path):
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    (root / ".git").mkdir()
+    listing = _files_file(tmp_path, [])
+    base = ["classify-import", "--root", str(root), "--files-file", str(listing)]
+    code, out, err = run([*base, "--course", ".git"])
+    assert (code, out) == (1, "")
+    assert "Invalid course name" in err
+    for subfolder in ("study", "Digests", "_arbor_cache", "local", "CHAT"):
+        code, out, err = run([*base, "--course", "Bio", "--subfolder", subfolder])
+        assert (code, out) == (1, ""), subfolder
+        assert "Invalid subfolder" in err
+
+
+def test_classify_import_reports_a_malformed_manifest_in_one_line(tmp_path):
+    root = _library_with_digested_docx(tmp_path, ["One page."])
+    manifest_path = root / "Bio" / "arbor-course.json"
+    data = _json.loads(manifest_path.read_text())
+    del data["sources"]["Bio/notes.docx"]["fingerprint_kind"]
+    manifest_path.write_text(_json.dumps(data))
+    listing = _files_file(tmp_path, [])
+
+    code, out, err = run(
+        ["classify-import", "--root", str(root), "--course", "Bio", "--files-file", str(listing)]
+    )
+
+    assert (code, out) == (1, "")
+    assert "Traceback" not in err and len(err.strip().splitlines()) == 1
+    assert "Bio/arbor-course.json" in err and "fingerprint_kind" in err

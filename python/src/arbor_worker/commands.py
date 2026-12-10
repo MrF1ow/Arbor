@@ -1913,6 +1913,37 @@ def cmd_rename_lecture(args) -> int:
     return 0
 
 
+def cmd_classify_import(args) -> int:
+    """Print the I4 content check for each file in `--files-file`. Reads only (D17)."""
+    from arbor_worker.errors import ArborError
+    from arbor_worker.import_check import classify_import
+
+    try:
+        paths = json.loads(Path(args.files_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print(f"Couldn't read the files list: {error}", file=sys.stderr)
+        return 1
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        print("The files list must be a JSON array of paths.", file=sys.stderr)
+        return 1
+    root = Path(args.root)
+    try:
+        settings = load_settings(root)
+    except (OSError, ValueError) as error:
+        print(f"Couldn't read the library's settings: {error}", file=sys.stderr)
+        return 1
+    except AttributeError:  # valid JSON that is not an object has no keys to read
+        print("Couldn't read the library's settings: settings.json is not a JSON object", file=sys.stderr)
+        return 1
+    try:
+        result = classify_import(root, args.course, paths, args.subfolder, settings)
+    except (ArborError, OSError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
 def cmd_library_migrate(args) -> int:
     from arbor_worker.gitstate import commit_batch
     from arbor_worker.library import (

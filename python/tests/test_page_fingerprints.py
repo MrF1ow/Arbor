@@ -153,3 +153,30 @@ def test_pptx_fingerprints_hash_the_same_slides_a_window_is_cut_from(make_pptx, 
     )
     expected = [hashlib.sha256(" ".join(p.split()).encode()).hexdigest() for p in prep.page_texts]
     assert fingerprint_source(src).fingerprints == expected
+
+
+def test_a_slide_with_no_text_fingerprints_to_the_empty_text_constant(make_pptx, tmp_path: Path):
+    # The import check ignores this value (C33), so it must be what such a slide really hashes to.
+    from arbor_worker.page_fingerprints import EMPTY_TEXT_FINGERPRINT
+
+    text = "Photosynthesis converts light energy into chemical energy stored in glucose. " * 3
+    deck = make_pptx(tmp_path / "deck.pptx", [text, "", text + "again", ""])
+    result = fingerprint_source(deck)
+    assert result.kind == "pptx_text"
+    assert result.fingerprints[1] == result.fingerprints[3] == EMPTY_TEXT_FINGERPRINT
+    assert EMPTY_TEXT_FINGERPRINT not in (result.fingerprints[0], result.fingerprints[2])
+    assert EMPTY_TEXT_FINGERPRINT == hashlib.sha256(b"").hexdigest()
+
+
+def test_uninformative_fingerprints_are_the_repeated_ones_and_the_empty_text_of_text_kinds():
+    # C33, C40: a stored page that says nothing about its file counts as never digested.
+    from arbor_worker.page_fingerprints import EMPTY_TEXT_FINGERPRINT, uninformative_fingerprints
+
+    repeated = ["a", "b", "a", "", "c", ""]
+    assert uninformative_fingerprints("pdf_image", repeated) == {"a"}  # "" is never digested, not a repeat
+    assert uninformative_fingerprints("pdf_image", ["a", "b", "c"]) == set()
+    assert uninformative_fingerprints("pptx_text", [EMPTY_TEXT_FINGERPRINT, "a"]) == {EMPTY_TEXT_FINGERPRINT}
+    assert uninformative_fingerprints("docx_text", [EMPTY_TEXT_FINGERPRINT, "a", "a"]) == {EMPTY_TEXT_FINGERPRINT, "a"}
+    # A rendered page never hashes to "no text", so a lone one is a page like any other.
+    assert uninformative_fingerprints("pptx_image", [EMPTY_TEXT_FINGERPRINT, "a"]) == set()
+    assert uninformative_fingerprints("pdf_image", []) == set()

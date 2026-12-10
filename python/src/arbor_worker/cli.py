@@ -336,6 +336,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="Change only the title; leave the source file's name alone.",
     )
 
+    ci = sub.add_parser(
+        "classify-import",
+        help="Check picked files against the class's sources by name and content, as JSON.",
+    )
+    ci.add_argument("--root", required=True, help="Path to the Knowledge root.")
+    ci.add_argument("--course", required=True, help="Course directory name.")
+    ci.add_argument(
+        "--subfolder",
+        default=None,
+        help="Folder inside the class the files would be imported into.",
+    )
+    ci.add_argument(
+        "--files-file",
+        required=True,
+        dest="files_file",
+        help="JSON file holding an array of absolute paths to check.",
+    )
+
     si = sub.add_parser("skill-install", help="Install a skill package from a pinned git commit.")
     si.add_argument("--git", required=True, dest="git", help="Git URL or local repository path.")
     si.add_argument("--commit", required=True, help="Full 40-character lowercase commit SHA.")
@@ -461,6 +479,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "rename-lecture":
         from arbor_worker.commands import cmd_rename_lecture
         return cmd_rename_lecture(args)
+    if args.command == "classify-import":
+        from arbor_worker.commands import cmd_classify_import
+        return cmd_classify_import(args)
     if args.command == "skill-index":
         from arbor_worker.skillpkg.index import cmd_skill_index
         return cmd_skill_index(args)

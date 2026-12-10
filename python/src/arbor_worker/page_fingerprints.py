@@ -4,6 +4,8 @@ import hashlib
 import shutil
 import subprocess
 import tempfile
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +21,29 @@ from arbor_worker.sources import classify
 class PageFingerprintResult:
     kind: FingerprintKind
     fingerprints: list[str]
+
+
+# The kinds that hash a page's text, not its picture. A page with no text (a picture-only
+# slide) hashes to EMPTY_TEXT_FINGERPRINT, which every such page shares, so it says nothing
+# about the page (C33).
+TEXT_KINDS: frozenset[str] = frozenset({"pptx_text", "docx_text"})
+EMPTY_TEXT_FINGERPRINT = hashlib.sha256(b"").hexdigest()
+
+
+def uninformative_fingerprints(kind: str, stored: Sequence[str]) -> frozenset[str]:
+    """The stored fingerprints that say nothing about a page, so that a page holding one
+    counts as never digested (Q61) and one in a new file never matches it (C33, C40).
+
+    These are the empty-text hash for the kinds that hash text, and any fingerprint that
+    occurs more than once among the digested pages (blank renders, a divider slide used
+    again and again): such a page matches every file that has one. An empty string is a
+    page that was never digested, not a repeat.
+    """
+    seen = Counter(fp for fp in stored if fp)
+    ignored = {fp for fp, times in seen.items() if times > 1}
+    if kind in TEXT_KINDS:
+        ignored.add(EMPTY_TEXT_FINGERPRINT)
+    return frozenset(ignored)
 
 
 def fingerprint_source(
