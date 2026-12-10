@@ -1,6 +1,12 @@
 from pathlib import Path
 
-from arbor_worker.page_markers import PageRange, parse_page_markers, replace_page_marker
+from arbor_worker.page_markers import (
+    PageRange,
+    covered_range,
+    parse_page_markers,
+    replace_page_marker,
+    strip_page_markers,
+)
 
 
 def _block(start: int, end: int, body: str) -> str:
@@ -148,3 +154,37 @@ def test_replace_one_block_leaves_siblings_unchanged(tmp_path: Path):
         "patched body",
         "also keep",
     ]
+
+
+def test_covered_range_joins_adjacent_blocks_in_any_order():
+    md = _block(6, 10, "b") + "\n" + _block(1, 5, "a")
+    assert covered_range(parse_page_markers(md).spans) == PageRange(1, 10)
+
+
+def test_covered_range_of_one_block_is_that_block():
+    assert covered_range(parse_page_markers(_block(3, 3, "a")).spans) == PageRange(3, 3)
+
+
+def test_covered_range_is_none_when_blocks_leave_a_gap():
+    md = _block(1, 5, "a") + "\n" + _block(7, 10, "b")
+    assert covered_range(parse_page_markers(md).spans) is None
+
+
+def test_covered_range_is_none_without_blocks():
+    assert covered_range(parse_page_markers("# no markers\n").spans) is None
+
+
+def test_strip_page_markers_removes_every_marker_line_and_keeps_the_notes():
+    md = _block(1, 4, "alpha") + "\n" + _block(7, 10, "beta")
+    assert strip_page_markers(md) == "alpha\nbeta\n"
+
+
+def test_strip_page_markers_removes_unclosed_nested_and_inline_markers():
+    md = (
+        "<!-- arbor-pages:1-10 -->\n<!-- arbor-pages:2-3 -->\nnotes <!-- /arbor-pages:2-3 --> end\n"
+    )
+    assert strip_page_markers(md) == "notes  end\n"
+
+
+def test_strip_page_markers_leaves_other_comments_alone():
+    assert strip_page_markers("<!-- keep me -->\nbody\n") == "<!-- keep me -->\nbody\n"

@@ -132,13 +132,13 @@ def test_two_concurrent_chunk_runs_of_one_hash_share_the_finished_chunks(tmp_pat
     from arbor_worker.events import EventEmitter
     from arbor_worker.provider.base import ProviderResult
 
-    from test_chunk_generate import GOOD_MD, SeqProvider, _imgs
+    from test_chunk_generate import SeqProvider, _imgs
 
     class SlowProvider(SeqProvider):
         def run(self, request):
             self.calls.append(request)
             time.sleep(0.05)
-            return ProviderResult(markdown=GOOD_MD)
+            return ProviderResult(markdown=self._reply(request))
 
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()

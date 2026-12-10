@@ -268,3 +268,39 @@ def test_validate_digest_rejects_latex(latex):
     )
     with pytest.raises(DigestError):
         validate_digest(_marked_digest(1, 1, body.rstrip("\n")))
+
+
+# --- text windows say where they start, and name what the text is (P2 QA F12) ---------------
+
+
+def test_a_pptx_text_window_after_slide_one_says_which_slide_it_starts_at():
+    prep = PrepareResult("pptx_text", text="Slide seven text.")
+    prompt = build_prompt("deck.pptx", prep, page_start=7, page_end=9)
+    assert "starts at slide 7" in prompt
+    assert "starts at page" not in prompt
+    assert "do not refer to earlier" in prompt
+
+
+def test_a_text_window_from_page_one_has_no_starts_at_line():
+    prep = PrepareResult("pptx_text", text="Slide one text.")
+    assert "starts at page" not in build_prompt("deck.pptx", prep)
+
+
+def test_pptx_text_is_called_slide_text():
+    prompt = build_prompt("deck.pptx", PrepareResult("pptx_text", text="Slide one."))
+    assert "extracted slide text" in prompt
+
+
+def test_docx_text_is_called_paragraph_blocks_not_slides():
+    prompt = build_prompt("notes.docx", PrepareResult("docx_text", text="A paragraph."))
+    assert "slide" not in prompt.lower()
+    assert "paragraph" in prompt
+    assert "A paragraph." in prompt
+
+
+def test_a_docx_window_after_page_one_says_which_page_it_starts_at():
+    prompt = build_prompt(
+        "notes.docx", PrepareResult("docx_text", text="Later paragraphs."), page_start=4, page_end=6
+    )
+    assert "starts at page 4" in prompt
+    assert "slide" not in prompt.lower()

@@ -8,15 +8,9 @@ from pathlib import Path
 from arbor_worker.cache import LockCancelled, lock_dir
 from arbor_worker.chunk_manifest import ChunkManifest
 from arbor_worker.chunking import ChunkPlan, plan_chunks
-from arbor_worker.digest import (
-    build_chunk_prompt,
-    build_synthesis_prompt,
-    strip_preamble_before_heading,
-    validate_chunk_digest,
-    validate_digest,
-)
+from arbor_worker.digest import DigestError, build_chunk_prompt, strip_preamble_before_heading
 from arbor_worker.errors import ChunkGenerateError, SynthesisError
-from arbor_worker.page_markers import PageRange
+from arbor_worker.part_notes import Part, build_digest, validate_part
 from arbor_worker.provider.base import CliProvider, ProviderRequest
 from arbor_worker.provider.errors import ProviderCancelled, provider_failure_event_fields
 
@@ -52,8 +46,29 @@ def _run_one_chunk(
     )
     result = provider.run(request)
     markdown = strip_preamble_before_heading(result.markdown)
-    validate_chunk_digest(markdown)
+    # A chunk note becomes a part note, so it must carry markers for exactly its pages (Q41).
+    validate_part(markdown, plan.page_start, plan.page_end)
     return markdown
+
+
+def _rerun_unusable_cached_chunks(
+    manifest: ChunkManifest, plans: list[ChunkPlan], cache_dir: Path
+) -> None:
+    """Send a cached chunk note that can't be a part note back to be generated again.
+
+    Chunk notes now carry markers for exactly their pages (Q41); a note an earlier app version
+    cached without them would fail the part check after the synthesis was already paid for.
+    A cached note counts as unusable if it is gone, unreadable or fails `validate_part`.
+    """
+    pending = {c["id"] for c in manifest.pending_chunks()}
+    for plan in plans:
+        if plan.chunk_id in pending:
+            continue
+        try:
+            note = (cache_dir / f"chunk-{plan.chunk_id}.md").read_text()
+            validate_part(note, plan.page_start, plan.page_end)
+        except (OSError, ValueError, DigestError) as exc:
+            manifest.mark_failed(plan.chunk_id, f"Cached chunk note is not usable: {exc}")
 
 
 def chunked_generate(
@@ -125,6 +140,7 @@ def _chunked_generate_locked(
         model_id=model_id,
     )
     total_pages = total_pages if total_pages is not None else page_offset + len(image_paths)
+    _rerun_unusable_cached_chunks(manifest, plans, cache_dir)
 
     todo = deque(plan_by_id[c["id"]] for c in manifest.pending_chunks())
     fut_plan: dict = {}
@@ -202,24 +218,18 @@ def _chunked_generate_locked(
 
     emitter.synthesis_started(course_dir=course_dir, chunk_count=len(plans))
     manifest.set_synthesis("pending")
-    window = PageRange(plans[0].page_start, plans[-1].page_end)
-    synth_prompt = build_synthesis_prompt(
-        source_name,
-        manifest.ordered_digests(),
-        page_start=window.start,
-        page_end=window.end,
-    )
-    try:
-        result = provider.run(
-            ProviderRequest(
-                prompt=synth_prompt,
-                model_id=model_id,
-                cwd=cwd,
-                cancel_check=cancel_requested,
-            )
+    parts = [
+        Part(
+            start=plan.page_start, end=plan.page_end, file="", kind="chunk",
+            markdown=(cache_dir / f"chunk-{plan.chunk_id}.md").read_text(),
         )
-        markdown = strip_preamble_before_heading(result.markdown)
-        validate_digest(markdown, page_range=window)
+        for plan in plans
+    ]
+    try:
+        markdown = build_digest(
+            parts, provider=provider, model_id=model_id, source_name=source_name,
+            cwd=cwd, cancel_check=cancel_requested,
+        )
     except ProviderCancelled:
         raise
     except Exception as e:

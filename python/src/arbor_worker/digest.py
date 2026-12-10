@@ -100,6 +100,18 @@ def _resolved_page_end(
     return page_start
 
 
+def _text_noun(processing_path: str) -> str:
+    """What the extracted text is: a .docx gives paragraph blocks, a .pptx gives slides."""
+    if processing_path == "docx_text":
+        return "document text (paragraph blocks)"
+    return "slide text"
+
+
+def _page_unit(processing_path: str) -> str:
+    """What one page of a text source is called: a slide for a .pptx, a page for a .docx."""
+    return "page" if processing_path == "docx_text" else "slide"
+
+
 def build_prompt(
     source_name: str,
     prep: PrepareResult,
@@ -119,7 +131,16 @@ def build_prompt(
     )
     if prep.text is not None:
         prompt += (
-            "\nThe extracted slide text is below between the markers. Base the notes on it.\n"
+            f"\nThe extracted {_text_noun(prep.processing_path)} is below between the markers. "
+            "Base the notes on it.\n"
+        )
+        if page_start > 1:
+            unit = _page_unit(prep.processing_path)
+            prompt += (
+                f"\nThis text starts at {unit} {page_start} of the source file. Write notes for "
+                f"this part only, and do not refer to earlier {unit}s you cannot see.\n"
+            )
+        prompt += (
             "-----BEGIN SOURCE TEXT-----\n"
             f"{prep.text}\n"
             "-----END SOURCE TEXT-----\n"
