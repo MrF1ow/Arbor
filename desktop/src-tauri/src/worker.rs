@@ -392,6 +392,12 @@ pub fn worker_deadline(sub_args: &[&str]) -> Duration {
         "reindex" => Duration::from_secs(300),
         // Renames files, commits, then reindexes the class.
         "rename-lecture" => Duration::from_secs(120),
+        // Reads every picked file that clashes with a source and fingerprints it page by page
+        // (a render per page, plus OCR for scanned pages), so the time grows with the page
+        // count, not with a fixed amount of work like the 30 s default allows. 10 minutes is
+        // twice `reindex`'s and covers several long scanned PDFs; past it the call fails as a
+        // whole and nothing is imported, which is the safe outcome (RFC I7).
+        "classify-import" => Duration::from_secs(600),
         "skill-install" | "skill-run" => Duration::from_secs(300),
         _ => Duration::from_secs(30),
     }
@@ -2996,6 +3002,13 @@ mod tests {
             Duration::from_secs(300)
         );
         assert_eq!(worker_deadline(&["library-show"]), Duration::from_secs(30));
+        // classify-import fingerprints every clashing file page by page.
+        assert_eq!(
+            worker_deadline(&[
+                "classify-import", "--root", "/k", "--course", "Bio", "--files-file", "/t/f.json"
+            ]),
+            Duration::from_secs(600)
+        );
     }
 
     #[cfg(unix)]

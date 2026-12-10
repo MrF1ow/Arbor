@@ -96,6 +96,7 @@ pub fn run() {
             course_meta::set_course_meta,
             commands::create_course,
             commands::import_sources,
+            commands::classify_import,
             commands::list_digests,
             commands::read_markdown,
             commands::read_study_json,

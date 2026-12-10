@@ -1077,7 +1077,9 @@ pub async fn list_courses(root: String) -> Result<Vec<String>, String> {
 
 const SOURCE_EXTENSIONS: &[&str] = &["pdf", "pptx", "docx"];
 
-fn unique_dest(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
+/// `<stem>-2.<ext>`, `-3`, ... the first name that is free on disk and not in `taken`
+/// (lowercased names, so a clash is judged as the manifest judges it, D16).
+fn unique_dest(dir: &Path, file_name: &std::ffi::OsStr, taken: &HashSet<String>) -> PathBuf {
     let path = Path::new(file_name);
     let stem = path
         .file_stem()
@@ -1090,8 +1092,8 @@ fn unique_dest(dir: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
             Some(ext) => format!("{stem}-{n}.{ext}"),
             None => format!("{stem}-{n}"),
         };
-        let candidate = dir.join(name);
-        if !candidate.exists() {
+        let candidate = dir.join(&name);
+        if !taken.contains(&name.to_lowercase()) && !candidate.exists() {
             return candidate;
         }
         n += 1;
@@ -1135,68 +1137,1276 @@ pub async fn create_course(root: String, name: String) -> Result<String, String>
     .await
 }
 
+/// What `import_sources` needs from the running app, passed in so a test needs no
+/// `AppHandle`.
+pub(crate) struct ImportEnv<'a> {
+    /// The library's worker runs over SSH: `choices` is ignored and the import copies as it
+    /// always did (D23).
+    pub remote: bool,
+    /// A job runs or waits in this class (D3).
+    pub class_busy: &'a dyn Fn() -> bool,
+    /// How long to wait for the repo lock before giving up.
+    pub repo_lock_timeout: std::time::Duration,
+    /// How long to wait for the flags lock before giving up (the file's protocol says 5 s).
+    pub flags_lock_timeout: std::time::Duration,
+}
+
+/// A sync can hold the repo lock for as long as a fetch takes: wait a while for it, then say
+/// so, rather than leave an import hanging behind a stuck one.
+const REPO_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const JOB_RUNNING_IN_CLASS: &str = "A job is running in this class. Try again when it finishes.";
+
+/// Import files into a class (RFC I6).
+///
+/// `choices` maps a picked path to what to do when its name matches a source already in the
+/// class: `update | rebuild | keep_both | replace | skip`. With no choice a clashing file is
+/// kept as a second file and nothing is overwritten. Returns the stored file names, as before.
+///
+/// Only `update`, `rebuild` and `replace` write onto a stored file, and they do it through a
+/// temp file renamed over it. Every other copy creates its destination exclusively and, when
+/// the name has been taken since the scan, lands under the next free one.
+///
+/// An import that fails partway stops with an error and takes back the files it created and
+/// their flags, so trying again can't store a file twice (C75). A stored file that an
+/// `update`, `rebuild` or `replace` already wrote over stays written: its old bytes are gone,
+/// and the same pick written again changes nothing more.
 #[tauri::command]
 pub async fn import_sources(
+    app: tauri::AppHandle,
     root: String,
     course: String,
     paths: Vec<String>,
     subfolder: Option<String>,
+    choices: Option<HashMap<String, String>>,
 ) -> Result<Vec<String>, String> {
     spawn_blocking_cmd(move || {
-        validate_path_component(&course, "course name")?;
-        let course_dir = Path::new(&root).join(&course);
-        if !course_dir.is_dir() {
-            return Err(format!("Class not found: {course}"));
+        let remote = root_is_remote(&app, &root);
+        let busy = || {
+            app.state::<JobHub>()
+                .read(|scheduler| scheduler.is_active_for(&root, Some(&course)))
+        };
+        let env = ImportEnv {
+            remote,
+            class_busy: &busy,
+            repo_lock_timeout: REPO_LOCK_WAIT,
+            flags_lock_timeout: source_flags::LOCK_TIMEOUT,
+        };
+        import_sources_in(
+            &root,
+            &course,
+            paths,
+            subfolder.as_deref(),
+            &choices.unwrap_or_default(),
+            &env,
+        )
+    })
+    .await
+}
+
+/// Whether the library's saved worker runs over SSH. A dangling worker id counts as local:
+/// import has never needed the worker, and the files are on this machine either way.
+fn root_is_remote(app: &tauri::AppHandle, root: &str) -> bool {
+    matches!(
+        settings::transport_for_root(&settings::load(app), root),
+        Ok(WorkerTransport::Ssh { .. })
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportChoice {
+    Update,
+    Rebuild,
+    KeepBoth,
+    Replace,
+    Skip,
+}
+
+fn parse_import_choice(value: &str) -> Result<ImportChoice, String> {
+    match value {
+        "update" => Ok(ImportChoice::Update),
+        "rebuild" => Ok(ImportChoice::Rebuild),
+        "keep_both" => Ok(ImportChoice::KeepBoth),
+        "replace" => Ok(ImportChoice::Replace),
+        "skip" => Ok(ImportChoice::Skip),
+        other => Err(format!("Invalid choice: {other}")),
+    }
+}
+
+/// The flag an import sets on a source, with the source's path relative to the library root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlagChange {
+    Rebuild,
+    ReplacePending,
+}
+
+impl FlagChange {
+    fn apply(self, flags: &mut source_flags::SourceFlags) {
+        match self {
+            FlagChange::Rebuild => flags.rebuild = true,
+            FlagChange::ReplacePending => flags.replace_pending = true,
         }
-        let subfolder_name = subfolder.as_deref();
-        if let Some(sub) = subfolder_name {
-            validate_import_subfolder(sub)?;
-        }
-        let mut dest_dir = course_dir;
-        if let Some(sub) = subfolder_name {
-            dest_dir = dest_dir.join(sub);
-        }
-        for src in &paths {
-            let src_path = Path::new(src);
-            if !src_path.is_file() {
-                return Err(format!("File not found: {src}"));
-            }
-            let ext = src_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !SOURCE_EXTENSIONS.contains(&ext.as_str()) {
-                return Err(format!("Unsupported file type: {src}"));
-            }
-        }
-        if subfolder_name.is_some() && !dest_dir.is_dir() {
-            std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
-        }
-        let mut imported = Vec::new();
-        let mut used_names: HashSet<String> = HashSet::new();
-        for src in paths {
-            let src_path = Path::new(&src);
-            let file_name = src_path
-                .file_name()
-                .ok_or_else(|| format!("Invalid path: {src}"))?;
-            let name_key = file_name.to_string_lossy().to_ascii_lowercase();
-            if path_is_under(src_path, &dest_dir) {
-                imported.push(file_name.to_string_lossy().into_owned());
-                used_names.insert(name_key);
+    }
+}
+
+/// What the import reads from `arbor-course.json` (D16, Q26, Q35, Q49): the sources, each with
+/// its latest stored hash, and the digest files their records name. Everything else in the
+/// manifest, the added `lectures` map included, is ignored. A manifest that can't be read
+/// counts as no manifest, as for `list_digests`.
+#[derive(Default)]
+struct ImportManifest {
+    /// Every source the manifest knows, a `sources` key or a record's `source_path`, whether
+    /// or not its file is still on disk. The value is the source's latest hash: its `sources`
+    /// entry's, else, for a manifest from before those entries, its latest record's (Q58).
+    sources: std::collections::BTreeMap<String, Option<String>>,
+    digests: HashMap<String, Vec<String>>,
+}
+
+impl ImportManifest {
+    fn read(course_dir: &Path) -> Self {
+        let mut manifest = ImportManifest::default();
+        let Ok(text) = std::fs::read_to_string(course_dir.join("arbor-course.json")) else {
+            return manifest;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return manifest;
+        };
+        let mut record_hash: HashMap<String, String> = HashMap::new();
+        for record in doc
+            .get("records")
+            .and_then(|r| r.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(source) = record.get("source_path").and_then(|v| v.as_str()) else {
                 continue;
+            };
+            manifest.sources.entry(source.to_string()).or_insert(None);
+            if let Some(hash) = record.get("source_hash").and_then(|v| v.as_str()) {
+                record_hash.insert(source.to_string(), hash.to_string());
             }
-            let dest = if used_names.contains(&name_key) {
-                unique_dest(&dest_dir, file_name)
+            if let Some(digest) = record.get("digest_file").and_then(|v| v.as_str()) {
+                manifest
+                    .digests
+                    .entry(source.to_string())
+                    .or_default()
+                    .push(digest.to_string());
+            }
+        }
+        for (key, entry) in doc
+            .get("sources")
+            .and_then(|s| s.as_object())
+            .into_iter()
+            .flatten()
+        {
+            let hash = entry
+                .get("source_hash")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            manifest.sources.insert(key.clone(), hash);
+        }
+        for (source, hash) in manifest.sources.iter_mut() {
+            if hash.is_none() {
+                *hash = record_hash.get(source).cloned();
+            }
+        }
+        manifest
+    }
+
+    /// A source has a lecture while one of its records' digest files is still there (C32).
+    fn has_lecture(&self, course_dir: &Path, source: &str) -> bool {
+        self.digests
+            .get(source)
+            .is_some_and(|files| files.iter().any(|file| course_dir.join(file).is_file()))
+    }
+}
+
+/// The source a picked name clashes with (D16).
+struct Clash {
+    /// Its path relative to the library root, spelled as stored: where Update, Rebuild and
+    /// Replace write, and the key of its flags.
+    stored_rel: String,
+    /// Its latest stored hash, when the manifest has the source.
+    hash: Option<String>,
+    has_lecture: bool,
+}
+
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// What the import knows about the import folder before it copies anything.
+struct ImportScan {
+    /// The folder as the manifest spells it: `Biology` or `Biology/Unit 2`.
+    folder: String,
+    course_dir: PathBuf,
+    manifest: ImportManifest,
+    /// The names of the regular files in the folder, a link to one included. Only these can
+    /// clash on disk, as in the worker's `_on_disk`: a folder named `x.pdf` is not a source.
+    disk_files: Vec<String>,
+    /// Lowercased names a new file can't take: anything on disk (a folder too, which a file
+    /// can't be written over), in the manifest, or given to an earlier file of this batch.
+    taken: HashSet<String>,
+    /// Lowercased names this batch writes to, or leaves where they are (a picked file that
+    /// is already in the folder).
+    written: HashSet<String>,
+}
+
+impl ImportScan {
+    fn new(course_dir: &Path, course: &str, subfolder: Option<&str>, dest_dir: &Path) -> Self {
+        let folder = match subfolder {
+            Some(sub) => format!("{course}/{sub}"),
+            None => course.to_string(),
+        };
+        let manifest = ImportManifest::read(course_dir);
+        let mut on_disk: Vec<(String, PathBuf)> = std::fs::read_dir(dest_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut taken: HashSet<String> = on_disk.iter().map(|(n, _)| n.to_lowercase()).collect();
+        // `metadata` follows links, as the worker's `is_file()` does.
+        on_disk.retain(|(_, path)| std::fs::metadata(path).is_ok_and(|m| m.is_file()));
+        let disk_files = on_disk.into_iter().map(|(name, _)| name).collect();
+        taken.extend(
+            manifest
+                .sources
+                .keys()
+                .filter(|key| parent_of(key) == folder)
+                .map(|key| name_of(key).to_lowercase()),
+        );
+        ImportScan {
+            folder,
+            course_dir: course_dir.to_path_buf(),
+            manifest,
+            disk_files,
+            taken,
+            written: HashSet::new(),
+        }
+    }
+
+    /// The source in this folder with this name, compared lowercased: one in the manifest,
+    /// else a file on disk that has no manifest entry (D16, D21). Where several match, the
+    /// one spelled as the picked name, else the first.
+    fn find_clash(&self, name: &str) -> Option<Clash> {
+        let key = name.to_lowercase();
+        let exact = format!("{}/{name}", self.folder);
+        let stored: Vec<&String> = self
+            .manifest
+            .sources
+            .keys()
+            .filter(|path| parent_of(path) == self.folder && name_of(path).to_lowercase() == key)
+            .collect();
+        if !stored.is_empty() {
+            let source = stored
+                .iter()
+                .find(|path| ***path == exact)
+                .unwrap_or(&stored[0]);
+            return Some(Clash {
+                stored_rel: (*source).clone(),
+                hash: self.manifest.sources[*source].clone(),
+                has_lecture: self.manifest.has_lecture(&self.course_dir, source),
+            });
+        }
+        let mut on_disk: Vec<&String> = self
+            .disk_files
+            .iter()
+            .filter(|disk| disk.to_lowercase() == key)
+            .collect();
+        on_disk.sort();
+        let found = on_disk
+            .iter()
+            .find(|disk| ***disk == name)
+            .or_else(|| on_disk.first())?;
+        Some(Clash {
+            stored_rel: format!("{}/{found}", self.folder),
+            hash: None,
+            has_lecture: false,
+        })
+    }
+}
+
+enum CopyKind {
+    /// A new file, or a second file kept beside a clashing one. It is created exclusively, so
+    /// it never replaces anything: a name taken by the time of the copy sends it to the next
+    /// free one (and `auto_name` is set on whatever name it lands under).
+    Create { auto_name: bool },
+    /// Update, Rebuild and Replace: the one copy that writes onto a stored source. Its flag,
+    /// a path relative to the library root, is set before the copy and taken back if it fails.
+    Overwrite { flag: Option<(String, FlagChange)> },
+}
+
+struct CopyStep {
+    src: PathBuf,
+    /// Where the plan puts it; a `Create` that finds the name taken lands elsewhere.
+    dest: PathBuf,
+    kind: CopyKind,
+}
+
+impl CopyStep {
+    /// The file clashed with a source: its copy and flag happen under the repo lock.
+    fn clashes(&self) -> bool {
+        matches!(
+            self.kind,
+            CopyKind::Create { auto_name: true } | CopyKind::Overwrite { .. }
+        )
+    }
+
+    /// The copy writes over a stored source, so it can't run while a job works in the class.
+    fn overwrites(&self) -> bool {
+        matches!(self.kind, CopyKind::Overwrite { .. })
+    }
+
+    /// The copy comes with a flag write, so the flags file has to be one Arbor can change.
+    fn sets_a_flag(&self) -> bool {
+        matches!(
+            self.kind,
+            CopyKind::Create { auto_name: true } | CopyKind::Overwrite { flag: Some(_) }
+        )
+    }
+}
+
+/// A file this import created, kept so a failure later in the batch can take it back.
+struct CreatedCopy {
+    path: PathBuf,
+    /// Its source path relative to the root and the flags it had before this import set
+    /// `auto_name` on it, once that was done.
+    flagged: Option<(String, source_flags::SourceFlags)>,
+}
+
+/// Take back what a failed import made, so a retry finds the library as it was: the files it
+/// created (made exclusively, so they are its own to remove) and the flags it set on them.
+/// A file that was stored before, or that another writer put there, is never touched, and
+/// neither is a stored file an update wrote over: only the file's old bytes could undo that.
+/// Best effort. The flags are put back only until one can't be, so a flags lock that stays
+/// held costs one wait and not one per file.
+fn take_back_copies(
+    root: &str,
+    created: Vec<CreatedCopy>,
+    flags_lock_timeout: std::time::Duration,
+) {
+    let mut flagged = Vec::new();
+    for copy in created.into_iter().rev() {
+        let _ = std::fs::remove_file(&copy.path);
+        flagged.extend(copy.flagged);
+    }
+    for (rel, before) in flagged {
+        let put_back = source_flags::update_flags_within(
+            root,
+            &rel,
+            |flags| *flags = before,
+            flags_lock_timeout,
+        );
+        if put_back.is_err() {
+            break;
+        }
+    }
+}
+
+enum ImportStep {
+    /// The picked file is already in the import folder: it stays where it is.
+    InPlace(String),
+    Skip,
+    Copy(CopyStep),
+}
+
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// What a picked file looked like when it was read: a file with the same length and
+/// modification time later has the same bytes, as far as an import can tell.
+#[derive(PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<FileStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+}
+
+/// The SHA-256 of each picked file an import has read (C74). The first plan runs before the
+/// repo lock and the plan under it runs again from the library as it is then; the lock holds
+/// up syncs and job launches, so the second plan must not read a big file a second time. A
+/// file that changed since it was read (another length or modification time) is read again.
+struct PickedHashes<'a> {
+    hash: &'a dyn Fn(&Path) -> std::io::Result<String>,
+    known: HashMap<PathBuf, (FileStamp, String)>,
+}
+
+impl<'a> PickedHashes<'a> {
+    fn new(hash: &'a dyn Fn(&Path) -> std::io::Result<String>) -> Self {
+        PickedHashes {
+            hash,
+            known: HashMap::new(),
+        }
+    }
+
+    fn of(&mut self, path: &Path) -> std::io::Result<String> {
+        // The stamp is taken before the read: a file that changes while it is read then
+        // differs from its stamp, and is read again.
+        let stamp = FileStamp::of(path);
+        if let (Some(stamp), Some((known, hash))) = (&stamp, self.known.get(path)) {
+            if known == stamp {
+                return Ok(hash.clone());
+            }
+        }
+        let hash = (self.hash)(path)?;
+        if let Some(stamp) = stamp {
+            self.known.insert(path.to_path_buf(), (stamp, hash.clone()));
+        }
+        Ok(hash)
+    }
+}
+
+/// Decide, before anything is copied, what happens to each picked file (D3, D16, I6).
+fn plan_import(
+    root: &str,
+    scan: &mut ImportScan,
+    dest_dir: &Path,
+    paths: &[String],
+    choices: &HashMap<String, ImportChoice>,
+    hashes: &mut PickedHashes,
+) -> Result<Vec<ImportStep>, String> {
+    let mut steps = Vec::new();
+    for src in paths {
+        let src_path = Path::new(src);
+        let file_name = src_path
+            .file_name()
+            .ok_or_else(|| format!("Invalid path: {src}"))?;
+        let name = file_name.to_string_lossy().into_owned();
+        let key = name.to_lowercase();
+        // A file already inside the import folder is not a clash: it stays where it is.
+        if path_is_under(src_path, dest_dir) {
+            scan.written.insert(key);
+            steps.push(ImportStep::InPlace(name));
+            continue;
+        }
+        let Some(clash) = scan.find_clash(&name) else {
+            // Nothing stored has this name. Two new files that share one still get `-2`.
+            let dest = if scan.taken.contains(&key) {
+                unique_dest(dest_dir, file_name, &scan.taken)
             } else {
                 dest_dir.join(file_name)
             };
-            std::fs::copy(src_path, &dest).map_err(|e| e.to_string())?;
             let out_name = dest_file_name(&dest)?;
-            used_names.insert(name_key);
-            imported.push(out_name);
+            scan.taken.insert(out_name.to_lowercase());
+            scan.written.insert(out_name.to_lowercase());
+            steps.push(ImportStep::Copy(CopyStep {
+                src: src_path.to_path_buf(),
+                dest,
+                kind: CopyKind::Create { auto_name: false },
+            }));
+            continue;
+        };
+        let mut choice = choices.get(src).copied().unwrap_or(ImportChoice::KeepBoth);
+        if choice == ImportChoice::Skip {
+            steps.push(ImportStep::Skip);
+            continue;
         }
-        Ok(imported)
+        // The same bytes as the source's latest version: nothing to import (Q26, Q58).
+        if let Some(stored_hash) = &clash.hash {
+            let picked = hashes
+                .of(src_path)
+                .map_err(|e| format!("Couldn't read {name}: {e}"))?;
+            if picked == *stored_hash {
+                steps.push(ImportStep::Skip);
+                continue;
+            }
+        }
+        if !clash.has_lecture && matches!(choice, ImportChoice::Rebuild | ImportChoice::Replace) {
+            choice = ImportChoice::Update; // no lecture to rebuild or reset
+        }
+        if choice != ImportChoice::KeepBoth && scan.written.contains(&key) {
+            // An earlier file of this batch already took the stored file's name.
+            choice = ImportChoice::KeepBoth;
+        }
+        if choice == ImportChoice::KeepBoth {
+            let dest = unique_dest(dest_dir, file_name, &scan.taken);
+            let out_name = dest_file_name(&dest)?;
+            scan.taken.insert(out_name.to_lowercase());
+            scan.written.insert(out_name.to_lowercase());
+            steps.push(ImportStep::Copy(CopyStep {
+                src: src_path.to_path_buf(),
+                dest,
+                kind: CopyKind::Create { auto_name: true },
+            }));
+            continue;
+        }
+        scan.written.insert(key);
+        let flag = match choice {
+            ImportChoice::Rebuild => Some((clash.stored_rel.clone(), FlagChange::Rebuild)),
+            ImportChoice::Replace => Some((clash.stored_rel.clone(), FlagChange::ReplacePending)),
+            _ => None,
+        };
+        steps.push(ImportStep::Copy(CopyStep {
+            src: src_path.to_path_buf(),
+            dest: Path::new(root).join(&clash.stored_rel),
+            kind: CopyKind::Overwrite { flag },
+        }));
+    }
+    Ok(steps)
+}
+
+/// Hold the library's repo lock, the flock the worker's commits and syncs share, until the
+/// returned file is dropped. A library with no git directory has no lock: `None`.
+fn hold_repo_lock(root: &Path, timeout: std::time::Duration) -> Result<Option<std::fs::File>, String> {
+    let Some(path) = jobs::repo_lock_path(root) else {
+        return Ok(None);
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("Couldn't open the library's lock: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err("The library is busy. Try again in a moment.".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!("Couldn't lock the library: {error}"));
+            }
+        }
+    }
+}
+
+/// The repo lock, taken the first time it is needed and held until this drops. An import that
+/// clashes with a stored source takes it up front; one that only adds new files takes it only
+/// if a name turns out to be taken at copy time, so a plain import never waits for a sync.
+struct RepoLockHold<'a> {
+    root: &'a Path,
+    timeout: std::time::Duration,
+    /// `Some(None)`: taken, but the library has no git directory, so there is no lock to hold.
+    held: Option<Option<std::fs::File>>,
+}
+
+impl<'a> RepoLockHold<'a> {
+    fn new(root: &'a Path, timeout: std::time::Duration) -> Self {
+        RepoLockHold {
+            root,
+            timeout,
+            held: None,
+        }
+    }
+
+    fn take(&mut self) -> Result<(), String> {
+        if self.held.is_none() {
+            self.held = Some(hold_repo_lock(self.root, self.timeout)?);
+        }
+        Ok(())
+    }
+}
+
+/// Copy `src` to `dest`, which must not exist: it is created exclusively (`O_EXCL`), so a file
+/// already there, or one a sync or a cloud client puts there meanwhile, is never written over.
+/// Whatever was half written when the copy fails is removed, and it is ours to remove: this
+/// call made it. The error is `AlreadyExists` when the name is taken.
+fn copy_new(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    // `std::fs::copy` gives the copy the source's permissions; so does this.
+    let copied = std::io::copy(&mut input, &mut output)
+        .and_then(|_| output.set_permissions(input.metadata()?.permissions()));
+    if let Err(error) = copied {
+        drop(output);
+        let _ = std::fs::remove_file(dest);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Copy `src` to `dest`, or, when that name is taken by the time of the copy, to the next
+/// free `-2`, `-3`, ... as a file kept beside another is named (D19). Returns where the file
+/// landed and whether that is not `dest`. `on_taken` runs the first time a name is found
+/// taken, before the next one is made: a file that has to be renamed is written under the
+/// repo lock, and the caller takes it there.
+fn copy_to_free_name(
+    src: &Path,
+    dest: PathBuf,
+    taken: &mut HashSet<String>,
+    on_taken: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<(PathBuf, bool), String> {
+    let file_name = src
+        .file_name()
+        .ok_or_else(|| format!("Invalid path: {}", src.display()))?;
+    let dir = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut dest = dest;
+    let mut moved = false;
+    loop {
+        match copy_new(src, &dest) {
+            Ok(()) => return Ok((dest, moved)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                on_taken()?;
+                taken.insert(dest_file_name(&dest)?.to_lowercase());
+                dest = unique_dest(&dir, file_name, taken);
+                moved = true;
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Couldn't copy {}: {error}",
+                    file_name.to_string_lossy()
+                ));
+            }
+        }
+    }
+}
+
+/// How many bytes of the stored file's name its temp file's name keeps (see
+/// `overwrite_via_temp`): 1 for the dot, 11 for `.arbor-tmp-`, at most 10 + 1 + 32 + 1 + 20
+/// for the rest, so the whole name is at most 176 bytes.
+const TEMP_NAME_PART_MAX: usize = 100;
+
+/// The first `max` bytes of `text`, or fewer when `max` falls inside a character.
+fn truncate_on_char_boundary(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Put a file at `dest` by writing a temp file beside it and renaming that over `dest`, so a
+/// copy that fails partway leaves the old `dest` whole and no temp behind. `fill` writes the
+/// temp file, which does not exist yet.
+fn overwrite_via_temp(
+    dest: &Path,
+    fill: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    // A hidden name that no supported extension ends, so nothing mistakes it for a source.
+    // It names the file it is for, but only the first bytes of that name: a file name is at
+    // most 255 bytes and a stored source can have one of 250, so the whole name plus the
+    // suffix would not fit. What is left of the 255 is more than the suffix ever takes (the
+    // process id is 10 digits, the nanoseconds 32 hex digits, the count 20 digits).
+    let dest_name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let temp = dest.with_file_name(format!(
+        ".{}.arbor-tmp-{}-{nanos:x}-{}",
+        truncate_on_char_boundary(&dest_name, TEMP_NAME_PART_MAX),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = fill(&temp).and_then(|()| std::fs::rename(&temp, dest));
+    // An `AlreadyExists` means the name was not ours to begin with: leave that file alone.
+    if let Err(error) = &result {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+    result
+}
+
+pub(crate) fn import_sources_in(
+    root: &str,
+    course: &str,
+    paths: Vec<String>,
+    subfolder: Option<&str>,
+    choices: &HashMap<String, String>,
+    env: &ImportEnv,
+) -> Result<Vec<String>, String> {
+    import_sources_hashing(root, course, paths, subfolder, choices, env, &file_sha256)
+}
+
+/// `import_sources_in` with the hash of a picked file taken by `hash`, so a test can count
+/// the reads of the picked files.
+fn import_sources_hashing(
+    root: &str,
+    course: &str,
+    paths: Vec<String>,
+    subfolder: Option<&str>,
+    choices: &HashMap<String, String>,
+    env: &ImportEnv,
+    hash: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<Vec<String>, String> {
+    validate_path_component(course, "course name")?;
+    let course_dir = Path::new(root).join(course);
+    if !course_dir.is_dir() {
+        return Err(format!("Class not found: {course}"));
+    }
+    if let Some(sub) = subfolder {
+        validate_import_subfolder(sub)?;
+    }
+    let mut dest_dir = course_dir.clone();
+    if let Some(sub) = subfolder {
+        dest_dir = dest_dir.join(sub);
+    }
+    for src in &paths {
+        let src_path = Path::new(src);
+        if !src_path.is_file() {
+            return Err(format!("File not found: {src}"));
+        }
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !SOURCE_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(format!("Unsupported file type: {src}"));
+        }
+    }
+    if env.remote {
+        // D23: a remote worker never sees the flags or the part notes, so there are no
+        // choices: the import is the one it always was.
+        if subfolder.is_some() && !dest_dir.is_dir() {
+            std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+        }
+        return import_overwriting(&dest_dir, paths);
+    }
+    // A key that is not a picked path is ignored; a value that is not a choice is an error,
+    // and no file has been copied yet (Q34).
+    let mut parsed: HashMap<String, ImportChoice> = HashMap::new();
+    for src in &paths {
+        if let Some(value) = choices.get(src) {
+            parsed.insert(src.clone(), parse_import_choice(value)?);
+        }
+    }
+
+    let mut hashes = PickedHashes::new(hash);
+    let mut scan = ImportScan::new(&course_dir, course, subfolder, &dest_dir);
+    let mut steps = plan_import(root, &mut scan, &dest_dir, &paths, &parsed, &mut hashes)?;
+
+    // The copy and the flag write that goes with it run under the repo lock, so a job that
+    // starts meanwhile starts after both (jobs::launch_ticket waits on the same lock), and the
+    // class is checked for a running job under it (D3).
+    let mut repo_lock = RepoLockHold::new(Path::new(root), env.repo_lock_timeout);
+    if steps
+        .iter()
+        .any(|step| matches!(step, ImportStep::Copy(copy) if copy.clashes()))
+    {
+        repo_lock.take()?;
+        // The wait for the lock can be as long as a sync (up to the timeout), and the sync
+        // may pull a new manifest or files. What decides an overwrite, a flag or the busy
+        // refusal is the library as it is now that nothing else writes it: plan again (C64).
+        // The plan above only found out that the lock is needed. A picked file's hash is not
+        // read again unless the file changed meanwhile (C74).
+        scan = ImportScan::new(&course_dir, course, subfolder, &dest_dir);
+        steps = plan_import(root, &mut scan, &dest_dir, &paths, &parsed, &mut hashes)?;
+    }
+    if steps
+        .iter()
+        .any(|step| matches!(step, ImportStep::Copy(copy) if copy.overwrites()))
+        && (env.class_busy)()
+    {
+        return Err(JOB_RUNNING_IN_CLASS.into());
+    }
+    // A flags file Arbor won't change fails the import at its first flag write: say so before
+    // anything is copied (C75).
+    if steps
+        .iter()
+        .any(|step| matches!(step, ImportStep::Copy(copy) if copy.sets_a_flag()))
+    {
+        source_flags::ensure_readable(root)?;
+    }
+    if steps.iter().any(|step| matches!(step, ImportStep::Copy(_))) && !dest_dir.is_dir() {
+        std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+    }
+
+    // A failure partway (a flags lock that stays held, a repo lock that does, a copy that
+    // fails) leaves no new file behind. The repo lock is still held while they are taken back.
+    let mut created = Vec::new();
+    let result = run_import_steps(root, steps, &mut scan, &mut repo_lock, env, &mut created);
+    if result.is_err() {
+        take_back_copies(root, created, env.flags_lock_timeout);
+    }
+    result
+}
+
+/// Do what the plan says, in order, noting each file it creates in `created`.
+fn run_import_steps(
+    root: &str,
+    steps: Vec<ImportStep>,
+    scan: &mut ImportScan,
+    repo_lock: &mut RepoLockHold,
+    env: &ImportEnv,
+    created: &mut Vec<CreatedCopy>,
+) -> Result<Vec<String>, String> {
+    let flags = |rel: &str, change: FlagChange| {
+        source_flags::update_flags_within(
+            root,
+            rel,
+            |flags| change.apply(flags),
+            env.flags_lock_timeout,
+        )
+    };
+    let mut imported = Vec::new();
+    for step in steps {
+        match step {
+            ImportStep::InPlace(name) => imported.push(name),
+            ImportStep::Skip => {}
+            ImportStep::Copy(copy) => match copy.kind {
+                CopyKind::Create { auto_name } => {
+                    // Nothing here replaces a file: a name taken since the scan (a file that
+                    // landed meanwhile, a name the filesystem folds onto another) gives the
+                    // file the next free one, flagged like a file kept beside another.
+                    let (dest, moved) = copy_to_free_name(
+                        &copy.src,
+                        copy.dest,
+                        &mut scan.taken,
+                        &mut || repo_lock.take(),
+                    )?;
+                    let made = created.len();
+                    created.push(CreatedCopy {
+                        path: dest.clone(),
+                        flagged: None,
+                    });
+                    let out_name = dest_file_name(&dest)?;
+                    let rel = format!("{}/{out_name}", scan.folder);
+                    // The copy made a new file, so flags already kept for its path belong to
+                    // a file that is gone (a kept copy deleted before it was digested, or one
+                    // a failed import took back without its flag): the new file gets exactly
+                    // the flags this import means, and a file that didn't clash keeps the name
+                    // the user gave it (C78). Only a leftover entry costs a lock and a write.
+                    let wanted = source_flags::SourceFlags {
+                        auto_name: auto_name || moved,
+                        ..Default::default()
+                    };
+                    if wanted.auto_name || source_flags::read_flags(root, &rel) != wanted {
+                        repo_lock.take()?;
+                        let before = source_flags::update_flags_within(
+                            root,
+                            &rel,
+                            |flags| *flags = wanted,
+                            env.flags_lock_timeout,
+                        )?;
+                        created[made].flagged = Some((rel, before));
+                    }
+                    imported.push(out_name);
+                }
+                CopyKind::Overwrite { flag } => {
+                    let out_name = dest_file_name(&copy.dest)?;
+                    // The flag goes first, so a failed flag write leaves the stored file as
+                    // it was; a failed copy takes it back.
+                    let before = match &flag {
+                        Some((rel, change)) => Some(flags(rel, *change)?),
+                        None => None,
+                    };
+                    let copied = overwrite_via_temp(&copy.dest, |temp| copy_new(&copy.src, temp));
+                    if let Err(error) = copied {
+                        if let (Some((rel, _)), Some(before)) = (&flag, before) {
+                            let _ = source_flags::update_flags_within(
+                                root,
+                                rel,
+                                |flags| *flags = before,
+                                env.flags_lock_timeout,
+                            );
+                        }
+                        return Err(format!("Couldn't copy {out_name}: {error}"));
+                    }
+                    imported.push(out_name);
+                }
+            },
+        }
+    }
+    Ok(imported)
+}
+
+/// The import as it was before choices: a file takes its own name and replaces whatever has
+/// it, and a name used twice in one batch gets `-2`. Used with an SSH worker (D23).
+fn import_overwriting(dest_dir: &Path, paths: Vec<String>) -> Result<Vec<String>, String> {
+    let mut imported = Vec::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+    for src in paths {
+        let src_path = Path::new(&src);
+        let file_name = src_path
+            .file_name()
+            .ok_or_else(|| format!("Invalid path: {src}"))?;
+        let name_key = file_name.to_string_lossy().to_ascii_lowercase();
+        if path_is_under(src_path, dest_dir) {
+            imported.push(file_name.to_string_lossy().into_owned());
+            used_names.insert(name_key);
+            continue;
+        }
+        let dest = if used_names.contains(&name_key) {
+            unique_dest(dest_dir, file_name, &HashSet::new())
+        } else {
+            dest_dir.join(file_name)
+        };
+        std::fs::copy(src_path, &dest).map_err(|e| e.to_string())?;
+        let out_name = dest_file_name(&dest)?;
+        used_names.insert(name_key);
+        imported.push(out_name);
+    }
+    Ok(imported)
+}
+
+/// Per-source flags kept on this machine (RFC I1, Q57, Q70).
+///
+/// The file, its format and its lock protocol are the worker's `source_flags.py`, which
+/// writes it too: `<root>/.arbor/users/<user>/local/source-flags.json`, a JSON object keyed by
+/// the source's path relative to the library root. A writer takes `source-flags.lock` (flock,
+/// retried every 20 ms for up to 5 s), re-reads the file, changes one entry and writes the
+/// file back by renaming a temp file over it. A reader takes no lock.
+pub(crate) mod source_flags {
+    use serde_json::{Map, Value};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+    const LOCK_POLL: Duration = Duration::from_millis(20);
+    const FLAGS_FILENAME: &str = "source-flags.json";
+    const LOCK_FILENAME: &str = "source-flags.lock";
+    const LOCK_FAILED_MESSAGE: &str = "Couldn't update the library's flags. Try again.";
+    /// The line the worker keeps in `.git/info/exclude` so the flags never sync.
+    const LOCAL_STATE_GIT_EXCLUDE: &str = ".arbor/users/*/local/";
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct SourceFlags {
+        /// Rename this source after its lecture's title once the library is idle.
+        pub auto_name: bool,
+        /// Digest the whole file again into the lecture's existing digest file.
+        pub rebuild: bool,
+        /// Replace was confirmed and the file copied, but the lecture is not reset yet.
+        pub replace_pending: bool,
+    }
+
+    impl SourceFlags {
+        fn from_value(value: Option<&Value>) -> Self {
+            let flag = |name: &str| {
+                value
+                    .and_then(|v| v.get(name))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
+            SourceFlags {
+                auto_name: flag("auto_name"),
+                rebuild: flag("rebuild"),
+                replace_pending: flag("replace_pending"),
+            }
+        }
+
+        /// The entry as written, or `None` when every flag is false: such an entry is removed.
+        fn to_value(self) -> Option<Value> {
+            if !(self.auto_name || self.rebuild || self.replace_pending) {
+                return None;
+            }
+            Some(serde_json::json!({
+                "auto_name": self.auto_name,
+                "rebuild": self.rebuild,
+                "replace_pending": self.replace_pending,
+            }))
+        }
+    }
+
+    pub fn flags_path(root: &str) -> Result<PathBuf, String> {
+        Ok(Path::new(root)
+            .join(".arbor")
+            .join("users")
+            .join(super::git_user_dirname(root)?)
+            .join("local")
+            .join(FLAGS_FILENAME))
+    }
+
+    /// The file's JSON object. A missing file reads as `{}`; one that is not a JSON object
+    /// is an error, because writing only our key would delete every other entry.
+    fn read_object(path: &Path) -> Result<Map<String, Value>, ()> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+            Err(_) => return Err(()),
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => Ok(map),
+            _ => Err(()),
+        }
+    }
+
+    fn damaged_message(path: &Path) -> String {
+        format!(
+            "The library's flags file {} is damaged, so Arbor won't change it. \
+             Fix or delete it, then try again.",
+            path.display()
+        )
+    }
+
+    /// Whether Arbor can change the flags file: a missing file can, one that is not a JSON
+    /// object can't. A writer finds that out at its first write, so an import asks first.
+    pub fn ensure_readable(root: &str) -> Result<(), String> {
+        let path = flags_path(root)?;
+        read_object(&path)
+            .map(|_| ())
+            .map_err(|()| damaged_message(&path))
+    }
+
+    /// A source's flags. A reader takes no lock, and treats an unreadable file as empty.
+    pub fn read_flags(root: &str, source_path: &str) -> SourceFlags {
+        let Ok(path) = flags_path(root) else {
+            return SourceFlags::default();
+        };
+        let data = read_object(&path).unwrap_or_default();
+        SourceFlags::from_value(data.get(source_path))
+    }
+
+    /// Change one source's flags in one locked read-modify-write and return what they were
+    /// before, so a caller can put them back. Nothing is written when nothing changes.
+    pub fn update_flags_within(
+        root: &str,
+        source_path: &str,
+        change: impl FnOnce(&mut SourceFlags),
+        timeout: Duration,
+    ) -> Result<SourceFlags, String> {
+        let path = flags_path(root)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| "Invalid flags path".to_string())?;
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            ensure_local_state_excluded(Path::new(root));
+        }
+        let _lock = lock_exclusive(&dir.join(LOCK_FILENAME), timeout)?;
+        let mut data = read_object(&path).map_err(|()| damaged_message(&path))?;
+        let before = data.get(source_path).cloned();
+        let before_flags = SourceFlags::from_value(before.as_ref());
+        let mut flags = before_flags;
+        change(&mut flags);
+        match flags.to_value() {
+            Some(entry) => {
+                data.insert(source_path.to_string(), entry);
+            }
+            None => {
+                data.remove(source_path);
+            }
+        }
+        if data.get(source_path) != before.as_ref() {
+            let text = serde_json::to_string_pretty(&Value::Object(data))
+                .map_err(|e| e.to_string())?;
+            write_atomic(&path, &(escape_non_ascii(&text) + "\n"))?;
+        }
+        Ok(before_flags)
+    }
+
+    /// The text as Python's `json.dumps` (`ensure_ascii`) writes it: every character outside
+    /// printable ASCII becomes `\uXXXX`, lowercase, and one above U+FFFF a surrogate pair
+    /// (`\ud83d\ude00`), so both writers leave the same bytes. The JSON text has such
+    /// characters only inside strings (`serde_json` escapes the quote, the backslash and the
+    /// control characters already), where the escape means the same character.
+    fn escape_non_ascii(json: &str) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(json.len());
+        for c in json.chars() {
+            // Below `~` is printable ASCII, the pretty printer's newlines included (a control
+            // character inside a string is already escaped); DEL and above are not.
+            if c <= '~' {
+                out.push(c);
+            } else {
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+        }
+        out
+    }
+
+    /// An exclusive flock on the lock file, retried until `timeout`. The kernel drops it when
+    /// the file closes or the process dies, so no stale lock is left to clean up.
+    fn lock_exclusive(lock_path: &Path, timeout: Duration) -> Result<std::fs::File, String> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|e| format!("Couldn't open {}: {e}", lock_path.display()))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(LOCK_FAILED_MESSAGE.into());
+                    }
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(format!("Couldn't lock {}: {error}", lock_path.display()));
+                }
+            }
+        }
+    }
+
+    fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = path.with_file_name(format!(
+            ".{FLAGS_FILENAME}.tmp-{}-{nanos:x}",
+            std::process::id()
+        ));
+        let result = std::fs::write(&tmp, content).and_then(|()| std::fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result.map_err(|e| e.to_string())
+    }
+
+    /// Keep per-user local state out of git: append it to `.git/info/exclude` when missing
+    /// (idempotent, best effort), as the worker's `ensure_local_state_excluded` does.
+    fn ensure_local_state_excluded(root: &Path) {
+        let Ok(output) = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["rev-parse", "--git-path", "info/exclude"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        if !output.status.success() {
+            return;
+        }
+        let rel = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if rel.is_empty() {
+            return;
+        }
+        let mut exclude = PathBuf::from(rel);
+        if exclude.is_relative() {
+            exclude = root.join(exclude);
+        }
+        let result = (|| -> std::io::Result<()> {
+            if let Some(dir) = exclude.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let existing = match std::fs::read_to_string(&exclude) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(error),
+            };
+            if existing.lines().any(|line| line == LOCAL_STATE_GIT_EXCLUDE) {
+                return Ok(());
+            }
+            let mut text = existing.clone();
+            if existing.lines().last().is_some_and(|line| !line.trim().is_empty()) {
+                text.push('\n');
+            }
+            text.push_str(LOCAL_STATE_GIT_EXCLUDE);
+            text.push('\n');
+            std::fs::write(&exclude, text)
+        })();
+        let _ = result;
+    }
+}
+
+/// What `classify_import` says with an SSH worker (D23).
+pub(crate) const CLASSIFY_REMOTE_MESSAGE: &str = "Not available with a remote worker yet";
+
+fn classify_import_blocked(remote: bool) -> Option<String> {
+    remote.then(|| CLASSIFY_REMOTE_MESSAGE.to_string())
+}
+
+fn build_classify_import_argv(
+    root: &str,
+    course: &str,
+    files_file: &str,
+    subfolder: Option<&str>,
+) -> Result<Vec<String>, String> {
+    validate_path_component(course, "course name")?;
+    let mut argv = vec!["classify-import", "--root", root, "--course", course];
+    if let Some(sub) = subfolder {
+        validate_import_subfolder(sub)?;
+        argv.extend(["--subfolder", sub]);
+    }
+    argv.extend(["--files-file", files_file]);
+    Ok(argv.into_iter().map(String::from).collect())
+}
+
+/// The picked paths as a JSON array in a private temp file, so a large import can't overflow
+/// the worker's argument list. The file is removed when the guard drops.
+fn write_files_list(paths: &[String]) -> Result<RemoveOnDrop, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "arbor-classify-{}-{nanos:x}-{}.json",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|e| e.to_string())?;
+    let guard = RemoveOnDrop(path);
+    let bytes = serde_json::to_vec(paths).map_err(|e| e.to_string())?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    Ok(guard)
+}
+
+/// Check picked files against the class's sources by name and content (RFC I4): the worker's
+/// `classify-import` says, per file, whether its name clashes and what the content check finds.
+/// Reads only; the import dialog calls it before `import_sources`.
+#[tauri::command]
+pub async fn classify_import(
+    app: tauri::AppHandle,
+    root: String,
+    course: String,
+    paths: Vec<String>,
+    subfolder: Option<String>,
+) -> Result<serde_json::Value, String> {
+    spawn_blocking_cmd(move || {
+        if let Some(message) = classify_import_blocked(root_is_remote(&app, &root)) {
+            return Err(message);
+        }
+        let list = write_files_list(&paths)?;
+        let files_file = list.0.to_string_lossy().into_owned();
+        let argv = build_classify_import_argv(&root, &course, &files_file, subfolder.as_deref())?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        run_worker_json_app(&app, &refs)
     })
     .await
 }
@@ -2432,7 +3642,10 @@ mod tests {
 
     impl IsolatedGitIdentityGuard {
         fn with_empty_identity() -> Self {
-            let mutex = crate::GIT_IDENTITY_TEST_LOCK.lock().unwrap();
+            // A test that failed while holding the lock must not fail every later one too.
+            let mutex = crate::GIT_IDENTITY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let saved_home = std::env::var("HOME").ok();
             let saved_git_config_global = std::env::var("GIT_CONFIG_GLOBAL").ok();
             let saved_git_config_nosystem = std::env::var("GIT_CONFIG_NOSYSTEM").ok();
@@ -2458,7 +3671,10 @@ mod tests {
         }
 
         fn with_global_email() -> Self {
-            let mutex = crate::GIT_IDENTITY_TEST_LOCK.lock().unwrap();
+            // A test that failed while holding the lock must not fail every later one too.
+            let mutex = crate::GIT_IDENTITY_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let saved_home = std::env::var("HOME").ok();
             let saved_git_config_global = std::env::var("GIT_CONFIG_GLOBAL").ok();
             let saved_git_config_nosystem = std::env::var("GIT_CONFIG_NOSYSTEM").ok();
@@ -3192,56 +4408,6 @@ mod tests {
     }
 
     #[test]
-    fn import_sources_subfolder_rejects_missing_class_before_mkdir() {
-        let root = temp_root("import-no-class");
-        let src = root.join("inbox").join("lecture.pdf");
-        fs::create_dir_all(src.parent().unwrap()).unwrap();
-        fs::write(&src, b"%PDF").unwrap();
-        for bad_sub in ["Unit 2", "study"] {
-            let err = block_on_cmd(import_sources(
-                root.to_string_lossy().into_owned(),
-                "NoSuch".into(),
-                vec![src.to_string_lossy().into_owned()],
-                Some(bad_sub.into()),
-            ))
-            .unwrap_err();
-            assert!(err.contains("Class not found"), "{err}");
-            assert!(!root.join("NoSuch").exists());
-        }
-    }
-
-    #[test]
-    fn import_sources_subfolder_copies_and_validates() {
-        let root = temp_root("import-sub");
-        let course = root.join("Biology");
-        fs::create_dir_all(&course).unwrap();
-        let src = root.join("inbox").join("lecture.pdf");
-        fs::create_dir_all(src.parent().unwrap()).unwrap();
-        fs::write(&src, b"%PDF").unwrap();
-
-        let imported = block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Biology".into(),
-            vec![src.to_string_lossy().into_owned()],
-            Some("Unit 2".into()),
-        ))
-        .unwrap();
-        assert_eq!(imported, vec!["lecture.pdf"]);
-        assert!(course.join("Unit 2").join("lecture.pdf").is_file());
-
-        for bad in ["../x", "a/b", ".hidden", "study"] {
-            let err = block_on_cmd(import_sources(
-                root.to_string_lossy().into_owned(),
-                "Biology".into(),
-                vec![src.to_string_lossy().into_owned()],
-                Some(bad.into()),
-            ))
-            .unwrap_err();
-            assert!(!err.is_empty(), "expected error for {bad}");
-        }
-    }
-
-    #[test]
     fn list_courses_skips_cache_and_dot_dirs() {
         let root = temp_root("list-courses");
         fs::create_dir(root.join("Biology")).unwrap();
@@ -3328,183 +4494,6 @@ mod tests {
             assert!(error.contains("reserved"), "{error}");
             assert!(error.contains(reserved), "{error}");
         }
-    }
-
-    #[test]
-    fn import_sources_copies_supported_files_and_replaces_same_name() {
-        let root = temp_root("import");
-        let course = root.join("Biology");
-        fs::create_dir_all(&course).unwrap();
-        let src_dir = root.join("inbox");
-        fs::create_dir_all(&src_dir).unwrap();
-        let first = src_dir.join("lecture.pdf");
-        fs::write(&first, b"%PDF").unwrap();
-
-        let imported = block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Biology".into(),
-            vec![first.to_string_lossy().into_owned()],
-            None,
-        ))
-        .unwrap();
-        assert_eq!(imported, vec!["lecture.pdf"]);
-        assert!(course.join("lecture.pdf").is_file());
-
-        fs::write(&first, b"%PDF-v2").unwrap();
-        let again = block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Biology".into(),
-            vec![first.to_string_lossy().into_owned()],
-            None,
-        ))
-        .unwrap();
-        assert_eq!(again, vec!["lecture.pdf"]);
-        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF-v2");
-        assert!(!course.join("lecture-2.pdf").exists());
-        assert!(block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Biology".into(),
-            vec![src_dir.join("notes.txt").to_string_lossy().into_owned()],
-            None,
-        ))
-        .is_err());
-    }
-
-    #[test]
-    fn import_sources_replaces_existing_same_named_file() {
-        let root = temp_root("import-replace");
-        let course = root.join("Clin Med 2");
-        fs::create_dir_all(&course).unwrap();
-        fs::write(course.join("Clin Med 1.pdf"), b"%PDF-old").unwrap();
-
-        let inbox = root.join("inbox");
-        fs::create_dir_all(&inbox).unwrap();
-        let incoming = inbox.join("Clin Med 1.pdf");
-        fs::write(&incoming, b"%PDF-new").unwrap();
-
-        let imported = block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Clin Med 2".into(),
-            vec![incoming.to_string_lossy().into_owned()],
-            None,
-        ))
-        .unwrap();
-
-        assert_eq!(imported, vec!["Clin Med 1.pdf"]);
-        assert_eq!(
-            fs::read(course.join("Clin Med 1.pdf")).unwrap(),
-            b"%PDF-new"
-        );
-        assert!(!course.join("Clin Med 1-2.pdf").exists());
-    }
-
-    #[test]
-    fn import_sources_skips_copy_when_file_already_in_course() {
-        let root = temp_root("import-inplace");
-        let course = root.join("Clin Med 2");
-        fs::create_dir_all(&course).unwrap();
-        let existing = course.join("Clin Med 1.pdf");
-        fs::write(&existing, b"%PDF-existing").unwrap();
-
-        let imported = block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Clin Med 2".into(),
-            vec![existing.to_string_lossy().into_owned()],
-            None,
-        ))
-        .unwrap();
-
-        assert_eq!(imported, vec!["Clin Med 1.pdf"]);
-        assert_eq!(fs::read(&existing).unwrap(), b"%PDF-existing");
-        assert!(!course.join("Clin Med 1-2.pdf").exists());
-        let pdf_count = fs::read_dir(&course)
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .ok()
-                    .and_then(|e| e.path().extension().map(|x| x == "pdf"))
-                    .unwrap_or(false)
-            })
-            .count();
-        assert_eq!(pdf_count, 1);
-    }
-
-    #[test]
-    fn import_sources_skips_nested_file_already_in_course() {
-        let root = temp_root("import-nested");
-        let course = root.join("Biology");
-        let nested = course.join("inbox");
-        fs::create_dir_all(&nested).unwrap();
-        let existing = nested.join("lecture.pdf");
-        fs::write(&existing, b"%PDF-nested").unwrap();
-
-        let imported = block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Biology".into(),
-            vec![existing.to_string_lossy().into_owned()],
-            None,
-        ))
-        .unwrap();
-
-        assert_eq!(imported, vec!["lecture.pdf"]);
-        assert!(!course.join("lecture.pdf").exists());
-        assert_eq!(fs::read(&existing).unwrap(), b"%PDF-nested");
-    }
-
-    #[test]
-    fn import_sources_unique_names_only_for_same_batch() {
-        let root = temp_root("import-batch");
-        let course = root.join("Biology");
-        fs::create_dir_all(&course).unwrap();
-        let a = root.join("a");
-        let b = root.join("b");
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
-        fs::write(a.join("lecture.pdf"), b"%PDF-a").unwrap();
-        fs::write(b.join("lecture.pdf"), b"%PDF-b").unwrap();
-
-        let imported = block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Biology".into(),
-            vec![
-                a.join("lecture.pdf").to_string_lossy().into_owned(),
-                b.join("lecture.pdf").to_string_lossy().into_owned(),
-            ],
-            None,
-        ))
-        .unwrap();
-
-        assert_eq!(imported, vec!["lecture.pdf", "lecture-2.pdf"]);
-        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF-a");
-        assert_eq!(fs::read(course.join("lecture-2.pdf")).unwrap(), b"%PDF-b");
-    }
-
-    #[test]
-    fn import_sources_unique_names_ignore_case_in_same_batch() {
-        let root = temp_root("import-case");
-        let course = root.join("Biology");
-        fs::create_dir_all(&course).unwrap();
-        let a = root.join("a");
-        let b = root.join("b");
-        fs::create_dir_all(&a).unwrap();
-        fs::create_dir_all(&b).unwrap();
-        fs::write(a.join("Lecture.pdf"), b"%PDF-a").unwrap();
-        fs::write(b.join("lecture.pdf"), b"%PDF-b").unwrap();
-
-        let imported = block_on_cmd(import_sources(
-            root.to_string_lossy().into_owned(),
-            "Biology".into(),
-            vec![
-                a.join("Lecture.pdf").to_string_lossy().into_owned(),
-                b.join("lecture.pdf").to_string_lossy().into_owned(),
-            ],
-            None,
-        ))
-        .unwrap();
-
-        assert_eq!(imported, vec!["Lecture.pdf", "lecture-2.pdf"]);
-        assert_eq!(fs::read(course.join("Lecture.pdf")).unwrap(), b"%PDF-a");
-        assert_eq!(fs::read(course.join("lecture-2.pdf")).unwrap(), b"%PDF-b");
     }
 
     #[test]
@@ -3713,6 +4702,2078 @@ mod tests {
         let huge = "x".repeat(100_001);
         assert!(validate_chat_focus_text(&huge).is_err());
         assert!(validate_chat_focus_text(&"x".repeat(100_000)).is_ok());
+    }
+
+    // ---- import choices (RFC I1, I6, D3, D16, D23) ----------------------------------------
+
+    use std::time::Duration;
+
+    /// SHA-256 of the bytes `%PDF-v1`, from `sha256sum`: not computed with the code under test.
+    const HASH_V1: &str = "b1b3d161cf83ac2e3293b05caf711698275abd07ee933e4e2a38be95e9e695bf";
+    /// SHA-256 of the bytes `%PDF-old`.
+    const HASH_OLD: &str = "16ff3831be647eb8252881b0d99702926a179a545de258ac803afe794c3196ac";
+    const JOB_RUNNING: &str = "A job is running in this class. Try again when it finishes.";
+    const FLAGS_FAILED: &str = "Couldn't update the library's flags. Try again.";
+
+    /// A file to import: written under `<root>/inbox/<name>`, the path returned.
+    fn inbox_file(root: &Path, name: &str, bytes: &[u8]) -> String {
+        let inbox = root.join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        let path = inbox.join(name);
+        fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn write_course_manifest(root: &Path, course: &str, manifest: serde_json::Value) {
+        fs::write(
+            root.join(course).join("arbor-course.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// SHA-256 of the bytes `%PDF-v2`, from `sha256sum`.
+    const HASH_V2: &str = "1dc4ae9d516c93b8b424f6dfa6c405c5027bf69fc04437beae0818b5541bbe54";
+
+    /// The manifest of a class whose `lecture.pdf` was digested into `digests/d.md` from the
+    /// bytes with this hash: the source with its hash and a record, as the worker writes them.
+    fn digested_manifest(hash: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": 2,
+            "records": [{
+                "source_path": "Biology/lecture.pdf",
+                "source_hash": hash,
+                "digest_file": "digests/d.md",
+            }],
+            "sources": {
+                "Biology/lecture.pdf": {
+                    "source_hash": hash,
+                    "page_count": 3,
+                    "fingerprint_kind": "pdf_image",
+                    "page_fingerprints": ["a", "b", "c"],
+                    "updated_at": "2026-01-01T00:00:00Z",
+                }
+            },
+            "lectures": {
+                "digests/d.md": {
+                    "digest_sha": "x",
+                    "parts": [{"start": 1, "end": 3, "file": "parts/d/p1-3.md", "kind": "digest"}],
+                }
+            },
+        })
+    }
+
+    /// A class with `lecture.pdf` (bytes `%PDF-v1`) digested into `digests/d.md`.
+    fn digested_library(label: &str) -> PathBuf {
+        let root = temp_root(label);
+        let course = root.join("Biology");
+        fs::create_dir_all(course.join("digests")).unwrap();
+        fs::write(course.join("lecture.pdf"), b"%PDF-v1").unwrap();
+        fs::write(course.join("digests").join("d.md"), b"# Cells\n").unwrap();
+        write_course_manifest(&root, "Biology", digested_manifest(HASH_V1));
+        root
+    }
+
+    fn run_import_with(
+        root: &Path,
+        course: &str,
+        sub: Option<&str>,
+        picks: &[&str],
+        choices: &[(&str, &str)],
+        busy: bool,
+        remote: bool,
+    ) -> Result<Vec<String>, String> {
+        let is_busy = move || busy;
+        let env = ImportEnv {
+            remote,
+            class_busy: &is_busy,
+            repo_lock_timeout: Duration::from_secs(2),
+            flags_lock_timeout: Duration::from_millis(200),
+        };
+        let choices = choices
+            .iter()
+            .map(|(path, choice)| (path.to_string(), choice.to_string()))
+            .collect();
+        import_sources_in(
+            root.to_str().unwrap(),
+            course,
+            picks.iter().map(|p| p.to_string()).collect(),
+            sub,
+            &choices,
+            &env,
+        )
+    }
+
+    fn run_import(
+        root: &Path,
+        course: &str,
+        picks: &[&str],
+        sub: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        run_import_with(root, course, sub, picks, &[], false, false)
+    }
+
+    fn choose(
+        root: &Path,
+        pick: &str,
+        choice: &str,
+    ) -> Result<Vec<String>, String> {
+        run_import_with(root, "Biology", None, &[pick], &[(pick, choice)], false, false)
+    }
+
+    fn flags_of(root: &Path, source: &str) -> source_flags::SourceFlags {
+        source_flags::read_flags(root.to_str().unwrap(), source)
+    }
+
+    fn only(f: impl FnOnce(&mut source_flags::SourceFlags)) -> source_flags::SourceFlags {
+        let mut flags = source_flags::SourceFlags::default();
+        f(&mut flags);
+        flags
+    }
+
+    fn no_flags() -> source_flags::SourceFlags {
+        source_flags::SourceFlags::default()
+    }
+
+    #[test]
+    fn import_sources_subfolder_rejects_missing_class_before_mkdir() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-no-class");
+        let src = inbox_file(&root, "lecture.pdf", b"%PDF");
+        for bad_sub in ["Unit 2", "study"] {
+            let err = run_import(&root, "NoSuch", &[&src], Some(bad_sub)).unwrap_err();
+            assert!(err.contains("Class not found"), "{err}");
+            assert!(!root.join("NoSuch").exists());
+        }
+    }
+
+    #[test]
+    fn import_sources_subfolder_copies_and_validates() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-sub");
+        let course = root.join("Biology");
+        fs::create_dir_all(&course).unwrap();
+        let src = inbox_file(&root, "lecture.pdf", b"%PDF");
+
+        let imported = run_import(&root, "Biology", &[&src], Some("Unit 2")).unwrap();
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert!(course.join("Unit 2").join("lecture.pdf").is_file());
+
+        for bad in ["../x", "a/b", ".hidden", "study"] {
+            let err = run_import(&root, "Biology", &[&src], Some(bad)).unwrap_err();
+            assert!(!err.is_empty(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn import_sources_copies_supported_files_and_keeps_both_when_the_name_is_on_disk() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import");
+        let course = root.join("Biology");
+        fs::create_dir_all(&course).unwrap();
+        let first = inbox_file(&root, "lecture.pdf", b"%PDF");
+
+        let imported = run_import(&root, "Biology", &[&first], None).unwrap();
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert!(course.join("lecture.pdf").is_file());
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+
+        // No manifest: the file on disk is a clash (`not_digested`), and with no choice the
+        // new file is kept as a second one.
+        let first = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let again = run_import(&root, "Biology", &[&first], None).unwrap();
+        assert_eq!(again, vec!["lecture-2.pdf"]);
+        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF");
+        assert_eq!(fs::read(course.join("lecture-2.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(
+            flags_of(&root, "Biology/lecture-2.pdf"),
+            only(|f| f.auto_name = true)
+        );
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+
+        let txt = inbox_file(&root, "notes.txt", b"text");
+        assert!(run_import(&root, "Biology", &[&txt], None).is_err());
+    }
+
+    #[test]
+    fn import_sources_keeps_both_when_an_undigested_file_with_the_name_exists() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-keep-both");
+        let course = root.join("Clin Med 2");
+        fs::create_dir_all(&course).unwrap();
+        fs::write(course.join("Clin Med 1.pdf"), b"%PDF-old").unwrap();
+        let incoming = inbox_file(&root, "Clin Med 1.pdf", b"%PDF-new");
+
+        let imported = run_import(&root, "Clin Med 2", &[&incoming], None).unwrap();
+
+        assert_eq!(imported, vec!["Clin Med 1-2.pdf"]);
+        assert_eq!(fs::read(course.join("Clin Med 1.pdf")).unwrap(), b"%PDF-old");
+        assert_eq!(fs::read(course.join("Clin Med 1-2.pdf")).unwrap(), b"%PDF-new");
+    }
+
+    #[test]
+    fn import_sources_skips_copy_when_file_already_in_course() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-inplace");
+        let course = root.join("Clin Med 2");
+        fs::create_dir_all(&course).unwrap();
+        let existing = course.join("Clin Med 1.pdf");
+        fs::write(&existing, b"%PDF-existing").unwrap();
+
+        let imported = run_import(
+            &root,
+            "Clin Med 2",
+            &[&existing.to_string_lossy()],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(imported, vec!["Clin Med 1.pdf"]);
+        assert_eq!(fs::read(&existing).unwrap(), b"%PDF-existing");
+        assert!(!course.join("Clin Med 1-2.pdf").exists());
+    }
+
+    #[test]
+    fn import_sources_skips_nested_file_already_in_course() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-nested");
+        let course = root.join("Biology");
+        let nested = course.join("inbox");
+        fs::create_dir_all(&nested).unwrap();
+        let existing = nested.join("lecture.pdf");
+        fs::write(&existing, b"%PDF-nested").unwrap();
+
+        let imported =
+            run_import(&root, "Biology", &[&existing.to_string_lossy()], None).unwrap();
+
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert!(!course.join("lecture.pdf").exists());
+        assert_eq!(fs::read(&existing).unwrap(), b"%PDF-nested");
+    }
+
+    #[test]
+    fn import_sources_unique_names_only_for_same_batch() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-batch");
+        let course = root.join("Biology");
+        fs::create_dir_all(&course).unwrap();
+        let a = inbox_file(&root.join("a"), "lecture.pdf", b"%PDF-a");
+        let b = inbox_file(&root.join("b"), "lecture.pdf", b"%PDF-b");
+
+        let imported = run_import(&root, "Biology", &[&a, &b], None).unwrap();
+
+        assert_eq!(imported, vec!["lecture.pdf", "lecture-2.pdf"]);
+        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF-a");
+        assert_eq!(fs::read(course.join("lecture-2.pdf")).unwrap(), b"%PDF-b");
+        // Two new files that share a name are not a clash with a source: no auto-name.
+        assert_eq!(flags_of(&root, "Biology/lecture-2.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_sources_unique_names_ignore_case_in_same_batch() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-case");
+        let course = root.join("Biology");
+        fs::create_dir_all(&course).unwrap();
+        let a = inbox_file(&root.join("a"), "Lecture.pdf", b"%PDF-a");
+        let b = inbox_file(&root.join("b"), "lecture.pdf", b"%PDF-b");
+
+        let imported = run_import(&root, "Biology", &[&a, &b], None).unwrap();
+
+        assert_eq!(imported, vec!["Lecture.pdf", "lecture-2.pdf"]);
+        assert_eq!(fs::read(course.join("Lecture.pdf")).unwrap(), b"%PDF-a");
+        assert_eq!(fs::read(course.join("lecture-2.pdf")).unwrap(), b"%PDF-b");
+    }
+
+    #[test]
+    fn import_update_overwrites_the_stored_file_and_sets_no_flag() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-update");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let imported = choose(&root, &pick, "update").unwrap();
+
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v2");
+        assert!(!root.join("Biology/lecture-2.pdf").exists());
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_rebuild_overwrites_the_stored_file_and_sets_the_rebuild_flag() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-rebuild");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let imported = choose(&root, &pick, "rebuild").unwrap();
+
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(
+            flags_of(&root, "Biology/lecture.pdf"),
+            only(|f| f.rebuild = true)
+        );
+    }
+
+    #[test]
+    fn import_replace_overwrites_the_stored_file_and_sets_the_replace_pending_flag() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-replace");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let imported = choose(&root, &pick, "replace").unwrap();
+
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(
+            flags_of(&root, "Biology/lecture.pdf"),
+            only(|f| f.replace_pending = true)
+        );
+    }
+
+    #[test]
+    fn import_keep_both_stores_the_file_as_a_second_source_flagged_for_auto_naming() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-keep-both-choice");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let imported = choose(&root, &pick, "keep_both").unwrap();
+
+        assert_eq!(imported, vec!["lecture-2.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert_eq!(fs::read(root.join("Biology/lecture-2.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(
+            flags_of(&root, "Biology/lecture-2.pdf"),
+            only(|f| f.auto_name = true)
+        );
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_keep_both_clashes_with_a_source_whose_file_was_deleted() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-keep-both-deleted");
+        fs::remove_file(root.join("Biology/lecture.pdf")).unwrap();
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        // No choice at all: still a clash, with the old file gone from disk (D16).
+        let imported = run_import(&root, "Biology", &[&pick], None).unwrap();
+
+        assert_eq!(imported, vec!["lecture-2.pdf"]);
+        assert!(!root.join("Biology/lecture.pdf").exists());
+        assert_eq!(
+            flags_of(&root, "Biology/lecture-2.pdf"),
+            only(|f| f.auto_name = true)
+        );
+    }
+
+    #[test]
+    fn import_keep_both_counts_up_past_names_the_manifest_holds_and_adds_to_the_stem() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-keep-both-count");
+        // `lecture-2.pdf` is a deleted source's path in the manifest (Q24).
+        let mut manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("Biology/arbor-course.json")).unwrap(),
+        )
+        .unwrap();
+        manifest["sources"]["Biology/lecture-2.pdf"] = serde_json::json!({"source_hash": "h"});
+        write_course_manifest(&root, "Biology", manifest);
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let imported = choose(&root, &pick, "keep_both").unwrap();
+        assert_eq!(imported, vec!["lecture-3.pdf"]);
+
+        // The suffix goes on the imported stem, so a name already ending in -2 gets another (Q93).
+        let mut manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("Biology/arbor-course.json")).unwrap(),
+        )
+        .unwrap();
+        manifest["sources"]["Biology/notes-2.pdf"] = serde_json::json!({"source_hash": "h"});
+        write_course_manifest(&root, "Biology", manifest);
+        let notes = inbox_file(&root, "notes-2.pdf", b"%PDF-n");
+        let imported = choose(&root, &notes, "keep_both").unwrap();
+        assert_eq!(imported, vec!["notes-2-2.pdf"]);
+    }
+
+    #[test]
+    fn import_skip_copies_nothing_and_leaves_the_file_out_of_the_result() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-skip");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-new");
+
+        let imported = run_import_with(
+            &root,
+            "Biology",
+            None,
+            &[&pick, &fresh],
+            &[(&pick, "skip")],
+            false,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(imported, vec!["fresh.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert!(!root.join("Biology/lecture-2.pdf").exists());
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_never_copies_a_file_with_the_stored_hash_whatever_its_choice() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-same-hash");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v1");
+
+        for choice in [None, Some("update"), Some("rebuild"), Some("replace"), Some("keep_both"), Some("skip")] {
+            let choices: Vec<(&str, &str)> = choice.map(|c| (pick.as_str(), c)).into_iter().collect();
+            let imported =
+                run_import_with(&root, "Biology", None, &[&pick], &choices, false, false).unwrap();
+            assert!(imported.is_empty(), "{choice:?}: {imported:?}");
+            assert!(!root.join("Biology/lecture-2.pdf").exists(), "{choice:?}");
+            assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags(), "{choice:?}");
+        }
+        // A job running doesn't refuse a file that would not be copied.
+        let imported = run_import_with(
+            &root,
+            "Biology",
+            None,
+            &[&pick],
+            &[(&pick, "replace")],
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(imported.is_empty());
+    }
+
+    #[test]
+    fn import_compares_the_source_s_latest_hash_not_an_older_records() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-latest-hash");
+        // An old record carries the hash of an earlier version; `sources` has the latest.
+        let mut manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("Biology/arbor-course.json")).unwrap(),
+        )
+        .unwrap();
+        manifest["records"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({
+                "source_path": "Biology/lecture.pdf",
+                "source_hash": HASH_OLD,
+                "digest_file": "digests/d.md",
+            }),
+        );
+        write_course_manifest(&root, "Biology", manifest);
+        let old_version = inbox_file(&root, "lecture.pdf", b"%PDF-old");
+
+        let imported = choose(&root, &old_version, "keep_both").unwrap();
+
+        assert_eq!(imported, vec!["lecture-2.pdf"]);
+    }
+
+    #[test]
+    fn import_falls_back_to_the_latest_record_hash_when_the_source_has_no_entry() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-record-hash");
+        write_course_manifest(
+            &root,
+            "Biology",
+            serde_json::json!({
+                "version": 1,
+                "records": [
+                    {"source_path": "Biology/lecture.pdf", "source_hash": HASH_OLD, "digest_file": "digests/d.md"},
+                    {"source_path": "Biology/lecture.pdf", "source_hash": HASH_V1, "digest_file": "digests/d.md"},
+                ],
+            }),
+        );
+        let same = inbox_file(&root, "lecture.pdf", b"%PDF-v1");
+
+        let imported = choose(&root, &same, "update").unwrap();
+
+        assert!(imported.is_empty());
+    }
+
+    #[test]
+    fn import_refuses_update_rebuild_and_replace_while_a_job_runs_in_the_class() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-busy");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-new");
+
+        for choice in ["update", "rebuild", "replace"] {
+            let err = run_import_with(
+                &root,
+                "Biology",
+                None,
+                &[&fresh, &pick],
+                &[(&pick, choice)],
+                true,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(err, JOB_RUNNING, "{choice}");
+            // Refused before anything is copied: not even the other file.
+            assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+            assert!(!root.join("Biology/fresh.pdf").exists(), "{choice}");
+            assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags(), "{choice}");
+        }
+
+        // Keep both and skip stay available (D3).
+        let kept =
+            run_import_with(&root, "Biology", None, &[&pick], &[(&pick, "keep_both")], true, false)
+                .unwrap();
+        assert_eq!(kept, vec!["lecture-2.pdf"]);
+        let skipped =
+            run_import_with(&root, "Biology", None, &[&pick], &[(&pick, "skip")], true, false)
+                .unwrap();
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn import_rebuild_and_replace_act_as_update_for_a_file_with_no_lecture() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        // On disk, never digested: no manifest at all.
+        let root = temp_root("import-not-digested");
+        let course = root.join("Biology");
+        fs::create_dir_all(&course).unwrap();
+        fs::write(course.join("lecture.pdf"), b"%PDF-v1").unwrap();
+        for choice in ["rebuild", "replace", "update"] {
+            let pick = inbox_file(&root, "lecture.pdf", format!("%PDF-{choice}").as_bytes());
+            let imported = choose(&root, &pick, choice).unwrap();
+            assert_eq!(imported, vec!["lecture.pdf"], "{choice}");
+            assert_eq!(
+                fs::read(course.join("lecture.pdf")).unwrap(),
+                format!("%PDF-{choice}").into_bytes()
+            );
+            assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags(), "{choice}");
+        }
+        assert!(!course.join("lecture-2.pdf").exists());
+
+        // In the manifest, but its digest file is gone: no lecture left to rebuild or replace.
+        let root = digested_library("import-lecture-gone");
+        fs::remove_file(root.join("Biology/digests/d.md")).unwrap();
+        for choice in ["rebuild", "replace"] {
+            let pick = inbox_file(&root, "lecture.pdf", format!("%PDF-{choice}").as_bytes());
+            choose(&root, &pick, choice).unwrap();
+            assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags(), "{choice}");
+        }
+    }
+
+    #[test]
+    fn import_rejects_an_unknown_choice_before_copying_anything() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-bad-choice");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-new");
+
+        let err = run_import_with(
+            &root,
+            "Biology",
+            None,
+            &[&fresh, &pick],
+            &[(&pick, "overwrite")],
+            false,
+            false,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("Invalid choice"), "{err}");
+        assert!(err.contains("overwrite"), "{err}");
+        assert!(!root.join("Biology/fresh.pdf").exists());
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+
+        // A key that is not among the picked paths is ignored, whatever its value (Q34).
+        let imported = run_import_with(
+            &root,
+            "Biology",
+            None,
+            &[&fresh],
+            &[("/not/a/picked/path.pdf", "overwrite")],
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(imported, vec!["fresh.pdf"]);
+    }
+
+    #[test]
+    fn import_ignores_a_choice_for_a_file_that_does_not_clash() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-choice-no-clash");
+        for choice in ["replace", "rebuild", "update", "keep_both"] {
+            let fresh = inbox_file(&root, &format!("fresh-{choice}.pdf"), b"%PDF-new");
+            let imported = choose(&root, &fresh, choice).unwrap();
+            assert_eq!(imported, vec![format!("fresh-{choice}.pdf")]);
+            assert_eq!(
+                flags_of(&root, &format!("Biology/fresh-{choice}.pdf")),
+                no_flags(),
+                "{choice}"
+            );
+        }
+        let skipped = inbox_file(&root, "skipped.pdf", b"%PDF-new");
+        // `skip` is a choice about a clash too: nothing to skip when nothing clashes.
+        assert_eq!(choose(&root, &skipped, "skip").unwrap(), vec!["skipped.pdf"]);
+    }
+
+    #[test]
+    fn import_clash_is_per_folder_and_names_are_compared_lowercased() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-folders");
+        // The manifest holds `Biology/lecture.pdf`; a file named LECTURE.PDF clashes (D16).
+        let upper = inbox_file(&root, "LECTURE.PDF", b"%PDF-v2");
+        assert_eq!(
+            run_import(&root, "Biology", &[&upper], None).unwrap(),
+            vec!["LECTURE-2.PDF"]
+        );
+        // The same name in a folder the manifest has no such source in is no clash.
+        let plain = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        assert_eq!(
+            run_import(&root, "Biology", &[&plain], Some("Unit 2")).unwrap(),
+            vec!["lecture.pdf"]
+        );
+        assert_eq!(flags_of(&root, "Biology/Unit 2/lecture.pdf"), no_flags());
+        // A source in a subfolder clashes only with an import into that subfolder.
+        let mut manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(root.join("Biology/arbor-course.json")).unwrap(),
+        )
+        .unwrap();
+        manifest["sources"]["Biology/Unit 3/slides.pdf"] = serde_json::json!({"source_hash": "h"});
+        write_course_manifest(&root, "Biology", manifest);
+        let slides = inbox_file(&root, "slides.pdf", b"%PDF-s");
+        assert_eq!(
+            run_import(&root, "Biology", &[&slides], None).unwrap(),
+            vec!["slides.pdf"]
+        );
+        assert_eq!(
+            run_import(&root, "Biology", &[&slides], Some("Unit 3")).unwrap(),
+            vec!["slides-2.pdf"]
+        );
+        assert_eq!(
+            flags_of(&root, "Biology/Unit 3/slides-2.pdf"),
+            only(|f| f.auto_name = true)
+        );
+    }
+
+    #[test]
+    fn import_a_picked_file_already_inside_the_import_folder_is_never_a_clash() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-inside-clash");
+        let inside = root.join("Biology/lecture.pdf").to_string_lossy().into_owned();
+
+        for choice in ["replace", "rebuild", "update", "keep_both"] {
+            let imported = choose(&root, &inside, choice).unwrap();
+            assert_eq!(imported, vec!["lecture.pdf"], "{choice}");
+        }
+
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert!(!root.join("Biology/lecture-2.pdf").exists());
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+        // Even while a job runs: nothing is written.
+        let busy = run_import_with(&root, "Biology", None, &[&inside], &[(&inside, "replace")], true, false)
+            .unwrap();
+        assert_eq!(busy, vec!["lecture.pdf"]);
+    }
+
+    #[test]
+    fn import_update_writes_to_the_stored_path_keeping_its_spelling() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-spelling");
+        let course = root.join("Biology");
+        fs::create_dir_all(&course).unwrap();
+        fs::write(course.join("Lecture Notes.pdf"), b"%PDF-v1").unwrap();
+        write_course_manifest(
+            &root,
+            "Biology",
+            serde_json::json!({
+                "version": 2,
+                "records": [],
+                "sources": {"Biology/Lecture Notes.pdf": {"source_hash": HASH_V1}},
+            }),
+        );
+        let pick = inbox_file(&root, "lecture notes.pdf", b"%PDF-v2");
+
+        let imported = choose(&root, &pick, "update").unwrap();
+
+        assert_eq!(imported, vec!["Lecture Notes.pdf"]);
+        assert_eq!(fs::read(course.join("Lecture Notes.pdf")).unwrap(), b"%PDF-v2");
+        assert!(!course.join("lecture notes.pdf").exists());
+    }
+
+    #[test]
+    fn import_update_writes_the_file_back_when_the_source_was_deleted_after_its_digest() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-recreate");
+        fs::remove_file(root.join("Biology/lecture.pdf")).unwrap();
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let imported = choose(&root, &pick, "rebuild").unwrap();
+
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(
+            flags_of(&root, "Biology/lecture.pdf"),
+            only(|f| f.rebuild = true)
+        );
+    }
+
+    #[test]
+    fn import_with_an_ssh_worker_ignores_choices_and_copies_as_today() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-ssh");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let same = inbox_file(&root.join("again"), "lecture.pdf", b"%PDF-v1");
+
+        // Today's import: the same name replaces the file, whatever the choice, and a busy
+        // class, an unknown choice and a stored hash make no difference.
+        for choice in ["keep_both", "skip", "bogus"] {
+            let imported = run_import_with(
+                &root,
+                "Biology",
+                None,
+                &[&pick],
+                &[(&pick, choice)],
+                true,
+                true,
+            )
+            .unwrap();
+            assert_eq!(imported, vec!["lecture.pdf"], "{choice}");
+            assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v2");
+        }
+        let imported = run_import_with(&root, "Biology", None, &[&same], &[], false, true).unwrap();
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert!(!root.join("Biology/lecture-2.pdf").exists());
+        // No flags were written: there is no flags file at all.
+        assert!(!source_flags::flags_path(root.to_str().unwrap()).unwrap().exists());
+        // Same-named files in one batch still get -2, as before.
+        let a = inbox_file(&root.join("a"), "new.pdf", b"%PDF-a");
+        let b = inbox_file(&root.join("b"), "new.pdf", b"%PDF-b");
+        assert_eq!(
+            run_import_with(&root, "Biology", None, &[&a, &b], &[], false, true).unwrap(),
+            vec!["new.pdf", "new-2.pdf"]
+        );
+    }
+
+    #[test]
+    fn a_manifest_with_the_lectures_map_loads() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-lectures-map");
+        let course = root.join("Biology");
+
+        // The reader `list_digests` uses: it ignores the added map.
+        let manifest = load_arbor_course_manifest(&course).expect("loads");
+        assert_eq!(
+            record_for_digest(&manifest, "digests/d.md").and_then(|r| r.source_path.as_deref()),
+            Some("Biology/lecture.pdf")
+        );
+        let listed =
+            block_on_cmd(list_digests(root.to_string_lossy().into_owned(), "Biology".into()))
+                .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].source_path.as_deref(), Some("Biology/lecture.pdf"));
+
+        // And the import reads its sources from it.
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        assert_eq!(choose(&root, &pick, "update").unwrap(), vec!["lecture.pdf"]);
+    }
+
+    #[test]
+    fn import_takes_the_repo_lock_for_the_flag_write_and_the_copy() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-repo-lock");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let lock_path = jobs::repo_lock_path(&root).unwrap();
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let worker_root = root.clone();
+        let worker_pick = pick.clone();
+        let import = std::thread::spawn(move || {
+            let is_busy = || false;
+            let env = ImportEnv {
+                remote: false,
+                class_busy: &is_busy,
+                repo_lock_timeout: Duration::from_secs(10),
+                flags_lock_timeout: Duration::from_secs(1),
+            };
+            let choices = HashMap::from([(worker_pick.clone(), "replace".to_string())]);
+            import_sources_in(
+                worker_root.to_str().unwrap(),
+                "Biology",
+                vec![worker_pick],
+                None,
+                &choices,
+                &env,
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!import.is_finished(), "the import went ahead while the lock was held");
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+
+        drop(held);
+        let imported = import.join().unwrap().unwrap();
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(
+            flags_of(&root, "Biology/lecture.pdf"),
+            only(|f| f.replace_pending = true)
+        );
+    }
+
+    #[test]
+    fn import_gives_up_and_changes_nothing_when_the_repo_lock_stays_held() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-repo-lock-timeout");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let lock_path = jobs::repo_lock_path(&root).unwrap();
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let is_busy = || false;
+        let env = ImportEnv {
+            remote: false,
+            class_busy: &is_busy,
+            repo_lock_timeout: Duration::from_millis(250),
+            flags_lock_timeout: Duration::from_secs(1),
+        };
+        let choices = HashMap::from([(pick.clone(), "replace".to_string())]);
+
+        let err = import_sources_in(root.to_str().unwrap(), "Biology", vec![pick], None, &choices, &env)
+            .unwrap_err();
+
+        assert!(err.contains("library is busy"), "{err}");
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_changes_nothing_when_the_flags_lock_stays_held() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-flags-lock");
+        let flags_dir = source_flags::flags_path(root.to_str().unwrap())
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(&flags_dir).unwrap();
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(flags_dir.join("source-flags.lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let err = choose(&root, &pick, "replace").unwrap_err();
+
+        assert_eq!(err, FLAGS_FAILED);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-v1");
+        drop(held);
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+        let kept = choose(&root, &pick, "keep_both");
+        assert_eq!(kept.unwrap(), vec!["lecture-2.pdf"]);
+    }
+
+    #[test]
+    fn import_names_the_file_a_copy_failed_on_and_takes_its_flag_back() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-copy-fails");
+        // The stored path is now a directory, so writing the file there fails.
+        fs::remove_file(root.join("Biology/lecture.pdf")).unwrap();
+        fs::create_dir(root.join("Biology/lecture.pdf")).unwrap();
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-new");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        let err = run_import_with(
+            &root,
+            "Biology",
+            None,
+            &[&fresh, &pick],
+            &[(&pick, "replace")],
+            false,
+            false,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("lecture.pdf"), "{err}");
+        // The failed file's flag is undone and its temp file is gone, and the file copied
+        // before the failure is taken back (C75): a retry must not find it as a clash.
+        assert!(!root.join("Biology/fresh.pdf").exists());
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+        assert_eq!(temp_leftovers(&root.join("Biology")), Vec::<String>::new());
+    }
+
+    /// The names in `dir`, sorted: what a failed import must leave as it found it.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn import_with_a_damaged_flags_file_copies_nothing_and_a_retry_adds_no_second_copy() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-damaged-flags");
+        let course = root.join("Biology");
+        let fresh = inbox_file(&root, "new.pdf", b"%PDF-new");
+        let clash = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let flags = source_flags::flags_path(root.to_str().unwrap()).unwrap();
+        fs::create_dir_all(flags.parent().unwrap()).unwrap();
+        fs::write(&flags, b"not json").unwrap();
+        let before = names_in(&course);
+
+        let err = run_import(&root, "Biology", &[&fresh, &clash], None).unwrap_err();
+
+        assert!(err.contains("damaged"), "{err}");
+        assert_eq!(names_in(&course), before);
+        // The flags file is fixed and the same two files are picked again: each is stored once.
+        fs::remove_file(&flags).unwrap();
+        let imported = run_import(&root, "Biology", &[&fresh, &clash], None).unwrap();
+        assert_eq!(imported, vec!["new.pdf", "lecture-2.pdf"]);
+        let mut expected = before;
+        expected.extend(["lecture-2.pdf".to_string(), "new.pdf".to_string()]);
+        expected.sort();
+        assert_eq!(names_in(&course), expected);
+    }
+
+    #[test]
+    fn import_takes_back_the_copies_it_made_when_a_later_flag_write_times_out() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-flags-lock-batch");
+        let course = root.join("Biology");
+        let flags_dir = source_flags::flags_path(root.to_str().unwrap())
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(&flags_dir).unwrap();
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(flags_dir.join("source-flags.lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let fresh = inbox_file(&root, "new.pdf", b"%PDF-new");
+        let clash = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let before = names_in(&course);
+
+        // `new.pdf` is copied first; the flag of `lecture-2.pdf` then can't be written.
+        let err = run_import(&root, "Biology", &[&fresh, &clash], None).unwrap_err();
+
+        assert_eq!(err, FLAGS_FAILED);
+        assert_eq!(names_in(&course), before);
+        drop(held);
+        let imported = run_import(&root, "Biology", &[&fresh, &clash], None).unwrap();
+        assert_eq!(imported, vec!["new.pdf", "lecture-2.pdf"]);
+    }
+
+    #[test]
+    fn import_takes_back_a_kept_copy_and_its_flag_when_a_later_file_fails() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-batch-takes-back");
+        let course = root.join("Biology");
+        // `notes.pdf` is on disk with no manifest entry: a pick of that name is kept beside it.
+        fs::write(course.join("notes.pdf"), b"%PDF-notes").unwrap();
+        // The stored path of `lecture.pdf` is a directory, so writing the file there fails.
+        fs::remove_file(course.join("lecture.pdf")).unwrap();
+        fs::create_dir(course.join("lecture.pdf")).unwrap();
+        let notes = inbox_file(&root, "notes.pdf", b"%PDF-new-notes");
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-fresh");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let before = names_in(&course);
+
+        let err = run_import_with(
+            &root,
+            "Biology",
+            None,
+            &[&notes, &fresh, &pick],
+            &[(&pick, "replace")],
+            false,
+            false,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("lecture.pdf"), "{err}");
+        assert_eq!(names_in(&course), before);
+        assert_eq!(flags_of(&root, "Biology/notes-2.pdf"), no_flags());
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_takes_back_only_its_own_copy_when_a_file_took_the_planned_name_meanwhile() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-batch-not-ours");
+        let course = root.join("Biology");
+        fs::remove_file(course.join("lecture.pdf")).unwrap();
+        fs::create_dir(course.join("lecture.pdf")).unwrap();
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-picked");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let theirs = course.join("fresh.pdf");
+
+        // A sync pulls `fresh.pdf` after the plan: the picked file lands as `fresh-2.pdf`, and
+        // the failing update after it takes that copy back, and only that one.
+        let err = run_import_racing(&root, &[&fresh, &pick], &[(&pick, "update")], || {
+            fs::write(&theirs, b"%PDF-theirs").unwrap()
+        })
+        .unwrap_err();
+
+        assert!(err.contains("lecture.pdf"), "{err}");
+        assert_eq!(fs::read(&theirs).unwrap(), b"%PDF-theirs");
+        assert!(!course.join("fresh-2.pdf").exists());
+        assert_eq!(flags_of(&root, "Biology/fresh-2.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_of_a_new_file_clears_the_flags_a_deleted_kept_copy_left_at_its_name() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-clears-leftover-flags");
+        let course = root.join("Biology");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        // Kept beside the stored file as lecture-2.pdf, flagged auto_name.
+        assert_eq!(
+            run_import(&root, "Biology", &[&pick], None).unwrap(),
+            vec!["lecture-2.pdf"]
+        );
+        // The user deletes that copy before it is digested or renamed, then imports a file of
+        // their own that happens to have that name: it clashes with nothing, so it keeps it.
+        fs::remove_file(course.join("lecture-2.pdf")).unwrap();
+        let mine = inbox_file(&root.join("other"), "lecture-2.pdf", b"%PDF-mine");
+
+        assert_eq!(
+            run_import(&root, "Biology", &[&mine], None).unwrap(),
+            vec!["lecture-2.pdf"]
+        );
+        assert_eq!(flags_of(&root, "Biology/lecture-2.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_of_a_new_file_replaces_leftover_rebuild_and_replace_flags_at_its_name() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-clears-leftover-rebuild");
+        let rooted = root.to_str().unwrap();
+        // Flags a take-back couldn't remove, or a stored file deleted by hand, left behind.
+        source_flags::update_flags_within(
+            rooted,
+            "Biology/notes.pdf",
+            |f| {
+                f.auto_name = true;
+                f.rebuild = true;
+                f.replace_pending = true;
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let notes = inbox_file(&root, "notes.pdf", b"%PDF-notes");
+
+        assert_eq!(
+            run_import(&root, "Biology", &[&notes], None).unwrap(),
+            vec!["notes.pdf"]
+        );
+        assert_eq!(flags_of(&root, "Biology/notes.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_of_a_new_file_with_a_damaged_flags_file_still_imports_and_leaves_it_alone() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-new-file-damaged-flags");
+        let path = source_flags::flags_path(root.to_str().unwrap()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"not json").unwrap();
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-fresh");
+
+        assert_eq!(
+            run_import(&root, "Biology", &[&fresh], None).unwrap(),
+            vec!["fresh.pdf"]
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"not json");
+    }
+
+    #[test]
+    fn import_gives_each_clashing_file_of_one_batch_its_own_name() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-batch-clash");
+        let a = inbox_file(&root.join("a"), "lecture.pdf", b"%PDF-a");
+        let b = inbox_file(&root.join("b"), "lecture.pdf", b"%PDF-b");
+
+        let imported = run_import(&root, "Biology", &[&a, &b], None).unwrap();
+
+        assert_eq!(imported, vec!["lecture-2.pdf", "lecture-3.pdf"]);
+        assert_eq!(
+            flags_of(&root, "Biology/lecture-3.pdf"),
+            only(|f| f.auto_name = true)
+        );
+    }
+
+    #[test]
+    fn import_never_writes_two_picked_files_onto_one_stored_file() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-batch-update");
+        let a = inbox_file(&root.join("a"), "lecture.pdf", b"%PDF-a");
+        let b = inbox_file(&root.join("b"), "lecture.pdf", b"%PDF-b");
+
+        let imported = run_import_with(
+            &root,
+            "Biology",
+            None,
+            &[&a, &b],
+            &[(&a, "update"), (&b, "update")],
+            false,
+            false,
+        )
+        .unwrap();
+
+        // The first updates the stored file; the second would overwrite it, so it is kept.
+        assert_eq!(imported, vec!["lecture.pdf", "lecture-2.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/lecture.pdf")).unwrap(), b"%PDF-a");
+        assert_eq!(fs::read(root.join("Biology/lecture-2.pdf")).unwrap(), b"%PDF-b");
+    }
+
+    /// Import with `race` run once, after the plan and under the repo lock, before the first
+    /// copy. It stands in for a writer whose file lands in the class between the scan and the
+    /// copy: a sync pull, a cloud client, or a filesystem that folds one name onto another. The
+    /// hook rides on `class_busy`, which `import_sources_in` asks only when a pick overwrites a
+    /// stored file, so a racing test picks one file with `update`.
+    fn run_import_racing(
+        root: &Path,
+        picks: &[&str],
+        choices: &[(&str, &str)],
+        race: impl Fn(),
+    ) -> Result<Vec<String>, String> {
+        let hook = || {
+            race();
+            false
+        };
+        let env = ImportEnv {
+            remote: false,
+            class_busy: &hook,
+            repo_lock_timeout: Duration::from_secs(2),
+            flags_lock_timeout: Duration::from_millis(200),
+        };
+        let choices = choices
+            .iter()
+            .map(|(path, choice)| (path.to_string(), choice.to_string()))
+            .collect();
+        import_sources_in(
+            root.to_str().unwrap(),
+            "Biology",
+            picks.iter().map(|p| p.to_string()).collect(),
+            None,
+            &choices,
+            &env,
+        )
+    }
+
+    /// Names in `dir` that look like this import's temp files.
+    fn temp_leftovers(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("arbor-tmp"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn import_never_overwrites_a_file_that_appears_between_the_scan_and_the_copy() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-race-new-file");
+        let course = root.join("Biology");
+        let update = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-picked");
+        let theirs = course.join("fresh.pdf");
+
+        let imported = run_import_racing(&root, &[&update, &fresh], &[(&update, "update")], || {
+            fs::write(&theirs, b"%PDF-theirs").unwrap()
+        })
+        .unwrap();
+
+        // The other writer's bytes survive, and the picked file lands under the next free name,
+        // flagged like any file kept beside another.
+        assert_eq!(imported, vec!["lecture.pdf", "fresh-2.pdf"]);
+        assert_eq!(fs::read(&theirs).unwrap(), b"%PDF-theirs");
+        assert_eq!(fs::read(course.join("fresh-2.pdf")).unwrap(), b"%PDF-picked");
+        assert_eq!(flags_of(&root, "Biology/fresh-2.pdf"), only(|f| f.auto_name = true));
+        assert_eq!(flags_of(&root, "Biology/fresh.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_keeps_both_under_the_next_name_when_the_planned_name_is_taken_by_copy_time() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-race-keep-both");
+        let course = root.join("Biology");
+        fs::write(course.join("notes.pdf"), b"%PDF-old-notes").unwrap();
+        let dup = inbox_file(&root, "lecture.pdf", b"%PDF-v2"); // clashes: kept as lecture-2.pdf
+        let notes = inbox_file(&root, "notes.pdf", b"%PDF-new-notes");
+        let theirs = course.join("lecture-2.pdf");
+
+        let imported = run_import_racing(&root, &[&dup, &notes], &[(&notes, "update")], || {
+            fs::write(&theirs, b"%PDF-theirs").unwrap()
+        })
+        .unwrap();
+
+        assert_eq!(imported, vec!["lecture-3.pdf", "notes.pdf"]);
+        assert_eq!(fs::read(&theirs).unwrap(), b"%PDF-theirs");
+        assert_eq!(fs::read(course.join("lecture-3.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(flags_of(&root, "Biology/lecture-3.pdf"), only(|f| f.auto_name = true));
+        assert_eq!(flags_of(&root, "Biology/lecture-2.pdf"), no_flags());
+        assert_eq!(fs::read(course.join("notes.pdf")).unwrap(), b"%PDF-new-notes");
+    }
+
+    #[test]
+    fn import_never_overwrites_a_name_the_filesystem_folds_onto_an_existing_file() {
+        // On macOS a name in NFC and the same name in NFD are one directory entry, so the scan
+        // (which compares lowercased names, with no Unicode normalisation: D16, Q49) sees `Cafe\u{301}.pdf`
+        // and a picked `Caf\u{e9}.pdf` as different names, and the copy lands on the file that is
+        // there. ext4 keeps the two apart, so the fold is simulated: once the plan is made,
+        // the NFC name is made a second name for the NFD file, as such a filesystem does.
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-fold");
+        let course = root.join("Biology");
+        let nfd = course.join("Cafe\u{301}.pdf");
+        let nfc = course.join("Caf\u{e9}.pdf");
+        fs::write(&nfd, b"%PDF-already-here").unwrap();
+        let update = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let cafe = inbox_file(&root, "Caf\u{e9}.pdf", b"%PDF-picked-cafe");
+
+        let imported = run_import_racing(&root, &[&update, &cafe], &[(&update, "update")], || {
+            fs::hard_link(&nfd, &nfc).unwrap()
+        })
+        .unwrap();
+
+        assert_eq!(imported, vec!["lecture.pdf", "Caf\u{e9}-2.pdf"]);
+        assert_eq!(fs::read(&nfd).unwrap(), b"%PDF-already-here");
+        assert_eq!(fs::read(&nfc).unwrap(), b"%PDF-already-here");
+        assert_eq!(fs::read(course.join("Caf\u{e9}-2.pdf")).unwrap(), b"%PDF-picked-cafe");
+    }
+
+    #[test]
+    fn import_counts_only_supported_regular_files_as_clashes_like_the_worker() {
+        // The worker's `classify-import` on this very library says: `notes.PDF` clashes (a
+        // source whose file is gone), `sub.pdf` doesn't (another folder's), `DISK.pdf` clashes
+        // (a file on disk with no manifest entry, case apart), `folder.pdf` doesn't (a
+        // directory has the name), `readme.pdf` doesn't, `disk.pdf` picked from inside the
+        // class doesn't. The import has to agree, or the dialog and the import differ.
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-parity");
+        let course = root.join("Biology");
+        fs::create_dir_all(course.join("digests")).unwrap();
+        fs::create_dir_all(course.join("Unit 2")).unwrap();
+        fs::create_dir_all(course.join("folder.pdf")).unwrap();
+        fs::write(course.join("digests/d.md"), "# Notes\n").unwrap();
+        fs::write(course.join("disk.pdf"), b"%PDF-disk").unwrap();
+        fs::write(course.join("Unit 2/sub.pdf"), b"%PDF-sub").unwrap();
+        fs::write(course.join("readme.txt"), b"x").unwrap();
+        let source = |hash: &str| {
+            serde_json::json!({
+                "source_hash": hash, "page_count": 1, "fingerprint_kind": "pdf_image",
+                "page_fingerprints": ["fp"], "updated_at": "2026-01-01T00:00:00Z",
+            })
+        };
+        write_course_manifest(
+            &root,
+            "Biology",
+            serde_json::json!({
+                "version": 2,
+                "records": [
+                    {"source_path": "Biology/Notes.pdf", "source_hash": "h1", "digest_file": "digests/d.md", "start_page": 1, "end_page": 1, "page_count": 1},
+                    {"source_path": "Biology/Unit 2/sub.pdf", "source_hash": "h2", "digest_file": "digests/e.md", "start_page": 1, "end_page": 1, "page_count": 1},
+                ],
+                "sources": {"Biology/Notes.pdf": source("h1"), "Biology/Unit 2/sub.pdf": source("h2")},
+            }),
+        );
+        let picks = [
+            inbox_file(&root, "notes.PDF", b"%PDF-n"),
+            inbox_file(&root, "sub.pdf", b"%PDF-s"),
+            inbox_file(&root, "DISK.pdf", b"%PDF-d"),
+            inbox_file(&root, "folder.pdf", b"%PDF-f"),
+            inbox_file(&root, "readme.pdf", b"%PDF-r"),
+            course.join("disk.pdf").to_string_lossy().into_owned(),
+        ];
+        let picks: Vec<&str> = picks.iter().map(String::as_str).collect();
+
+        let imported = run_import(&root, "Biology", &picks, None).unwrap();
+
+        // A name a directory has can't be written, so that file gets `-2` too, but it isn't a
+        // clash: no flag, which is what the clash rows (and `auto_name`) are for.
+        assert_eq!(
+            imported,
+            vec!["notes-2.PDF", "sub.pdf", "DISK-2.pdf", "folder-2.pdf", "readme.pdf", "disk.pdf"]
+        );
+        let flagged = |name: &str| flags_of(&root, &format!("Biology/{name}"));
+        assert_eq!(flagged("notes-2.PDF"), only(|f| f.auto_name = true));
+        assert_eq!(flagged("DISK-2.pdf"), only(|f| f.auto_name = true));
+        for name in ["sub.pdf", "folder-2.pdf", "readme.pdf"] {
+            assert_eq!(flagged(name), no_flags(), "{name}");
+        }
+        assert!(course.join("folder.pdf").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_follows_a_symlink_to_decide_whether_a_name_on_disk_is_a_file() {
+        // The worker's `_on_disk` asks `is_file()`, which follows links: a link to a file is a
+        // source, a link to a folder (or to nothing) is not.
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = temp_root("import-symlinks");
+        let course = root.join("Biology");
+        fs::create_dir_all(course.join("Unit 2")).unwrap();
+        fs::write(course.join("data.bin"), b"bytes").unwrap();
+        std::os::unix::fs::symlink("data.bin", course.join("linked.pdf")).unwrap();
+        std::os::unix::fs::symlink("Unit 2", course.join("dirlink.pdf")).unwrap();
+        std::os::unix::fs::symlink("nowhere", course.join("dangling.pdf")).unwrap();
+        let picks = [
+            inbox_file(&root, "linked.pdf", b"%PDF-l"),
+            inbox_file(&root, "dirlink.pdf", b"%PDF-d"),
+            inbox_file(&root, "dangling.pdf", b"%PDF-g"),
+        ];
+        let picks: Vec<&str> = picks.iter().map(String::as_str).collect();
+
+        let imported = run_import(&root, "Biology", &picks, None).unwrap();
+
+        assert_eq!(imported, vec!["linked-2.pdf", "dirlink-2.pdf", "dangling-2.pdf"]);
+        assert_eq!(flags_of(&root, "Biology/linked-2.pdf"), only(|f| f.auto_name = true));
+        assert_eq!(flags_of(&root, "Biology/dirlink-2.pdf"), no_flags());
+        assert_eq!(flags_of(&root, "Biology/dangling-2.pdf"), no_flags());
+        assert_eq!(fs::read(course.join("data.bin")).unwrap(), b"bytes");
+    }
+
+    #[test]
+    fn import_update_writes_a_new_file_and_renames_it_over_the_stored_one() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-update-rename");
+        let course = root.join("Biology");
+        // A second name for the stored file's inode: an in-place write would change it too.
+        fs::hard_link(course.join("lecture.pdf"), course.join("lecture.keep")).unwrap();
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+
+        choose(&root, &pick, "update").unwrap();
+
+        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(fs::read(course.join("lecture.keep")).unwrap(), b"%PDF-v1");
+        assert_eq!(temp_leftovers(&course), Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_update_with_a_source_that_cannot_be_read_leaves_the_stored_file_and_no_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-update-unreadable");
+        let course = root.join("Biology");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        fs::set_permissions(&pick, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&pick).is_ok() {
+            return; // running as root: every file can be read, so nothing fails here
+        }
+
+        let err = choose(&root, &pick, "update").unwrap_err();
+
+        assert!(err.contains("lecture.pdf"), "{err}");
+        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert_eq!(temp_leftovers(&course), Vec::<String>::new());
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+        fs::set_permissions(&pick, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn copy_new_never_writes_over_an_existing_file() {
+        let root = temp_root("copy-new-exists");
+        let src = root.join("src.pdf");
+        let dest = root.join("dest.pdf");
+        fs::write(&src, b"%PDF-picked").unwrap();
+        fs::write(&dest, b"%PDF-theirs").unwrap();
+
+        let err = copy_new(&src, &dest).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-theirs");
+        // A name nothing has yet is written, with the bytes of the source.
+        let free = root.join("free.pdf");
+        copy_new(&src, &free).unwrap();
+        assert_eq!(fs::read(&free).unwrap(), b"%PDF-picked");
+    }
+
+    #[test]
+    fn copy_new_removes_the_file_it_created_when_the_copy_fails() {
+        let root = temp_root("copy-new-fails");
+        // A folder opens but can't be read, so the failure comes after the destination exists.
+        let src = root.join("folder");
+        fs::create_dir(&src).unwrap();
+        let dest = root.join("dest.pdf");
+
+        let err = copy_new(&src, &dest).unwrap_err();
+
+        assert_ne!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(!dest.exists(), "a half-written copy was left behind");
+    }
+
+    #[test]
+    fn copy_to_free_name_takes_the_lock_before_it_makes_the_next_name() {
+        let root = temp_root("copy-free-name");
+        let src = root.join("b.pdf");
+        fs::write(&src, b"%PDF-picked").unwrap();
+        let dir = root.join("class");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("b.pdf"), b"%PDF-theirs").unwrap();
+        let mut taken = HashSet::new();
+        let mut asked = Vec::new();
+
+        let (landed, moved) = copy_to_free_name(&src, dir.join("b.pdf"), &mut taken, &mut || {
+            asked.push(dir.join("b-2.pdf").exists());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!((landed, moved), (dir.join("b-2.pdf"), true));
+        // Asked once, and before `b-2.pdf` was made.
+        assert_eq!(asked, vec![false]);
+        assert_eq!(fs::read(dir.join("b.pdf")).unwrap(), b"%PDF-theirs");
+        assert_eq!(fs::read(dir.join("b-2.pdf")).unwrap(), b"%PDF-picked");
+        assert!(taken.contains("b.pdf"));
+        // A free name needs no lock and is not moved.
+        let (landed, moved) = copy_to_free_name(&src, dir.join("c.pdf"), &mut taken, &mut || {
+            panic!("took the lock for a free name")
+        })
+        .unwrap();
+        assert_eq!((landed, moved), (dir.join("c.pdf"), false));
+    }
+
+    #[test]
+    fn copy_to_free_name_makes_nothing_when_the_lock_cannot_be_taken() {
+        let root = temp_root("copy-free-name-busy");
+        let src = root.join("b.pdf");
+        fs::write(&src, b"%PDF-picked").unwrap();
+        let dir = root.join("class");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("b.pdf"), b"%PDF-theirs").unwrap();
+
+        let err = copy_to_free_name(&src, dir.join("b.pdf"), &mut HashSet::new(), &mut || {
+            Err("The library is busy. Try again in a moment.".to_string())
+        })
+        .unwrap_err();
+
+        assert!(err.contains("library is busy"), "{err}");
+        assert_eq!(fs::read(dir.join("b.pdf")).unwrap(), b"%PDF-theirs");
+        assert!(!dir.join("b-2.pdf").exists());
+    }
+
+    #[test]
+    fn copy_to_free_name_counts_up_past_names_that_are_taken_one_after_another() {
+        let root = temp_root("copy-free-name-count");
+        let src = root.join("b.pdf");
+        fs::write(&src, b"%PDF-picked").unwrap();
+        let dir = root.join("class");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("b.pdf"), b"1").unwrap();
+        fs::write(dir.join("b-2.pdf"), b"2").unwrap();
+        // A link to nothing: `exists()` says no, but the name can't be created.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nowhere", dir.join("b-3.pdf")).unwrap();
+
+        let (landed, moved) =
+            copy_to_free_name(&src, dir.join("b.pdf"), &mut HashSet::new(), &mut || Ok(())).unwrap();
+
+        assert!(moved);
+        let expected = if cfg!(unix) { "b-4.pdf" } else { "b-3.pdf" };
+        assert_eq!(landed, dir.join(expected));
+        assert_eq!(fs::read(dir.join("b.pdf")).unwrap(), b"1");
+        assert_eq!(fs::read(dir.join("b-2.pdf")).unwrap(), b"2");
+    }
+
+    #[test]
+    fn overwrite_via_temp_leaves_the_old_file_whole_and_no_temp_when_the_copy_fails_partway() {
+        let root = temp_root("overwrite-fails");
+        let dest = root.join("lecture.pdf");
+        fs::write(&dest, b"%PDF-old").unwrap();
+
+        let err = overwrite_via_temp(&dest, |temp| {
+            fs::write(temp, b"%PDF-half")?;
+            Err(std::io::Error::other("disk full"))
+        })
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "disk full");
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-old");
+        assert_eq!(temp_leftovers(&root), Vec::<String>::new());
+        // A copy that works replaces the file whole.
+        overwrite_via_temp(&dest, |temp| fs::write(temp, b"%PDF-new")).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-new");
+        assert_eq!(temp_leftovers(&root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn overwrite_via_temp_removes_its_temp_when_the_rename_fails() {
+        let root = temp_root("overwrite-rename-fails");
+        // A folder with something in it can't be renamed over.
+        let dest = root.join("lecture.pdf");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("keep.txt"), b"keep").unwrap();
+
+        let result = overwrite_via_temp(&dest, |temp| fs::write(temp, b"%PDF-new"));
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(dest.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(temp_leftovers(&root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn overwrite_via_temp_leaves_alone_a_file_it_did_not_make() {
+        let root = temp_root("overwrite-not-ours");
+        let dest = root.join("lecture.pdf");
+        fs::write(&dest, b"%PDF-old").unwrap();
+        let mut theirs = None;
+
+        let result = overwrite_via_temp(&dest, |temp| {
+            // Somebody else already has a file by this name.
+            fs::write(temp, b"not ours")?;
+            theirs = Some(temp.to_path_buf());
+            Err(std::io::ErrorKind::AlreadyExists.into())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(theirs.unwrap()).unwrap(), b"not ours");
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-old");
+    }
+
+    #[test]
+    fn import_of_new_files_never_waits_for_the_repo_lock() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-no-lock-for-new-files");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let lock_path = jobs::repo_lock_path(&root).unwrap();
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+        let fresh = inbox_file(&root, "fresh.pdf", b"%PDF-fresh");
+        let is_busy = || false;
+        let env = ImportEnv {
+            remote: false,
+            class_busy: &is_busy,
+            repo_lock_timeout: Duration::from_millis(100),
+            flags_lock_timeout: Duration::from_millis(100),
+        };
+
+        let imported = import_sources_in(
+            root.to_str().unwrap(),
+            "Biology",
+            vec![fresh],
+            None,
+            &HashMap::new(),
+            &env,
+        )
+        .unwrap();
+
+        // A sync holds the lock, and a file nothing else has the name of goes in regardless.
+        assert_eq!(imported, vec!["fresh.pdf"]);
+        assert_eq!(fs::read(root.join("Biology/fresh.pdf")).unwrap(), b"%PDF-fresh");
+        drop(held);
+    }
+
+    /// Run `import` while a sync holds the repo lock: the sync lets go only after it has run
+    /// `pull`, so the import has planned from the library as it was before the pull and finds
+    /// the pulled one once it gets the lock (C64).
+    fn while_a_sync_pulls<T>(
+        root: &Path,
+        pull: impl FnOnce() + Send + 'static,
+        import: impl FnOnce() -> T,
+    ) -> T {
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let lock_path = jobs::repo_lock_path(root).unwrap();
+        fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+        let sync = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        sync.lock().unwrap();
+        let pulling = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            pull();
+            drop(sync);
+        });
+        let result = import();
+        pulling.join().unwrap();
+        result
+    }
+
+    /// Choose `choice` for `pick` while a sync pulls (see `while_a_sync_pulls`).
+    fn choose_while_a_sync_pulls(
+        root: &Path,
+        pick: &str,
+        choice: &str,
+        pull: impl FnOnce() + Send + 'static,
+    ) -> Result<Vec<String>, String> {
+        while_a_sync_pulls(root, pull, || choose(root, pick, choice))
+    }
+
+    /// Choose `choice` for `pick`, counting how many times a picked file is read for its hash.
+    fn choose_counting_hashes(
+        root: &Path,
+        pick: &str,
+        choice: &str,
+        hashes: &std::cell::Cell<usize>,
+    ) -> Result<Vec<String>, String> {
+        let is_busy = || false;
+        let env = ImportEnv {
+            remote: false,
+            class_busy: &is_busy,
+            repo_lock_timeout: Duration::from_secs(2),
+            flags_lock_timeout: Duration::from_millis(200),
+        };
+        let counting = |path: &Path| {
+            hashes.set(hashes.get() + 1);
+            file_sha256(path)
+        };
+        import_sources_hashing(
+            root.to_str().unwrap(),
+            "Biology",
+            vec![pick.to_string()],
+            None,
+            &HashMap::from([(pick.to_string(), choice.to_string())]),
+            &env,
+            &counting,
+        )
+    }
+
+    #[test]
+    fn import_reads_an_unchanged_picked_file_for_its_hash_once_across_both_plans() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-hash-once");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let hashes = std::cell::Cell::new(0);
+
+        // A sync holds the lock a while: the import plans, waits, and plans again.
+        let imported = while_a_sync_pulls(&root, || {}, || {
+            choose_counting_hashes(&root, &pick, "rebuild", &hashes)
+        })
+        .unwrap();
+
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert_eq!(hashes.get(), 1, "the clashing file was hashed more than once");
+    }
+
+    #[test]
+    fn import_reads_a_picked_file_that_changed_while_it_waited_for_the_lock_again() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-hash-changed");
+        let course = root.join("Biology");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let hashes = std::cell::Cell::new(0);
+        let picked_path = PathBuf::from(&pick);
+
+        // While the import waits, the file is saved again with the bytes that were digested
+        // (the same length as before): the first hash is stale.
+        let imported = while_a_sync_pulls(
+            &root,
+            move || fs::write(&picked_path, b"%PDF-v1").unwrap(),
+            || choose_counting_hashes(&root, &pick, "rebuild", &hashes),
+        )
+        .unwrap();
+
+        // It has the stored hash now: nothing is copied or flagged.
+        assert_eq!(imported, Vec::<String>::new());
+        assert_eq!(hashes.get(), 2);
+        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+    }
+
+    #[test]
+    fn import_plans_again_once_it_holds_the_repo_lock_and_copies_no_file_a_pull_made_stored() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-replan-stored-hash");
+        let course = root.join("Biology");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        // A collaborator digested exactly the picked bytes: the pull brings their manifest. Only
+        // the manifest is pulled here, so a copy would show in the stored file.
+        let pulled = root.clone();
+
+        let imported = choose_while_a_sync_pulls(&root, &pick, "rebuild", move || {
+            write_course_manifest(&pulled, "Biology", digested_manifest(HASH_V2));
+        })
+        .unwrap();
+
+        // The file has the stored hash now: nothing is copied and nothing is flagged (I6).
+        assert_eq!(imported, Vec::<String>::new());
+        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF-v1");
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+        assert_eq!(temp_leftovers(&course), Vec::<String>::new());
+    }
+
+    #[test]
+    fn import_plans_again_once_it_holds_the_repo_lock_and_flags_no_source_a_pull_removed() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-replan-source-removed");
+        let course = root.join("Biology");
+        let pick = inbox_file(&root, "lecture.pdf", b"%PDF-v2");
+        let pulled = root.clone();
+
+        let imported = choose_while_a_sync_pulls(&root, &pick, "rebuild", move || {
+            // A collaborator deleted the lecture and its source.
+            fs::remove_file(pulled.join("Biology/lecture.pdf")).unwrap();
+            fs::remove_file(pulled.join("Biology/digests/d.md")).unwrap();
+            write_course_manifest(
+                &pulled,
+                "Biology",
+                serde_json::json!({"version": 2, "records": [], "sources": {}}),
+            );
+        })
+        .unwrap();
+
+        // Nothing is stored under the name any more: the file comes in as a new one, with no
+        // flag set on a source that is gone.
+        assert_eq!(imported, vec!["lecture.pdf"]);
+        assert_eq!(fs::read(course.join("lecture.pdf")).unwrap(), b"%PDF-v2");
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags());
+        assert_eq!(temp_leftovers(&course), Vec::<String>::new());
+    }
+
+    #[test]
+    fn overwrite_via_temp_names_its_temp_so_it_fits_the_file_name_limit() {
+        // 255 bytes is the longest name a file can have on Linux and macOS.
+        let root = temp_root("overwrite-temp-name-limit");
+        let names = [
+            format!("{}.pdf", "a".repeat(251)),
+            // Three bytes a character: a cut at a fixed byte count would fall inside one.
+            format!("{}.pdf", "€".repeat(83)),
+        ];
+        for name in names {
+            assert!(name.len() <= 255);
+            let dest = root.join(&name);
+            fs::write(&dest, b"%PDF-old").unwrap();
+            let mut temp_name = None;
+
+            let result = overwrite_via_temp(&dest, |temp| {
+                temp_name = Some(temp.file_name().unwrap().len());
+                fs::write(temp, b"%PDF-new")
+            });
+
+            assert!(temp_name.unwrap() <= 255, "temp name of {} bytes", temp_name.unwrap());
+            result.unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), b"%PDF-new");
+            assert_eq!(temp_leftovers(&root), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn import_update_works_on_a_stored_source_with_a_name_near_the_file_name_limit() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = digested_library("import-update-long-name");
+        let course = root.join("Biology");
+        let name = format!("{}.pdf", "a".repeat(225));
+        fs::write(course.join(&name), b"%PDF-old").unwrap();
+        let pick = inbox_file(&root, &name, b"%PDF-v2");
+
+        let imported = choose(&root, &pick, "update").unwrap();
+
+        assert_eq!(imported, vec![name.clone()]);
+        assert_eq!(fs::read(course.join(&name)).unwrap(), b"%PDF-v2");
+        assert_eq!(temp_leftovers(&course), Vec::<String>::new());
+    }
+
+    #[test]
+    fn classify_import_refuses_with_a_remote_worker_and_asks_the_worker_otherwise() {
+        assert_eq!(
+            classify_import_blocked(true).as_deref(),
+            Some("Not available with a remote worker yet")
+        );
+        assert_eq!(classify_import_blocked(false), None);
+
+        let argv = build_classify_import_argv("/lib", "Biology", "/tmp/files.json", Some("Unit 2"))
+            .unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                "classify-import", "--root", "/lib", "--course", "Biology", "--subfolder",
+                "Unit 2", "--files-file", "/tmp/files.json",
+            ]
+        );
+        let argv = build_classify_import_argv("/lib", "Biology", "/tmp/files.json", None).unwrap();
+        assert_eq!(
+            argv,
+            vec!["classify-import", "--root", "/lib", "--course", "Biology", "--files-file", "/tmp/files.json"]
+        );
+        assert!(build_classify_import_argv("/lib", "../x", "/tmp/f.json", None).is_err());
+        assert!(build_classify_import_argv("/lib", "Biology", "/tmp/f.json", Some("study")).is_err());
+    }
+
+    #[test]
+    fn classify_import_writes_the_paths_to_a_file_the_worker_reads_and_removes_it_after() {
+        let paths = vec!["/a/one.pdf".to_string(), "/b/Zwei ä.docx".to_string()];
+        let file = write_files_list(&paths).unwrap();
+        let text = fs::read_to_string(&file.0).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&text).unwrap(),
+            paths
+        );
+        let path = file.0.clone();
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    // ---- the flags file the worker also writes (source_flags.py) ---------------------------
+
+    // The two constants below are the bytes the worker's own `source_flags.py` writes, not a
+    // hand-written copy of its format. They came from running the real module from the
+    // repository root:
+    //
+    //   cd python && uv run python - <<'PY'
+    //   import subprocess, tempfile
+    //   from pathlib import Path
+    //   from arbor_worker import source_flags as sf
+    //   with tempfile.TemporaryDirectory() as d:
+    //       root = Path(d)
+    //       subprocess.run(["git", "init", "-q", d], check=True)
+    //       subprocess.run(["git", "-C", d, "config", "user.email", "a@example.com"], check=True)
+    //       sf.set_flag(root, "Biology/week3/notes.pdf", "auto_name")
+    //       sf.set_flag(root, "Biology/zeta.docx", "rebuild")
+    //       sf.set_flag(root, "Biology/week3/notes.pdf", "replace_pending")
+    //       sf.set_flag(root, "Biology/Café é.pdf", "auto_name")
+    //       sf.set_flag(root, "Biology/😀 notes.pdf", "rebuild")
+    //       sf.set_flag(root, "Biology/del\x7f.pdf", "replace_pending")
+    //       print(sf.flags_path(root).read_text(encoding="utf-8"), end="")   # PYTHON_FLAGS_FILE
+    //       sf.clear_flag(root, "Biology/zeta.docx", "rebuild")
+    //       print(sf.flags_path(root).read_text(encoding="utf-8"), end="")   # ..._AFTER_CLEAR
+    //   PY
+    //
+    // Python escapes every character outside printable ASCII (`\u00e9`, a surrogate pair for
+    // the emoji, `\u007f` for DEL), sorts the keys by code point and ends with a newline.
+    const PYTHON_FLAGS_FILE: &str = r#"{
+  "Biology/Caf\u00e9 \u00e9.pdf": {
+    "auto_name": true,
+    "rebuild": false,
+    "replace_pending": false
+  },
+  "Biology/del\u007f.pdf": {
+    "auto_name": false,
+    "rebuild": false,
+    "replace_pending": true
+  },
+  "Biology/week3/notes.pdf": {
+    "auto_name": true,
+    "rebuild": false,
+    "replace_pending": true
+  },
+  "Biology/zeta.docx": {
+    "auto_name": false,
+    "rebuild": true,
+    "replace_pending": false
+  },
+  "Biology/\ud83d\ude00 notes.pdf": {
+    "auto_name": false,
+    "rebuild": true,
+    "replace_pending": false
+  }
+}
+"#;
+    /// The same file after the worker's `clear_flag(.., "Biology/zeta.docx", "rebuild")`.
+    const PYTHON_FLAGS_FILE_AFTER_CLEAR: &str = r#"{
+  "Biology/Caf\u00e9 \u00e9.pdf": {
+    "auto_name": true,
+    "rebuild": false,
+    "replace_pending": false
+  },
+  "Biology/del\u007f.pdf": {
+    "auto_name": false,
+    "rebuild": false,
+    "replace_pending": true
+  },
+  "Biology/week3/notes.pdf": {
+    "auto_name": true,
+    "rebuild": false,
+    "replace_pending": true
+  },
+  "Biology/\ud83d\ude00 notes.pdf": {
+    "auto_name": false,
+    "rebuild": true,
+    "replace_pending": false
+  }
+}
+"#;
+
+    fn flags_root(label: &str) -> PathBuf {
+        let root = temp_root(label);
+        let path = source_flags::flags_path(root.to_str().unwrap()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        root
+    }
+
+    fn rust_update(
+        root: &Path,
+        source: &str,
+        change: impl FnOnce(&mut source_flags::SourceFlags),
+    ) -> Result<(), String> {
+        source_flags::update_flags_within(
+            root.to_str().unwrap(),
+            source,
+            change,
+            Duration::from_millis(200),
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn source_flags_round_trip_a_file_the_worker_wrote() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = flags_root("flags-python");
+        let path = source_flags::flags_path(root.to_str().unwrap()).unwrap();
+        assert!(path.ends_with(".arbor/users/global-only@example.com/local/source-flags.json"));
+        fs::write(&path, PYTHON_FLAGS_FILE).unwrap();
+
+        assert_eq!(
+            flags_of(&root, "Biology/week3/notes.pdf"),
+            source_flags::SourceFlags { auto_name: true, rebuild: false, replace_pending: true }
+        );
+        assert_eq!(flags_of(&root, "Biology/zeta.docx"), only(|f| f.rebuild = true));
+        assert_eq!(flags_of(&root, "Biology/other.pdf"), no_flags());
+        // The keys Python escaped (`\u00e9`, a surrogate pair, `\u007f`) read back as the names.
+        assert_eq!(flags_of(&root, "Biology/Café é.pdf"), only(|f| f.auto_name = true));
+        assert_eq!(flags_of(&root, "Biology/😀 notes.pdf"), only(|f| f.rebuild = true));
+        assert_eq!(flags_of(&root, "Biology/del\u{7f}.pdf"), only(|f| f.replace_pending = true));
+
+        // A write that changes nothing leaves the worker's bytes alone.
+        rust_update(&root, "Biology/zeta.docx", |f| f.rebuild = true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), PYTHON_FLAGS_FILE);
+        // Clearing the last flag of an entry drops it, in the worker's exact format.
+        rust_update(&root, "Biology/zeta.docx", |f| f.rebuild = false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), PYTHON_FLAGS_FILE_AFTER_CLEAR);
+        // The other entry, and its two flags, survived.
+        assert_eq!(
+            flags_of(&root, "Biology/week3/notes.pdf"),
+            source_flags::SourceFlags { auto_name: true, rebuild: false, replace_pending: true }
+        );
+    }
+
+    #[test]
+    fn source_flags_write_the_file_the_worker_writes() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = flags_root("flags-rust");
+        let path = source_flags::flags_path(root.to_str().unwrap()).unwrap();
+
+        rust_update(&root, "Biology/week3/notes.pdf", |f| f.auto_name = true).unwrap();
+        rust_update(&root, "Biology/zeta.docx", |f| f.rebuild = true).unwrap();
+        rust_update(&root, "Biology/week3/notes.pdf", |f| f.replace_pending = true).unwrap();
+        rust_update(&root, "Biology/Café é.pdf", |f| f.auto_name = true).unwrap();
+        rust_update(&root, "Biology/😀 notes.pdf", |f| f.rebuild = true).unwrap();
+        rust_update(&root, "Biology/del\u{7f}.pdf", |f| f.replace_pending = true).unwrap();
+
+        // Byte for byte what the worker's `set_flag` calls leave (`PYTHON_FLAGS_FILE`): keys
+        // sorted, two-space indent, every character outside printable ASCII escaped as
+        // `\uXXXX` (a surrogate pair above U+FFFF), a trailing newline.
+        assert_eq!(fs::read_to_string(&path).unwrap(), PYTHON_FLAGS_FILE);
+        rust_update(&root, "Biology/zeta.docx", |f| f.rebuild = false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), PYTHON_FLAGS_FILE_AFTER_CLEAR);
+    }
+
+    #[test]
+    fn source_flags_a_write_keeps_the_other_keys_and_entries_set_meanwhile() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = flags_root("flags-keep");
+        rust_update(&root, "Biology/a.pdf", |f| f.auto_name = true).unwrap();
+        rust_update(&root, "Biology/b.pdf", |f| f.rebuild = true).unwrap();
+        // Another writer set `replace_pending` on the first entry after we read it.
+        rust_update(&root, "Biology/a.pdf", |f| f.replace_pending = true).unwrap();
+        // This writer re-reads under the lock, so its own change cannot drop that key.
+        rust_update(&root, "Biology/a.pdf", |f| f.rebuild = true).unwrap();
+
+        assert_eq!(
+            flags_of(&root, "Biology/a.pdf"),
+            source_flags::SourceFlags { auto_name: true, rebuild: true, replace_pending: true }
+        );
+        assert_eq!(flags_of(&root, "Biology/b.pdf"), only(|f| f.rebuild = true));
+    }
+
+    #[test]
+    fn source_flags_an_entry_with_every_flag_false_is_removed_and_a_missing_file_reads_as_none() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = flags_root("flags-empty");
+        let path = source_flags::flags_path(root.to_str().unwrap()).unwrap();
+        assert_eq!(flags_of(&root, "Biology/a.pdf"), no_flags());
+        assert!(!path.exists());
+
+        rust_update(&root, "Biology/a.pdf", |f| f.auto_name = true).unwrap();
+        rust_update(&root, "Biology/a.pdf", |f| f.auto_name = false).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{}\n");
+        // Clearing a flag that is not there writes nothing, not even the file.
+        let other = flags_root("flags-no-write");
+        rust_update(&other, "Biology/a.pdf", |_| {}).unwrap();
+        let other_path = source_flags::flags_path(other.to_str().unwrap()).unwrap();
+        assert!(!other_path.exists());
+    }
+
+    #[test]
+    fn source_flags_refuse_to_rewrite_a_damaged_file() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = flags_root("flags-damaged");
+        let path = source_flags::flags_path(root.to_str().unwrap()).unwrap();
+        for damaged in ["not json", "[1, 2]", ""] {
+            fs::write(&path, damaged).unwrap();
+            let err = rust_update(&root, "Biology/a.pdf", |f| f.auto_name = true).unwrap_err();
+            assert!(err.contains("damaged"), "{damaged:?}: {err}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+            // A reader treats it as empty.
+            assert_eq!(flags_of(&root, "Biology/a.pdf"), no_flags());
+        }
+    }
+
+    #[test]
+    fn source_flags_fail_without_changing_anything_when_the_lock_stays_held() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let root = flags_root("flags-locked");
+        let path = source_flags::flags_path(root.to_str().unwrap()).unwrap();
+        fs::write(&path, PYTHON_FLAGS_FILE).unwrap();
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path.with_file_name("source-flags.lock"))
+            .unwrap();
+        held.lock().unwrap();
+
+        let started = std::time::Instant::now();
+        let err = rust_update(&root, "Biology/a.pdf", |f| f.auto_name = true).unwrap_err();
+
+        assert_eq!(err, FLAGS_FAILED);
+        assert!(started.elapsed() >= Duration::from_millis(200), "gave up before the timeout");
+        assert_eq!(fs::read_to_string(&path).unwrap(), PYTHON_FLAGS_FILE);
+        drop(held);
+        rust_update(&root, "Biology/a.pdf", |f| f.auto_name = true).unwrap();
+        assert_eq!(flags_of(&root, "Biology/a.pdf"), only(|f| f.auto_name = true));
     }
 }
 
