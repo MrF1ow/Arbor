@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -50,12 +52,24 @@ class CourseManifest:
         course_dir = Path(course_dir)
         path = course_dir / cls.FILENAME
         if path.is_file():
-            return cls(course_dir, json.loads(path.read_text()))
+            manifest = cls(course_dir, json.loads(path.read_text()))
+            manifest._drop_stale_lectures()
+            return manifest
         return cls(course_dir, {"version": 1, "records": []})
 
     def save(self) -> None:
+        """Write the manifest atomically: a temp file in the same directory, then a rename.
+
+        A crash or error before the rename leaves the previous file whole, and the
+        manifest carries the only list of a lecture's parts.
+        """
         self.course_dir.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self.data, indent=2) + "\n")
+        tmp = self.path.with_name(f".{self.FILENAME}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+        try:
+            tmp.write_text(json.dumps(self.data, indent=2) + "\n")
+            os.replace(tmp, self.path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def snapshot(self) -> dict:
         """A deep copy of the manifest data, for restore() after a cancelled source."""
@@ -104,6 +118,42 @@ class CourseManifest:
         if len(fps) < stored.page_count:
             return False
         return all(fps[i] for i in range(stored.page_count))
+
+    def lectures(self) -> dict[str, dict]:
+        """The `lectures` map: {digest_file: {digest_sha, parts: [{start, end, file, kind}]}}.
+
+        Manifests written before lectures existed lack the key and give {}.
+        """
+        return copy.deepcopy(self.data.get("lectures", {}))
+
+    def get_lecture(self, digest_file: str) -> dict | None:
+        entry = self.data.get("lectures", {}).get(digest_file)
+        return copy.deepcopy(entry) if entry is not None else None
+
+    def set_lecture(self, digest_file: str, entry: dict) -> None:
+        self.data["version"] = 2
+        self.data.setdefault("lectures", {})[digest_file] = copy.deepcopy(entry)
+
+    def drop_lecture(self, digest_file: str) -> None:
+        self.data.get("lectures", {}).pop(digest_file, None)
+        self._forget_empty_lectures()
+
+    def _drop_stale_lectures(self) -> None:
+        """Drop a `lectures` entry whose digest file has no record (I1)."""
+        lectures = self.data.get("lectures")
+        if not lectures:
+            self._forget_empty_lectures()
+            return
+        known = {r.get("digest_file") for r in self.data.get("records", [])}
+        for digest_file in [d for d in lectures if d not in known]:
+            del lectures[digest_file]
+        self._forget_empty_lectures()
+
+    def _forget_empty_lectures(self) -> None:
+        # An empty map is never written, so a manifest with no lectures is byte-identical
+        # to one written before the key existed.
+        if "lectures" in self.data and not self.data["lectures"]:
+            del self.data["lectures"]
 
     def digest_files(self) -> list[str]:
         seen: list[str] = []
