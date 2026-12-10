@@ -83,20 +83,21 @@ def digest_batches(
     return digest_sections
 
 
-def synthesis_windows(
+def synthesis_window_members(
     lecture_texts: list[tuple[str, str]], character_budget: int = CHARACTER_BUDGET
-) -> list[str]:
-    """Runs of consecutive lectures that fit the budget, for a thorough run's synthesis.
+) -> list[tuple[list[str], str]]:
+    """``(lecture digest paths, window text)`` per synthesis window of a thorough run.
 
     A class that fits takes one window. A larger one gets windows that each start with the
     previous window's last lecture, so every pair of neighbouring lectures shares a window.
     When two neighbours do not fit whole, both are trimmed to half the budget, so a class of
     two or more lectures always gets at least one window.
     """
-    windows: list[str] = []
+    windows: list[tuple[list[str], str]] = []
     start = 0
     while start < len(lecture_texts) - 1:
         members = [lecture_texts[start][1]]
+        rels = [lecture_texts[start][0]]
         size = len(members[0])
         end = start + 1
         while (
@@ -104,16 +105,43 @@ def synthesis_windows(
             and size + len(lecture_texts[end][1]) <= character_budget
         ):
             members.append(lecture_texts[end][1])
+            rels.append(lecture_texts[end][0])
             size += len(lecture_texts[end][1])
             end += 1
         if len(members) == 1:
             half = character_budget // 2
             members = [lecture_texts[start][1][:half], lecture_texts[end][1][:half]]
+            rels = [lecture_texts[start][0], lecture_texts[end][0]]
         else:
             end -= 1  # the last lecture in this window opens the next one
-        windows.append("\n\n".join(members))
+        windows.append((rels, "\n\n".join(members)))
         start = end
     return windows
+
+
+def synthesis_windows(
+    lecture_texts: list[tuple[str, str]], character_budget: int = CHARACTER_BUDGET
+) -> list[str]:
+    """The text of each synthesis window (see ``synthesis_window_members``)."""
+    return [
+        text for _rels, text in synthesis_window_members(lecture_texts, character_budget)
+    ]
+
+
+def synthesis_digests_to_keep(
+    lecture_texts: list[tuple[str, str]], finished_windows: int
+) -> set[str]:
+    """The lectures whose old synthesis items a failed thorough run keeps.
+
+    An old synthesis item is replaced only when a synthesis window that finished covers
+    the lecture it cites and no window that did not finish covers that lecture too.
+    Every other lecture's old synthesis items stay, so nothing a lost window would have
+    replaced is dropped.
+    """
+    windows = synthesis_window_members(lecture_texts)
+    done = {rel for rels, _text in windows[:finished_windows] for rel in rels}
+    lost = {rel for rels, _text in windows[finished_windows:] for rel in rels}
+    return {rel for rel, _text in lecture_texts if rel not in done or rel in lost}
 
 
 def thorough_prompts(
@@ -350,8 +378,14 @@ def adopt_scoped_items(
     kept: list,
     origins: dict[str, str],
     skip: set[str] | None = None,
+    lecture_hashes: dict[str, str] | None = None,
+    thorough: bool = False,
 ) -> set[str]:
     """Turn kept ``scoped`` items into ``full`` ones (ids unchanged).
+
+    In a thorough run an adopted item is marked as thorough with the hash of the lecture
+    it cites instead, like the run's own items for that lecture, so a later normal refresh
+    keeps it (and its id and progress) while that lecture is unchanged.
 
     Returns the lectures those items cite: a whole-class refresh adds no NEW fresh
     items for those lectures (fresh items whose id is already in the existing
@@ -369,7 +403,13 @@ def adopt_scoped_items(
     }
     for item in kept:
         if item.id not in skip and origins.get(item.id) == "scoped":
-            origins[item.id] = "full"
+            lecture_sha256 = (lecture_hashes or {}).get(
+                digest_file_rel(course, item.source.digest)
+            )
+            if thorough and lecture_sha256 is not None:
+                origins[item.id] = thorough_origin(THOROUGH_KIND, lecture_sha256)
+            else:
+                origins[item.id] = "full"
     return covered
 
 
@@ -384,7 +424,7 @@ def merge_full_run_deck(
     preserve_digests: set[str] | None = None,
     lecture_hashes: dict[str, str] | None = None,
     synthesis_ids: set[str] | None = None,
-    keep_synthesis: bool = False,
+    keep_synthesis_digests: set[str] | None = None,
 ) -> tuple[FlashcardDeck, dict[str, str], list[str]]:
     """Merge a whole-class run's fresh cards with the ones to keep.
 
@@ -396,7 +436,8 @@ def merge_full_run_deck(
     same, so it only takes its own cards for lectures that are new or changed.
     ``preserve_digests``: lectures whose pass did not finish; their existing cards stay
     exactly as they were.
-    ``keep_synthesis``: no synthesis pass finished; the existing synthesis cards stay.
+    ``keep_synthesis_digests``: lectures (``digests/x.md``) whose existing synthesis cards
+    stay because no finished synthesis window replaces them.
     """
     allowed_norm = (
         {normalize_study_digest(value) for value in allowed_digests}
@@ -421,7 +462,7 @@ def merge_full_run_deck(
             marker = parse_thorough_origin(origin)
             if marker is not None:
                 kind, lecture_sha256 = marker
-                if keep_synthesis and kind == SYNTHESIS_KIND:
+                if kind == SYNTHESIS_KIND and rel in (keep_synthesis_digests or set()):
                     keep = True
                 else:
                     keep = (
@@ -460,7 +501,9 @@ def merge_full_run_deck(
                 continue
             kept.append(card)
     kept_ids = {card.id for card in kept}
-    covered = adopt_scoped_items(course, kept, new_origins, preserved_ids)
+    covered = adopt_scoped_items(
+        course, kept, new_origins, preserved_ids, lecture_hashes, thorough
+    )
     covered |= thorough_lectures
     kept_fronts = {normalize_front(card.front) for card in kept}
     thorough_fronts = {

@@ -73,10 +73,10 @@ def merge_full_run_pack(
     preserve_digests: set[str] | None = None,
     lecture_hashes: dict[str, str] | None = None,
     synthesis_ids: set[str] | None = None,
-    keep_synthesis: bool = False,
+    keep_synthesis_digests: set[str] | None = None,
 ) -> tuple[QuizPack, dict[str, str], list[str]]:
     """The quiz twin of ``merge_full_run_deck``: same ``thorough``, ``preserve_digests``,
-    ``lecture_hashes``, ``synthesis_ids`` and ``keep_synthesis``."""
+    ``lecture_hashes``, ``synthesis_ids`` and ``keep_synthesis_digests``."""
     allowed_norm = (
         {normalize_study_digest(value) for value in allowed_digests}
         if allowed_digests is not None
@@ -100,7 +100,7 @@ def merge_full_run_pack(
             marker = parse_thorough_origin(origin)
             if marker is not None:
                 kind, lecture_sha256 = marker
-                if keep_synthesis and kind == SYNTHESIS_KIND:
+                if kind == SYNTHESIS_KIND and rel in (keep_synthesis_digests or set()):
                     keep = True
                 else:
                     keep = (
@@ -143,7 +143,9 @@ def merge_full_run_pack(
                 continue
             kept.append(question)
     kept_ids = {question.id for question in kept}
-    covered = adopt_scoped_items(course, kept, new_origins, preserved_ids)
+    covered = adopt_scoped_items(
+        course, kept, new_origins, preserved_ids, lecture_hashes, thorough
+    )
     covered |= thorough_lectures
     kept_prompts = {normalize_prompt(question.prompt) for question in kept}
     thorough_kept_prompts = {
