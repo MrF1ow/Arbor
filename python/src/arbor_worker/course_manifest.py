@@ -105,6 +105,20 @@ class CourseManifest:
             return None
         return matches[-1]
 
+    def stamp_latest(self, source_path: str, source_hash: str, page_count: int) -> None:
+        """Put the file as it is now on the source's latest record (a job that only dropped parts).
+
+        A shorter file digests no page, so no record carries its hash; without this the source
+        would stay pending (`is_current` reads the latest record). Nothing happens when the
+        source has no record.
+        """
+        records = self.data.get("records", [])
+        for rec in reversed(records):
+            if rec.get("source_path") == source_path:
+                rec["source_hash"] = source_hash
+                rec["page_count"] = page_count
+                return
+
     def is_current(self, source_path: str, source_hash: str) -> bool:
         latest = self.latest_for(source_path)
         if latest is None or latest.get("source_hash") != source_hash:
@@ -139,13 +153,20 @@ class CourseManifest:
         self._forget_empty_lectures()
 
     def _drop_stale_lectures(self) -> None:
-        """Drop a `lectures` entry whose digest file has no record (I1)."""
+        """Drop a `lectures` entry whose digest file has no record (I1).
+
+        A `lectures` value that isn't a map (a hand edit, a bad merge), and an entry that isn't
+        one, are dropped the same way: they would otherwise raise on every load.
+        """
         lectures = self.data.get("lectures")
+        if "lectures" in self.data and not isinstance(lectures, dict):
+            del self.data["lectures"]
+            return
         if not lectures:
             self._forget_empty_lectures()
             return
         known = {r.get("digest_file") for r in self.data.get("records", [])}
-        for digest_file in [d for d in lectures if d not in known]:
+        for digest_file in [d for d, e in lectures.items() if d not in known or not isinstance(e, dict)]:
             del lectures[digest_file]
         self._forget_empty_lectures()
 

@@ -180,6 +180,10 @@ def test_plan_to_dict_shape(tmp_path: Path, make_pdf):
         "suggested_ranges": [],
         "alignment_status": "ambiguous",
         "previously_digested": False,
+        "content_status": None,
+        "shifted": False,
+        "rebuild": False,
+        "replace_pending": False,
     }
 
 
@@ -606,3 +610,540 @@ def _git(root: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
     ).stdout
+
+
+# --- P6: the content check, the shift and the local flags in the plan (RFC I1, I3, D8, D12) ---
+
+from arbor_worker.source_flags import set_flag  # noqa: E402
+
+
+def _pdf_of(path: Path, texts: list[str]) -> Path:
+    import fitz
+
+    doc = fitz.open()
+    for text in texts:
+        doc.new_page().insert_text((72, 72), text)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _digested_pdf(root: Path, texts: list[str], settings: WorkerSettings) -> Path:
+    course = root / "Biology"
+    course.mkdir(exist_ok=True)
+    pdf = _pdf_of(course / "mega.pdf", texts)
+    _record_for(course, "Biology/mega.pdf", hash_file(pdf), len(texts))
+    _store_fingerprints(course, "Biology/mega.pdf", pdf, settings)
+    return pdf
+
+
+def test_a_grown_file_is_contains_old_and_not_shifted(git_repo: Path):
+    settings = _fast_settings()
+    _digested_pdf(git_repo, ["Slide 1", "Slide 2", "Slide 3"], settings)
+    _pdf_of(git_repo / "Biology" / "mega.pdf", ["Slide 1", "Slide 2", "Slide 3", "Slide 4"])
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert (p.content_status, p.shifted) == ("contains_old", False)
+    assert p.suggested_ranges == [PageRange(4, 4)]
+
+
+def test_an_insert_in_the_middle_is_shifted_and_suggests_the_whole_file(git_repo: Path):
+    settings = _fast_settings()
+    _digested_pdf(git_repo, ["One", "Two", "Three", "Four", "Five"], settings)
+    _pdf_of(
+        git_repo / "Biology" / "mega.pdf", ["One", "Two", "Inserted", "Three", "Four", "Five"]
+    )
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert (p.content_status, p.shifted) == ("contains_old", True)
+    assert p.suggested_ranges == [PageRange(1, 6)]  # the digest runs over the whole file (D12)
+
+
+def test_an_unrelated_file_under_the_same_name_is_different(git_repo: Path):
+    settings = _fast_settings()
+    _digested_pdf(git_repo, ["One", "Two", "Three"], settings)
+    _pdf_of(git_repo / "Biology" / "mega.pdf", ["Alpha", "Beta", "Gamma", "Delta"])
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert (p.content_status, p.shifted) == ("different", False)
+
+
+def test_a_source_that_was_never_digested_has_no_content_status(git_repo: Path):
+    (git_repo / "Biology").mkdir()
+    _pdf_of(git_repo / "Biology" / "mega.pdf", ["One", "Two"])
+
+    [p] = build_plan(git_repo, _fast_settings()).pending
+
+    assert p.content_status is None and p.shifted is False
+
+
+def test_a_source_with_no_stored_fingerprints_has_no_content_status(git_repo: Path, make_pdf):
+    course = git_repo / "Biology"
+    course.mkdir()
+    pdf = make_pdf(course / "mega.pdf", pages=2)
+    _record_for(course, "Biology/mega.pdf", hash_file(pdf), 2)  # a manifest from before fingerprints
+    make_pdf(course / "mega.pdf", pages=5)
+
+    [p] = build_plan(git_repo, _fast_settings()).pending
+
+    assert p.content_status is None
+
+
+def test_a_rebuild_flag_makes_a_current_source_pending_with_the_whole_file(git_repo: Path):
+    settings = _fast_settings()
+    _digested_pdf(git_repo, ["One", "Two", "Three"], settings)
+    assert build_plan(git_repo, settings).pending == []
+    set_flag(git_repo, "Biology/mega.pdf", "rebuild")
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert p.rebuild is True and p.replace_pending is False
+    assert p.suggested_ranges == [PageRange(1, 3)]
+    assert p.digested_pages == frozenset()  # a queued job must not skip it as already digested
+    [sel] = apply_selections(build_plan(git_repo, settings), {})
+    assert sel.rebuild is True and sel.ranges == [PageRange(1, 3)]
+
+
+def test_a_replace_pending_flag_is_reported_and_carried_to_the_selection(git_repo: Path):
+    settings = _fast_settings()
+    _digested_pdf(git_repo, ["One", "Two", "Three"], settings)
+    _pdf_of(git_repo / "Biology" / "mega.pdf", ["Alpha", "Beta", "Gamma"])
+    set_flag(git_repo, "Biology/mega.pdf", "replace_pending")
+
+    plan = build_plan(git_repo, settings)
+
+    assert [p.replace_pending for p in plan.pending] == [True]
+    assert apply_selections(plan, {})[0].replace_pending is True
+
+
+def test_plan_to_dict_carries_the_content_check_the_shift_and_the_flags(git_repo: Path):
+    settings = _fast_settings()
+    _digested_pdf(git_repo, ["One", "Two", "Three", "Four", "Five"], settings)
+    _pdf_of(git_repo / "Biology" / "mega.pdf", ["One", "Inserted", "Two", "Three", "Four", "Five"])
+    set_flag(git_repo, "Biology/mega.pdf", "rebuild")
+
+    [item] = plan_to_dict(build_plan(git_repo, settings))["pending"]
+
+    assert item["content_status"] == "contains_old"
+    assert (item["shifted"], item["rebuild"], item["replace_pending"]) == (True, True, False)
+
+
+def test_the_flags_default_to_false_and_the_status_to_none_in_the_dict(tmp_path: Path, make_pdf):
+    (tmp_path / "Biology").mkdir()
+    make_pdf(tmp_path / "Biology" / "mega.pdf", pages=2)
+
+    [item] = plan_to_dict(build_plan(tmp_path, default_settings()))["pending"]
+
+    assert item["content_status"] is None
+    assert (item["shifted"], item["rebuild"], item["replace_pending"]) == (False, False, False)
+
+
+def test_a_pure_cut_to_under_four_fifths_of_the_pages_is_a_delete_only_plan(git_repo: Path):
+    settings = _fast_settings()
+    texts = [f"Page {name}" for name in "ABCDEFGHIJ"]
+    _digested_pdf(git_repo, texts, settings)
+    _pdf_of(git_repo / "Biology" / "mega.pdf", texts[:4])  # every page left is one it holds
+
+    [p] = build_plan(git_repo, settings).pending
+
+    # Not "ambiguous": nothing is unclear, the lecture only loses the parts past page 4.
+    assert (p.alignment_status, p.suggested_ranges, p.shifted) == ("changed", [], False)
+
+
+def test_a_cut_file_whose_pages_were_also_edited_is_still_ambiguous(git_repo: Path):
+    settings = _fast_settings()
+    texts = [f"Page {name}" for name in "ABCDEFGHIJ"]
+    _digested_pdf(git_repo, texts, settings)
+    _pdf_of(git_repo / "Biology" / "mega.pdf", [texts[0], "Edited", texts[2], texts[3]])
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert p.alignment_status == "ambiguous"
+
+
+# -- P6 fix round 1: a pure cut of a partly digested file --
+
+
+def _partly_digested_pdf(
+    root: Path, texts: list[str], digested: range, settings: WorkerSettings
+) -> Path:
+    """A source digested on some pages only: the fingerprints of pages nobody digested are empty."""
+    pdf = _digested_pdf(root, texts, settings)
+    course = root / "Biology"
+    manifest = CourseManifest.load(course)
+    state = manifest.get_source("Biology/mega.pdf")
+    manifest.set_source(
+        "Biology/mega.pdf",
+        SourceFingerprintState(
+            source_hash=state.source_hash,
+            page_count=state.page_count,
+            fingerprint_kind=state.fingerprint_kind,
+            page_fingerprints=[
+                fp if page in digested else "" for page, fp in enumerate(state.page_fingerprints, 1)
+            ],
+            updated_at=state.updated_at,
+        ),
+    )
+    manifest.save()
+    return pdf
+
+
+_TEN = [f"Page {name}" for name in "ABCDEFGHIJ"]
+
+
+def test_a_cut_to_a_page_nobody_digested_is_a_delete_only_plan(git_repo: Path):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(1, 9), settings)  # digested 1-8 of 10
+    _pdf_of(git_repo / "Biology" / "mega.pdf", _TEN[:9])  # cut to 9: page 9 was never digested
+
+    [p] = build_plan(git_repo, settings).pending
+
+    # The never-digested stored page 9 doesn't count against the cut (D9): no page is offered.
+    assert (p.alignment_status, p.suggested_ranges, p.shifted) == ("changed", [], False)
+    assert p.content_status == "contains_old"
+
+
+def test_a_pure_cut_of_a_file_digested_on_its_first_pages_only_is_a_delete_only_plan(
+    git_repo: Path,
+):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(1, 4), settings)  # digested 1-3 of 10
+    _pdf_of(git_repo / "Biology" / "mega.pdf", _TEN[:5])  # cut to 5
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert (p.alignment_status, p.suggested_ranges, p.shifted) == ("changed", [], False)
+    assert p.content_status == "contains_old"
+
+
+def test_a_cut_of_a_partly_digested_file_that_edits_a_digested_page_is_not_a_pure_cut(
+    git_repo: Path,
+):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(1, 4), settings)
+    _pdf_of(git_repo / "Biology" / "mega.pdf", [_TEN[0], "Edited", _TEN[2], _TEN[3], _TEN[4]])
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert p.alignment_status == "ambiguous"
+
+
+def test_a_cut_that_keeps_no_digested_page_is_not_a_pure_cut(git_repo: Path):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(7, 11), settings)  # digested 7-10 of 10
+    _pdf_of(git_repo / "Biology" / "mega.pdf", _TEN[:5])  # every digested page is cut away
+
+    [p] = build_plan(git_repo, settings).pending
+
+    # A delete-only plan would drop every part of the lecture: the file is something else.
+    assert p.suggested_ranges != [] or p.alignment_status != "changed"
+
+
+def test_a_delete_only_plan_for_a_source_with_no_digest_digests_the_whole_file(git_repo: Path):
+    settings = _fast_settings()
+    pdf = _digested_pdf(git_repo, _TEN, settings)
+    manifest = CourseManifest.load(git_repo / "Biology")
+    manifest.data["records"] = []  # fingerprints, but no lecture holds the file
+    manifest.save()
+    _pdf_of(pdf, _TEN[:4])
+
+    [sel] = apply_selections(build_plan(git_repo, settings), {})
+
+    assert sel.ranges == [PageRange(1, 4)]
+
+
+# -- P6 fix round 2: a change to a partly digested file compares the digested pages only (F78) --
+
+_TWELVE = _TEN + ["Page K", "Page L"]
+
+
+def test_an_append_to_a_partly_digested_file_suggests_only_the_pages_past_its_old_end(
+    git_repo: Path,
+):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(1, 4), settings)  # digested 1-3 of 10
+    _pdf_of(git_repo / "Biology" / "mega.pdf", _TWELVE)
+
+    [p] = build_plan(git_repo, settings).pending
+
+    # Pages 4-10 were never digested and count for or against nothing (D9): the plan is a clean
+    # append, not an `ambiguous` file digested again whole.
+    assert (p.alignment_status, p.suggested_ranges, p.shifted) == (
+        "clean_append", [PageRange(11, 12)], False
+    )
+    assert p.content_status == "contains_old"
+
+
+def test_an_edit_of_a_digested_page_of_a_partly_digested_file_suggests_only_that_page(
+    git_repo: Path,
+):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(1, 9), settings)  # digested 1-8 of 10
+    edited = list(_TEN)
+    edited[1] = "Page B was rewritten"
+    _pdf_of(git_repo / "Biology" / "mega.pdf", edited)
+
+    [p] = build_plan(git_repo, settings).pending
+
+    # Pages 9-10 were never digested: they are not offered because a digested page changed.
+    assert (p.alignment_status, p.suggested_ranges, p.shifted) == ("changed", [PageRange(2, 2)], False)
+    assert p.content_status == "contains_old"
+
+
+def test_an_edit_and_an_append_to_a_partly_digested_file_suggest_both(git_repo: Path):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(1, 9), settings)
+    grown = list(_TWELVE)
+    grown[1] = "Page B was rewritten"
+    _pdf_of(git_repo / "Biology" / "mega.pdf", grown)
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert (p.alignment_status, p.suggested_ranges, p.shifted) == (
+        "changed", [PageRange(2, 2), PageRange(11, 12)], False
+    )
+
+
+def test_an_insert_among_the_digested_pages_of_a_partly_digested_file_is_still_shifted(
+    git_repo: Path,
+):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(1, 4), settings)
+    _pdf_of(git_repo / "Biology" / "mega.pdf", [_TEN[0], "Inserted", *_TEN[1:]])
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert (p.content_status, p.shifted) == ("contains_old", True)
+    assert p.suggested_ranges == [PageRange(1, 11)]
+
+
+def test_a_delete_among_the_digested_pages_of_a_partly_digested_file_is_still_shifted(
+    git_repo: Path,
+):
+    settings = _fast_settings()
+    _partly_digested_pdf(git_repo, _TEN, range(1, 6), settings)  # digested 1-5 of 10
+    _pdf_of(git_repo / "Biology" / "mega.pdf", [_TEN[0], *_TEN[2:]])  # page 2 deleted
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert (p.content_status, p.shifted) == ("contains_old", True)
+    assert p.suggested_ranges == [PageRange(1, 9)]
+
+
+def test_a_fully_digested_file_is_aligned_as_before(git_repo: Path):
+    settings = _fast_settings()
+    _digested_pdf(git_repo, _TEN, settings)
+    edited = list(_TEN)
+    edited[4] = "Page E was rewritten"
+    _pdf_of(git_repo / "Biology" / "mega.pdf", edited + ["Page K"])
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert (p.alignment_status, p.suggested_ranges) == ("changed", [PageRange(5, 5), PageRange(11, 11)])
+
+
+# -- P6 fix round 2: a re-saved file whose pages all match has nothing to digest (F80) --
+
+
+def _resaved(pdf: Path, title: str) -> None:
+    """The same pages in a file of other bytes (new metadata, as an export makes)."""
+    import fitz
+
+    with fitz.open(str(pdf)) as doc:
+        doc.set_metadata({"title": title})
+        doc.save(str(pdf.with_name("resaved.tmp")))
+    pdf.with_name("resaved.tmp").replace(pdf)
+
+
+def test_a_resaved_file_whose_pages_all_match_is_a_delete_only_plan(git_repo: Path):
+    settings = _fast_settings()
+    pdf = _digested_pdf(git_repo, _TEN, settings)
+    before = hash_file(pdf)
+    _resaved(pdf, "re-exported")
+    assert hash_file(pdf) != before
+
+    [p] = build_plan(git_repo, settings).pending
+    [sel] = apply_selections(build_plan(git_repo, settings), {})
+
+    assert (p.alignment_status, p.suggested_ranges, p.content_status) == ("identical", [], "contains_old")
+    assert sel.ranges == []  # nothing to digest: the job only stamps the new file
+
+
+def test_a_resaved_partly_digested_file_is_a_delete_only_plan_too(git_repo: Path):
+    settings = _fast_settings()
+    pdf = _partly_digested_pdf(git_repo, _TEN, range(1, 4), settings)
+    _resaved(pdf, "re-exported")
+
+    [p] = build_plan(git_repo, settings).pending
+    [sel] = apply_selections(build_plan(git_repo, settings), {})
+
+    assert p.suggested_ranges == [] and p.content_status == "contains_old"
+    assert sel.ranges == []
+
+
+# --- P6 rev 2: the content check of a source with several lectures, or none left on disk ---
+
+import dataclasses  # noqa: E402
+
+from multi_lecture_fixture import build_multi_lecture_library, write_pdf  # noqa: E402
+
+from arbor_worker.import_check import classify_import  # noqa: E402
+
+
+def test_a_source_whose_digest_files_are_gone_still_gets_a_content_status_from_its_stored_fingerprints(
+    git_repo: Path,
+):
+    # Q131, Q145: the check reads the `sources` entry, never the digest files.
+    lib = build_multi_lecture_library(git_repo, [(1, 6)])
+    (lib.course / lib.digest_files[0]).unlink()
+    lib.grow(8)
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.content_status == "contains_old"
+
+
+def test_a_stored_entry_with_no_fingerprints_has_a_content_status(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 6)])
+    manifest = lib.manifest()
+    entry = manifest.get_source(lib.source_rel)
+    manifest.set_source(lib.source_rel, dataclasses.replace(entry, page_fingerprints=[]))
+    manifest.save()
+    lib.grow(8)
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    # Nothing was fingerprinted, so nothing can be compared: `different`, as the import check says.
+    assert p.content_status == "different"
+
+
+def test_a_pure_cut_of_a_two_lecture_file_to_half_its_pages_reads_contains_old(git_repo: Path):
+    lib = build_multi_lecture_library(git_repo, [(1, 12), (13, 20)])
+    lib.cut(10)  # 10 of 20 pages: under the 0.8 match test, but a cut that loses nothing it kept
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.content_status == "contains_old"
+    assert (p.alignment_status, p.suggested_ranges, p.shifted) == ("changed", [], False)
+
+
+def test_a_one_page_stub_of_a_thirty_page_file_stays_different(git_repo: Path):
+    lib = build_multi_lecture_library(git_repo, [(1, 30)])
+    lib.cut(1)  # page 1 is a page the lecture holds, but a stub is under half its length
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.content_status == "different"
+
+
+def test_a_pure_cut_that_keeps_only_pages_that_say_nothing_stays_different(git_repo: Path):
+    settings = _fast_settings()
+    _digested_pdf(git_repo, ["Divider"] * 10, settings)  # one fingerprint ten times matches any file
+    _pdf_of(git_repo / "Biology" / "mega.pdf", ["Divider"] * 8)
+
+    [p] = build_plan(git_repo, settings).pending
+
+    assert p.content_status == "different"
+
+
+def test_a_pure_cut_that_leaves_only_the_second_lectures_pages_still_reads_contains_old(
+    git_repo: Path,
+):
+    # The check reads the file's fingerprints, not a lecture's: the first record in the manifest
+    # has no page left here and the cut is still a cut of what was digested.
+    lib = build_multi_lecture_library(git_repo, [(11, 20), (1, 5)])
+    lib.cut(10)
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.content_status == "contains_old"
+
+
+def test_a_fourteen_page_file_cut_to_ten_in_place_is_contains_old_but_re_imported_is_different(
+    git_repo: Path, tmp_path: Path
+):
+    # Q208: the plan item's rule is looser than D9's 0.8 match test, which the import check keeps.
+    lib = build_multi_lecture_library(git_repo, [(1, 14)])
+    lib.cut(10)
+    upload = write_pdf(tmp_path / "a.pdf", 10)  # the same ten pages, uploaded under the same name
+
+    [p] = build_plan(git_repo, lib.settings).pending
+    [row] = classify_import(git_repo, "Biology", [str(upload)], settings=lib.settings)
+
+    assert p.content_status == "contains_old"
+    assert (row["clash"], row["status"]) == (True, "different")
+
+
+def test_a_cut_to_the_pages_of_a_lecture_whose_digest_is_gone_reads_different(git_repo: Path):
+    # QA F84: lectures on 1-10 and 11-20, the first one's digest file deleted, the file cut to 10.
+    # The worker counts the lectures by digest files on disk (Q161), so the source has one lecture
+    # with no page left, and the plan item reads `different` (Q198), not `contains_old`.
+    lib = build_multi_lecture_library(git_repo, [(1, 10), (11, 20)])
+    (lib.course / lib.digest_files[0]).unlink()
+    lib.cut(10)
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.content_status == "different"
+
+
+def test_a_cut_to_the_pages_of_a_lecture_that_has_its_digest_still_reads_contains_old(git_repo: Path):
+    # The other side of F84: the second lecture's digest is gone, the first keeps its pages.
+    lib = build_multi_lecture_library(git_repo, [(1, 10), (11, 20)])
+    (lib.course / lib.digest_files[1]).unlink()
+    lib.cut(10)
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.content_status == "contains_old"
+
+
+# --- P6 council round 1, fix 1: a lecture whose digest file is gone holds no digested page ---
+
+
+def _stamped_after_a_cut_job(lib, pages: int) -> None:
+    """The state a job that only cut the file leaves (D13): the shorter file's hash and page count
+    on the source's entry and latest record, its fingerprints cut to the pages left."""
+    manifest = lib.manifest()
+    entry = manifest.get_source(lib.source_rel)
+    new_hash = hash_file(lib.source)
+    manifest.set_source(
+        lib.source_rel,
+        dataclasses.replace(
+            entry,
+            source_hash=new_hash,
+            page_count=pages,
+            page_fingerprints=entry.page_fingerprints[:pages],
+        ),
+    )
+    manifest.stamp_latest(lib.source_rel, new_hash, pages)
+    manifest.save()
+    lib.commit("a job cut the file")
+
+
+def test_an_edited_file_whose_first_lectures_digest_is_gone_reads_different_like_the_import_check(
+    git_repo: Path, tmp_path: Path
+):
+    # C90: lectures on 1-18 and 19-20, cut to 18 (the second is kept), then the first lecture's
+    # digest is deleted and page 3 edited. The first lecture counts as deleted (Q161, Q180), so
+    # the 17 pages that still match are no digested pages: only 19-20 are, and the file has
+    # neither (Q198). The import dialog says `different`; so does the plan item.
+    lib = build_multi_lecture_library(git_repo, [(1, 18), (19, 20)])
+    lib.cut(18)
+    _stamped_after_a_cut_job(lib, 18)
+    (lib.course / lib.digest_files[0]).unlink()
+    lib.edit(3)
+    lib.commit("the first digest is deleted and page 3 edited")
+    upload = tmp_path / "a.pdf"
+    upload.write_bytes(lib.source.read_bytes())
+
+    [p] = build_plan(git_repo, lib.settings).pending
+    [row] = classify_import(git_repo, "Biology", [str(upload)], settings=lib.settings)
+
+    assert row["status"] == "different"
+    assert p.content_status == "different"

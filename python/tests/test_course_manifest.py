@@ -276,3 +276,57 @@ def test_save_interrupted_before_the_rename_leaves_the_old_file_whole(tmp_path: 
     assert (tmp_path / CourseManifest.FILENAME).read_text() == before
     assert json.loads(before)["records"][0]["source_path"] == "Bio/mega.pdf"
     assert [p.name for p in tmp_path.iterdir()] == [CourseManifest.FILENAME]
+
+
+def test_a_hand_edited_non_dict_lectures_value_loads_as_no_lectures(tmp_path: Path):
+    # P1 F7: a `lectures` value that isn't a map (a hand edit, a bad merge) must not raise a
+    # TypeError on every load; it reads as no lectures and the next save leaves no such key.
+    for bad in (["digests/a.md"], "digests/a.md", 7, None, True):
+        (tmp_path / CourseManifest.FILENAME).write_text(
+            json.dumps({"version": 2, "records": [_record().__dict__], "lectures": bad})
+        )
+        again = CourseManifest.load(tmp_path)
+        assert again.lectures() == {}
+        assert again.get_lecture("digests/2026-08-12.md") is None
+        again.set_lecture("digests/2026-08-12.md", _lecture())
+        again.save()
+        assert list(CourseManifest.load(tmp_path).lectures()) == ["digests/2026-08-12.md"]
+
+
+def test_a_lectures_entry_that_is_not_a_dict_is_dropped_on_load(tmp_path: Path):
+    (tmp_path / CourseManifest.FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "records": [_record().__dict__, _record(digest_file="digests/b.md").__dict__],
+                "lectures": {"digests/2026-08-12.md": _lecture(), "digests/b.md": "oops"},
+            }
+        )
+    )
+    again = CourseManifest.load(tmp_path)
+    assert list(again.lectures()) == ["digests/2026-08-12.md"]
+    assert again.get_lecture("digests/b.md") is None
+
+
+def test_stamp_latest_puts_the_file_as_it_is_now_on_the_sources_latest_record(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record(end_page=100, page_count=150, source_hash="old"))
+    m.record(_record(source_path="Bio/other.pdf", source_hash="other"))
+    m.record(_record(start_page=101, end_page=150, page_count=150, source_hash="old"))
+    assert m.is_current("Bio/mega.pdf", "new") is False
+
+    m.stamp_latest("Bio/mega.pdf", "new", 120)
+
+    first, other, latest = m.records()
+    assert (latest["source_hash"], latest["page_count"]) == ("new", 120)
+    assert (first["source_hash"], first["page_count"]) == ("old", 150)  # only the latest
+    assert other["source_hash"] == "other"
+    assert m.is_current("Bio/mega.pdf", "new") is True
+
+
+def test_stamp_latest_of_a_source_with_no_record_changes_nothing(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    before = m.snapshot()
+    m.stamp_latest("Bio/never.pdf", "new", 3)
+    assert m.snapshot() == before

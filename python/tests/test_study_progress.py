@@ -2173,7 +2173,7 @@ def test_replace_lecture_whose_commit_git_refuses_after_the_preflight_runs_again
 
 @pytest.mark.parametrize(
     "document",
-    ["[]", '"text"', '{"records": 5}', '{"records": [1]}', '{"records": {"a": 1}}', '{"records": [], "lectures": 5}'],
+    ["[]", '"text"', '{"records": 5}', '{"records": [1]}', '{"records": {"a": 1}}'],
 )
 def test_replace_lecture_refuses_a_course_manifest_of_the_wrong_shape_in_one_line(tmp_path, document):
     """Valid JSON that isn't a manifest used to end in a traceback (TypeError, AttributeError)."""
@@ -2182,6 +2182,21 @@ def test_replace_lecture_refuses_a_course_manifest_of_the_wrong_shape_in_one_lin
     _run_git(lib.root, "commit", "-q", "-am", "manifest of the wrong shape")
 
     _assert_refused(lib, REPLACE_A, "arbor-course.json")
+
+
+def test_replace_lecture_on_a_manifest_whose_lectures_is_not_a_map_refuses_for_no_source_in_one_line(
+    tmp_path,
+):
+    """A hand-edited `lectures` value is no longer a wrong-shape manifest: it loads as no lectures
+    (P1 F7), so the refusal is the ordinary one, a lecture with no record and so no source."""
+    from arbor_worker.course_manifest import CourseManifest
+
+    lib = replace_library(tmp_path)
+    (lib.root / "Bio" / "arbor-course.json").write_text('{"records": [], "lectures": 5}')
+    _run_git(lib.root, "commit", "-q", "-am", "a lectures value that is not a map")
+    assert CourseManifest.load(lib.root / "Bio").lectures() == {}  # it loads, with no traceback
+
+    _assert_refused(lib, REPLACE_A, "no source file")
 
 
 def _point_source_at(lib: ReplaceLibrary, source_path: str) -> None:

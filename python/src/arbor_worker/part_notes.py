@@ -1,7 +1,9 @@
 """Part notes: the stored notes a lecture's digest is built from (RFC one-file-one-lecture, I2).
 
 A *part* is one digested page range of a lecture: kind `digest` (a full digest from one
-provider call) or `chunk` (one chunk note). Parts live in the class folder at
+provider call, one block) or `chunk` (one chunk note; one that holds several blocks is the digest
+of an older lecture with a block too short to be a part, kept as it is: a patch rewrites only the
+block it touches). Parts live in the class folder at
 `digests/parts/<digest stem>/p<start>-<end>.md`, listed in the manifest's `lectures` entry,
 and the digest is always built from them, never from the previous digest (D2).
 
@@ -321,14 +323,12 @@ def validate_part(markdown: str, start: int, end: int, kind: PartKind | None = N
         raise PartError(f"Part note {start}-{end} is empty or too short") from exc
 
 
-def _recorded_range(digest_file: str, manifest: CourseManifest) -> PageRange:
-    """Pages the manifest's records name for a digest that has no usable markers."""
+def _recorded_spans(digest_file: str, manifest: CourseManifest) -> list[tuple[int, int]]:
+    """The page runs the manifest's records name for a digest that has no usable markers."""
     records = [r for r in manifest.records() if r.get("digest_file") == digest_file]
     if records:
         try:
-            return PageRange(
-                min(int(r["start_page"]) for r in records), max(int(r["end_page"]) for r in records)
-            )
+            return [(int(r["start_page"]), int(r["end_page"])) for r in records]
         except (KeyError, TypeError, ValueError) as exc:  # a malformed record from a synced manifest
             raise PartError(f"{digest_file} has a malformed manifest record: {exc!r}") from exc
     raise PartError(f"Cannot tell which pages {digest_file} covers: no markers and no record")
@@ -339,6 +339,83 @@ def _one_block(pages: PageRange, body: str) -> str:
         f"<!-- arbor-pages:{pages.start}-{pages.end} -->\n{body}\n"
         f"<!-- /arbor-pages:{pages.start}-{pages.end} -->\n"
     )
+
+
+def markerless_note(
+    digest_file: str, markdown: str, spans: Iterable[tuple[int, int]]
+) -> tuple[PageRange, str]:
+    """The part note a digest with no usable markers is stored as, and the pages it holds.
+
+    Its text goes in one block over the pages the records `spans` cover, the hull of runs that
+    touch (D11). Raises PartError when it can't be stored: there is no record, the runs leave a
+    gap (one block would hold pages nobody digested, C100), or the text is too short or empty to
+    be a part note (Q214). The one place that says so: `seed_from_digest` stores exactly this,
+    and the planner reads it before a job has opened the lecture.
+    """
+    runs = sorted(spans)
+    if not runs:
+        raise PartError(f"Cannot tell which pages {digest_file} covers: no markers and no record")
+    reach = runs[0][1]
+    for start, end in runs[1:]:
+        if start > reach + 1:
+            raise PartError(
+                f"{digest_file} has no markers and its records leave pages {reach + 1}-{start - 1} "
+                "out: one part over them all would hold pages nobody digested"
+            )
+        reach = max(reach, end)
+    try:
+        pages = PageRange(runs[0][0], reach)
+    except ValueError as exc:  # a zero or reversed page from a synced manifest
+        raise PartError(f"{digest_file} has a malformed manifest record: {exc!r}") from exc
+    note = _one_block(pages, strip_page_markers(markdown).strip("\n"))
+    validate_part(note, pages.start, pages.end, "digest")
+    return pages, note
+
+
+def seed_blocks(markdown: str) -> list[tuple[PageRange, str]] | None:
+    """The part notes a digest with usable markers is stored as, `[(pages, notes)]` in page order.
+
+    A digest of one block is one part, whole (a note above it stays). A digest of several blocks
+    whose markers parse (touching ones from an older app's extend, or with a gap) is one part
+    per block, each with its own range, so a later patch owns only its own block's pages.
+    None when the markers are no use (none, unclosed, nested, overlapping): the digest is then
+    wrapped as one block over its recorded range (`StagedParts.seed_from_digest`). A block too
+    short to be a part note (a hand edit) can't stand alone: when the blocks touch, the digest as
+    it is, title, notes and every block, is one part over all their pages (`seed_kind` calls it a
+    `chunk`, for it holds several blocks), so a patch of one block rewrites that block only and
+    the short notes stay as they are. Raises PartError when the blocks don't touch (joining them
+    would claim pages nobody digested) or the whole digest is too short: nothing is stored then.
+
+    The one place that says what seeding stores: `seed_from_digest` stores exactly this, and
+    the planner reads the ranges from it before a job has opened the lecture.
+    """
+    parsed = parse_page_markers(markdown)
+    if parsed.status != "ok" or not parsed.spans:
+        return None
+    if len(parsed.spans) == 1:
+        pages = parsed.spans[0].page_range
+        validate_part(markdown, pages.start, pages.end, "digest")
+        return [(pages, markdown)]
+    blocks = [
+        (span.page_range, _one_block(span.page_range, span.body))
+        for span in sorted(parsed.spans, key=lambda s: s.page_range.start)
+    ]
+    try:
+        for pages, block in blocks:  # all valid before the first is staged
+            validate_part(block, pages.start, pages.end, "digest")
+    except PartError as short:
+        ranges = [pages for pages, _ in blocks]
+        if any(later.start != earlier.end + 1 for earlier, later in zip(ranges, ranges[1:])):
+            raise short
+        whole = PageRange(ranges[0].start, ranges[-1].end)
+        validate_part(markdown, whole.start, whole.end, "chunk")
+        return [(whole, markdown)]
+    return blocks
+
+
+def seed_kind(notes: str) -> PartKind:
+    """The kind a seeded part is stored as: `digest` for one block, `chunk` for several."""
+    return "digest" if len(parse_page_markers(notes).spans) == 1 else "chunk"
 
 
 class StagedParts:
@@ -427,9 +504,11 @@ class StagedParts:
 
         A digest of one block becomes one part. A digest of several blocks whose markers parse
         (touching ones from an older app's extend, or with a gap) becomes one part per block,
-        each with its own range and notes; only a digest with no usable markers (unclosed,
-        nested, overlapping, none) is wrapped as one block over its recorded range. Returns the
-        first part stored (the whole set is `parts()`).
+        each with its own range and notes, or, when a block is too short to be a part and they
+        touch, one `chunk` part holding the digest as it is (see `seed_blocks`); only a digest
+        with no usable markers (unclosed, nested, overlapping, none) is wrapped as one block over
+        its recorded range (see `markerless_note`: records with a gap, or a text too short, store
+        nothing and raise PartError). Returns the first part stored (the whole set is `parts()`).
 
         Does nothing, and returns None, when the lecture already has parts; with
         `reseed=True` it first throws the old parts away (a digest changed outside Arbor, Q52).
@@ -447,27 +526,16 @@ class StagedParts:
             raise PartError(f"Cannot seed part notes from {self.digest_file}: not text") from exc
         except OSError as exc:
             raise PartError(f"No digest to seed parts from: {self.digest_file}") from exc
-        parsed = parse_page_markers(markdown)
-        if parsed.status == "ok" and len(parsed.spans) == 1:
-            # Already one block: the digest is the part, whole (a note above it stays).
-            pages = parsed.spans[0].page_range
-            return self.write_part(pages.start, pages.end, "digest", markdown)
-        if parsed.status == "ok" and parsed.spans:
-            # Several blocks (an older app's extend wrote touching ones, a gap is possible):
-            # one `digest` part per block, so a later patch owns only its own block's pages.
-            blocks = [
-                (span.page_range, _one_block(span.page_range, span.body))
-                for span in sorted(parsed.spans, key=lambda s: s.page_range.start)
-            ]
-            for pages, block in blocks:  # all valid before the first is staged
-                validate_part(block, pages.start, pages.end, "digest")
-            seeded = [self.write_part(r.start, r.end, "digest", block) for r, block in blocks]
+        blocks = seed_blocks(markdown)
+        if blocks is not None:
+            seeded = [self.write_part(r.start, r.end, seed_kind(block), block) for r, block in blocks]
             return seeded[0]
         # Unclosed, nested, overlapping or missing markers: keep the notes, and wrap them in
         # exactly one block for the range, so the part is the whole digest.
-        pages = _recorded_range(self.digest_file, self._manifest)
-        body = strip_page_markers(markdown).strip("\n")
-        return self.write_part(pages.start, pages.end, "digest", _one_block(pages, body))
+        pages, note = markerless_note(
+            self.digest_file, markdown, _recorded_spans(self.digest_file, self._manifest)
+        )
+        return self.write_part(pages.start, pages.end, "digest", note)
 
     def commit(self, manifest: CourseManifest, digest_sha: str) -> list[str]:
         """Swap the staged part files in and set the manifest entry; delete nothing yet.

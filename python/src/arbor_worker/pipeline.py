@@ -15,17 +15,24 @@ from arbor_worker.chunk_generate import ChunkCancelled, chunked_generate
 from arbor_worker.chunking import plan_chunks
 from arbor_worker.course_manifest import CourseManifest, DigestRecord, SourceFingerprintState
 from arbor_worker.course_synthesis import build_course_index, build_course_toc, synthesize_course
-from arbor_worker.digest import validate_digest
+from arbor_worker.digest import DigestError, validate_digest
 from arbor_worker.digest_files import next_digest_path
 from arbor_worker.digest_update import (
     DigestAction,
     apply_digest_action,
     classify_digest_actions,
+    held_pages,
+    interrupted_lectures,
+    lecture_coverage,
+    live_lectures,
     merge_lecture_records,
     provider_windows,
+    source_lectures,
+    superseded_lectures,
     supersede_records,
+    trim_records,
 )
-from arbor_worker.errors import CourseSynthesisError, PlanError, SynthesisError
+from arbor_worker.errors import ArborError, CourseSynthesisError, PlanError, SynthesisError
 from arbor_worker.events import EventEmitter
 from arbor_worker.gitstate import GitStateError, commit_and_note, git_command, repo_lock
 from arbor_worker.hashing import hash_file
@@ -52,6 +59,7 @@ from arbor_worker.prepare import prepare_source, PrepareError, PrepareResult
 from arbor_worker.provider.base import CliProvider
 from arbor_worker.provider.errors import ProviderCancelled, provider_failure_event_fields
 from arbor_worker.settings import WorkerSettings
+from arbor_worker.source_flags import clear_flag, read_flags
 from arbor_worker.windowing import window_needs_images, window_prep
 
 
@@ -109,6 +117,24 @@ def _merge_fingerprints(
         if 0 <= idx < len(current_fps):
             out[idx] = current_fps[idx]
     return out
+
+
+def _forget_unheld_pages(manifest: CourseManifest, source_path: str) -> None:
+    """Clear the stored fingerprint of each page that no lecture of the source holds.
+
+    A lecture removed beside one that has its digest file counts as deleted (Q161, Q173), so its
+    pages are held by no lecture: they must read as pages nobody digested, offered again by the
+    next review (Q114), and never as digested pages a later cut or edit is compared with (Q198).
+    """
+    stored = manifest.get_source(source_path)
+    if stored is None:
+        return
+    held = held_pages(manifest.records(), source_path)
+    fingerprints = [
+        fp if page in held else "" for page, fp in enumerate(stored.page_fingerprints, start=1)
+    ]
+    if fingerprints != stored.page_fingerprints:
+        manifest.set_source(source_path, replace(stored, page_fingerprints=fingerprints))
 
 
 def _write_markdown(path: Path, markdown: str) -> None:
@@ -214,6 +240,9 @@ class _SourceWork:
     staged: list[StagedParts] = field(default_factory=list)
     # Part files written or dropped, relative to the class folder, for the job's git commit.
     part_paths: list[str] = field(default_factory=list)
+    # The file was cut and no lecture holds a page past its new end: nothing to digest or drop,
+    # so the shorter file is only stamped on the source (Q87) and the caller saves that.
+    settled: bool = False
 
 
 def _digest_one_source(
@@ -244,6 +273,74 @@ def _digest_one_source(
     course_rel = sel.course
     work = _SourceWork(source_hash=hash_file(abs_source))
     source_hash = work.source_hash
+
+    rebuilding = sel.rebuild or sel.shifted
+    # The lectures the job acts on are counted by digest files on disk (Q161).
+    coverages = source_lectures(
+        manifest.records(),
+        course_dir=course_abs,
+        source_path=sel.path,
+        lectures=manifest.lectures(),
+    )
+
+    def remove_lecture(digest_rel: str) -> None:
+        """A lecture whose digest file is gone beside one that has it: its records, its entry and
+        its part files go with this job's commit (D6, Q161, Q173, Q180), and the pages only it
+        held are pages no lecture holds. Outside a rebuild nothing is shown (the user deleted the
+        file); a rebuild says how many parts it discards (I3, Q36)."""
+        staged = StagedParts(course_abs, digest_rel, manifest)
+        undo.track(staged)
+        had = len(staged.parts())
+        staged.drop_parts([PageRange(1, 10**9)])
+        if rebuilding and had:
+            emitter.parts_dropped(course_dir=course_rel, digest_file=digest_rel, count=had)
+        work.part_paths.extend(staged.commit(manifest, ""))
+        work.staged.append(staged)
+        manifest.data["records"] = [
+            r
+            for r in manifest.records()
+            if not (r.get("source_path") == sel.path and r.get("digest_file") == digest_rel)
+        ]
+        _forget_unheld_pages(manifest, sel.path)
+
+    actions = classify_digest_actions(
+        sel.ranges,
+        manifest.records(),
+        course_dir=course_abs,
+        source_path=sel.path,
+        lectures=manifest.lectures(),
+        page_count=sel.page_count,
+        shifted=sel.shifted,
+        rebuild=sel.rebuild,
+        replace_pending=sel.replace_pending,
+    )
+    # Lectures a killed job left half cut, which no action reaches: stored again and their
+    # records cut to the file, after the actions (C99).
+    repairs = (
+        []
+        if sel.replace_pending
+        else interrupted_lectures(
+            coverages,
+            actions,
+            [r for r in manifest.records() if r.get("source_path") == sel.path],
+            page_count=sel.page_count,
+            rebuilding=rebuilding,
+        )
+    )
+    if not actions and not repairs and not sel.replace_pending:  # held back by Replace: never stamped
+        # A delete-only plan (a cut) that leaves every part where it is: pages nobody digested
+        # went. There is nothing to digest or drop, so the file is not rendered and no provider
+        # is called; the shorter file is stamped on the source's latest record, as for a job
+        # that only drops parts, and the source is current (Q87). A rebuild still removes the
+        # lectures whose digest file is gone, in its commit (I1, Q173): the flag it clears has done
+        # its work, and the pages those lectures held are offered again. A plain cut leaves them
+        # for the next job that acts on the source (Q180).
+        if rebuilding:
+            for gone in superseded_lectures(coverages, rebuilding=True):
+                remove_lecture(gone)
+        manifest.stamp_latest(sel.path, source_hash, sel.page_count)
+        work.settled = True
+        return work
 
     emitter.stage(course_dir=course_rel, source=sel.path, stage="prepare", status="start")
     try:
@@ -386,7 +483,9 @@ def _digest_one_source(
         """The lecture's digest from its parts: a lone digest part is the digest, else one synthesis."""
         synthesises = not (len(parts) == 1 and parts[0].kind == "digest")
         if synthesises:
-            emitter.synthesis_started(course_dir=course_rel, chunk_count=len(parts))
+            emitter.synthesis_started(
+                course_dir=course_rel, chunk_count=len(parts), part_count=len(parts)
+            )
         try:
             markdown = build_digest(
                 parts,
@@ -440,101 +539,254 @@ def _digest_one_source(
         work.part_paths.extend(staged.commit(manifest, hash_file(digest_abs)))
         work.staged.append(staged)
 
-    def create(action: DigestAction) -> str:
-        """One lecture from every page run of the action: a part per run (or chunk), then one build."""
-        digests_dir = course_abs / settings.digests_dirname
-        undo.guard_dirs(digests_dir, course_abs / PARTS_ROOT)
-        digest_abs = next_digest_path(course_abs, settings.digests_dirname, datetime.now(timezone.utc))
-        digest_rel = digest_abs.relative_to(course_abs).as_posix()
-        undo.guard_dirs(course_abs / part_folder(digest_rel))
-        staged = StagedParts(course_abs, digest_rel, manifest)
-        undo.track(staged)
+    def stage_run(staged: StagedParts, run: PageRange, gen: _Generated) -> None:
+        """A digested page run as the lecture's part notes: its chunk notes, or one digest part."""
+        if gen.chunk_notes:
+            for start, end, note in gen.chunk_notes:
+                staged.write_part(start, end, "chunk", note)
+        else:
+            staged.write_part(run.start, run.end, "digest", gen.markdown)
 
-        runs: list[tuple[PageRange, _Generated]] = []
+    def act(staged: StagedParts, digest_rel: str, action: DigestAction) -> list[tuple[PageRange, _Generated]]:
+        """Run one action on the lecture's staged parts (and its records); the runs it digested."""
+        digested: list[tuple[PageRange, _Generated]] = []
+        if action.kind == "drop":
+            staged.drop_parts(action.page_runs)
+            emitter.parts_dropped(
+                course_dir=course_rel, digest_file=digest_rel, count=len(action.page_runs)
+            )
+            return digested
+        if action.kind == "patch":
+            part = next(
+                (p for p in staged.parts() if p.start <= action.page_range.end and action.page_range.start <= p.end),
+                None,
+            )
+            if part is None:
+                raise PartError(f"No part note of {digest_rel} holds pages {action.page_range.start}-{action.page_range.end}")
+            gen = generate(action, part.markdown)
+            staged.write_part(part.start, part.end, part.kind, gen.markdown)
+            record(action.page_range, digest_rel, gen, datetime.now(timezone.utc))
+            work.successful_pages.update(_pages_in(action.page_range))
+            return digested
+        if action.kind == "regenerate":
+            # Every part the pages touch goes (a part the new end cuts through too), and each
+            # run is digested afresh. A run is one provider call, or chunked (Q85).
+            for part in staged.parts():
+                if any(part.start <= run.end and run.start <= part.end for run in action.page_runs):
+                    staged.drop_parts([PageRange(part.start, part.end)])
+            for run in action.page_runs:
+                manifest.data["records"] = supersede_records(manifest.records(), digest_rel, run)
         for run in action.page_runs:
             if _cancel_requested(cancel_file):
                 raise _Cancelled()
             gen = generate(DigestAction("create", run), None)
-            runs.append((run, gen))
-            if gen.chunk_notes:
-                for start, end, note in gen.chunk_notes:
-                    staged.write_part(start, end, "chunk", note)
-            else:
-                staged.write_part(run.start, run.end, "digest", gen.markdown)
+            stage_run(staged, run, gen)
+            digested.append((run, gen))
+            record(run, digest_rel, gen, datetime.now(timezone.utc))
+            work.successful_pages.update(_pages_in(run))
+        return digested
 
-        if len(runs) == 1 and runs[0][1].chunk_notes:
+    def run_actions(
+        digest_rel: str, actions: list[DigestAction], run: Callable[[DigestAction], object]
+    ) -> None:
+        """Each action of a lecture with its stage events, a cancel or a failure ending the source."""
+        for action in actions:
+            if _cancel_requested(cancel_file):
+                raise _Cancelled()
+            emitter.stage(
+                course_dir=course_rel, source=sel.path, stage="generate", status="start",
+                action=action.kind, page_start=action.page_range.start, page_end=action.page_range.end,
+            )
+            try:
+                run(action)
+            except (ProviderCancelled, ChunkCancelled, LockCancelled) as exc:
+                raise _Cancelled() from exc
+            except Exception:
+                emitter.stage(
+                    course_dir=course_rel, source=sel.path, stage="generate", status="fail",
+                )
+                raise
+            emitter.stage(
+                course_dir=course_rel, source=sel.path, stage="generate", status="ok",
+                action=action.kind, digest=digest_rel,
+            )
+
+    def rebuild_lecture(
+        digest_rel: str | None, group: list[DigestAction], *, rebuilding: bool, whole: bool
+    ) -> str:
+        """One lecture's actions on its part notes, then one build from them (D13, Q78).
+
+        `rebuilding` is a rebuild or a shifted file: the lecture's parts all go first and it is
+        never seeded (Q158). `whole` is a rebuild of a source with one lecture, which also
+        replaces every record of it; with more than one lecture each lecture's records are
+        replaced over the runs it regenerates.
+        """
+        creating = digest_rel is None
+        if creating:
+            digests_dir = course_abs / settings.digests_dirname
+            undo.guard_dirs(digests_dir, course_abs / PARTS_ROOT)
+            digest_abs = next_digest_path(course_abs, settings.digests_dirname, datetime.now(timezone.utc))
+            digest_rel = digest_abs.relative_to(course_abs).as_posix()
+            undo.guard_dirs(course_abs / part_folder(digest_rel))
+        else:
+            digest_abs = course_abs / digest_rel
+        staged = StagedParts(course_abs, digest_rel, manifest)
+        undo.track(staged)
+        if not creating:
+            if rebuilding:
+                # A rebuild: every part goes first, then the pages again (I1). It is never seeded.
+                had = len(staged.parts())
+                staged.drop_parts([PageRange(1, 10**9)])
+                if had:
+                    emitter.parts_dropped(course_dir=course_rel, digest_file=digest_rel, count=had)
+                if whole:
+                    manifest.data["records"] = supersede_records(
+                        manifest.records(), digest_rel, PageRange(1, 10**9)
+                    )
+            else:
+                coverage = lecture_coverage(
+                    digest_rel,
+                    records=[r for r in manifest.records() if r.get("source_path") == sel.path],
+                    lectures=manifest.lectures(),
+                    course_dir=course_abs,
+                )
+                if coverage.gone and staged.parts():
+                    # Its digest file is gone: the parts it left behind are no base for it. Its
+                    # action is a regenerate over every page it holds, cut to the new end (D11,
+                    # Q154), so they all go first; those past the new end are a cut's drop (D13).
+                    stale = staged.parts()
+                    past = [
+                        p for p in stale if sel.page_count is not None and p.start > sel.page_count
+                    ]
+                    staged.drop_parts([PageRange(1, 10**9)])
+                    if past:
+                        emitter.parts_dropped(
+                            course_dir=course_rel, digest_file=digest_rel, count=len(past)
+                        )
+                if not staged.parts() and (
+                    coverage.state == "seeded"
+                    or (
+                        coverage.state == "markerless"
+                        and not coverage.gone
+                        and not any(a.kind == "regenerate" for a in group)
+                    )
+                ):
+                    # No usable parts yet (a lecture from before part notes, or a digest changed
+                    # outside Arbor): store its digest as its parts first, before any action (D11,
+                    # Q52, Q143). A first seed emits nothing; only parts thrown away on a changed
+                    # digest do (Q178), a digest with no markers included (C98). One that can't be
+                    # stored (a text too short, a gap between its records' runs) is never extended:
+                    # the planner regenerates it whole, so it doesn't reach here (C97, C100).
+                    staged.seed_from_digest(reseed=coverage.seed == "reseed")
+                    if coverage.seed == "reseed":
+                        emitter.parts_reseeded(course_dir=course_rel, digest_file=digest_rel)
+
+        generated: list[tuple[PageRange, _Generated]] = []
+
+        def step(action: DigestAction) -> None:
+            generated.extend(act(staged, digest_rel, action))
+
+        run_actions(digest_rel, group, step)
+        parts = staged.parts()
+        if not parts:
+            raise DigestError(
+                f"Nothing of {digest_rel} is left in {abs_source.name}: no page of it can be kept"
+            )
+        if (
+            len(generated) == 1
+            and generated[0][1].chunk_notes
+            and [(p.start, p.end) for p in parts]
+            == [(start, end) for start, end, _ in generated[0][1].chunk_notes]
+        ):
             # The chunk run already joined its chunk notes, and they are all the lecture has:
             # that digest is the build, so it is not synthesised a second time.
-            markdown = runs[0][1].markdown
+            markdown = generated[0][1].markdown
         else:
-            markdown = build(staged.parts())
+            markdown = build(parts)
         undo.write(digest_abs, with_title(markdown, digest_rel))
         commit_lecture(staged, digest_abs)
-        now = datetime.now(timezone.utc)
-        for run, gen in runs:
-            record(run, digest_rel, gen, now)
-            work.successful_pages.update(_pages_in(run))
+        manifest.data["records"] = trim_records(
+            merge_lecture_records(manifest.records(), digest_rel),
+            digest_rel,
+            sel.page_count,
+        )
         return digest_rel
 
-    rewritten: list[str] = []
+    def repair_lecture(digest_rel: str) -> None:
+        """A lecture a killed job left half cut (C99, C102): its cut digest is stored as its parts,
+        the entry and the records that still name the pages the job cut are brought up to it, and
+        the digest goes in this job's commit. The digest itself is not rewritten. A lecture with
+        no entry (from before part notes) is stored for the first time, which says nothing
+        (Q178); one whose entry went stale threw its stored parts away."""
+        reseed = any(c.digest_file == digest_rel and c.seed == "reseed" for c in coverages)
+        staged = StagedParts(course_abs, digest_rel, manifest)
+        undo.track(staged)
+        staged.seed_from_digest(reseed=reseed)
+        if reseed:
+            emitter.parts_reseeded(course_dir=course_rel, digest_file=digest_rel)
+        commit_lecture(staged, course_abs / digest_rel)
+        manifest.data["records"] = trim_records(manifest.records(), digest_rel, sel.page_count)
 
-    def rewrite_in_place(action: DigestAction) -> str:
-        """Patch or regenerate a lecture's digest where it is."""
-        assert action.digest_file is not None
-        digest_abs = course_abs / action.digest_file
-        existing = digest_abs.read_text() if digest_abs.is_file() else None
-        gen = generate(action, existing)
-        # The provider's own text: the lecture's part note is seeded from it below, and the
-        # hand-set title goes on afterwards (D15: part notes keep the provider's title).
-        undo.write(digest_abs, gen.markdown)
-        if action.kind == "regenerate":
-            manifest.data["records"] = supersede_records(
-                manifest.records(), action.digest_file, action.page_range
-            )
-        record(action.page_range, action.digest_file, gen, datetime.now(timezone.utc))
-        # One set of records per lecture: the record just added joins the one that holds its pages.
-        manifest.data["records"] = merge_lecture_records(manifest.records(), action.digest_file)
-        work.successful_pages.update(_pages_in(action.page_range))
-        if action.digest_file not in rewritten:
-            rewritten.append(action.digest_file)
-        return action.digest_file
+    legacy: list[str] = []
+
+    def rewrite_in_place(digest_rel: str, group: list[DigestAction]) -> str:
+        """A lecture whose digest can't be stored as part notes (a block too short to be one with
+        a gap beside it, or a digest too short whole), patched where it is, as before part
+        notes; its parts are stored again after, when the new digest allows (see below). An
+        extend or a cut of such a lecture is a whole regenerate instead (Q201), which goes
+        through `rebuild_lecture`."""
+        digest_abs = course_abs / digest_rel
+
+        def one(action: DigestAction) -> None:
+            existing = digest_abs.read_text() if digest_abs.is_file() else None
+            gen = generate(action, existing)
+            undo.write(digest_abs, gen.markdown)
+            record(action.page_range, digest_rel, gen, datetime.now(timezone.utc))
+            manifest.data["records"] = merge_lecture_records(manifest.records(), digest_rel)
+            work.successful_pages.update(_pages_in(action.page_range))
+
+        run_actions(digest_rel, group, one)
+        if digest_rel not in legacy:
+            legacy.append(digest_rel)
+        return digest_rel
 
     if _cancel_requested(cancel_file):
         raise _Cancelled()
-    actions = classify_digest_actions(
-        sel.ranges,
-        manifest.records(),
-        course_dir=course_abs,
-        source_path=sel.path,
-        lectures=manifest.lectures(),
-    )
-    for action in actions:
-        if _cancel_requested(cancel_file):
-            raise _Cancelled()
-        emitter.stage(
-            course_dir=course_rel,
-            source=sel.path,
-            stage="generate",
-            status="start",
-            action=action.kind,
-            page_start=action.page_range.start,
-            page_end=action.page_range.end,
-        )
-        try:
-            digest_rel = create(action) if action.kind == "create" else rewrite_in_place(action)
-        except (ProviderCancelled, ChunkCancelled, LockCancelled) as exc:
-            raise _Cancelled() from exc
-        except Exception:
-            emitter.stage(
-                course_dir=course_rel, source=sel.path, stage="generate", status="fail",
+    # A rebuild of a source with one lecture on disk gives it the whole file.
+    whole_lecture = rebuilding and len(live_lectures(coverages, rebuilding=True)) == 1
+    for gone in superseded_lectures(coverages, rebuilding=rebuilding):
+        remove_lecture(gone)
+    lecture_files = list(dict.fromkeys(a.digest_file for a in actions))
+    for digest_file in lecture_files:
+        group = [a for a in actions if a.digest_file == digest_file]
+        if digest_file is not None and not rebuilding:
+            coverage = lecture_coverage(
+                digest_file,
+                records=[r for r in manifest.records() if r.get("source_path") == sel.path],
+                lectures=manifest.lectures(),
+                course_dir=course_abs,
             )
-            raise
+            if coverage.state == "unseedable" and all(a.kind == "patch" for a in group):
+                digest_rel = rewrite_in_place(digest_file, group)
+                if digest_rel not in work.digest_rels:
+                    work.digest_rels.append(digest_rel)
+                continue
+        digest_rel = rebuild_lecture(
+            digest_file, group, rebuilding=rebuilding and digest_file is not None, whole=whole_lecture
+        )
         if digest_rel not in work.digest_rels:
             work.digest_rels.append(digest_rel)
-        emitter.stage(
-            course_dir=course_rel, source=sel.path, stage="generate", status="ok",
-            action=action.kind, digest=digest_rel,
-        )
+    for digest_rel in repairs:
+        repair_lecture(digest_rel)
+        if digest_rel not in work.digest_rels:
+            work.digest_rels.append(digest_rel)
+
+    if work.digest_rels and not work.successful_pages and not any(
+        a.kind != "drop" for a in actions
+    ):
+        # A job that only dropped parts digested no page: the shorter file is stamped on the
+        # source's latest record, so the source is no longer pending (Q87, course_manifest.is_current).
+        manifest.stamp_latest(sel.path, source_hash, sel.page_count)
 
     def retitle(digest_rel: str) -> None:
         """The hand-set title goes on a digest rewritten in place (D15), once its parts are seeded."""
@@ -544,28 +796,35 @@ def _digest_one_source(
         if titled != text:
             undo.write(digest_abs, titled)
 
-    # A lecture whose digest was rewritten in place has parts that no longer match it: store the
-    # new digest as its parts (D11), so its entry names the hash of the file as it is now. The
+    # A lecture rewritten in place has parts that no longer match it: store the new digest as its
+    # parts when it allows (D11), so its entry names the hash of the file as it is now. The
     # digest on disk is still the provider's text here, so the part note keeps the provider's
     # title; the title is set on the file next, and its hash is taken after that.
-    for digest_rel in rewritten:
-        if manifest.get_lecture(digest_rel) is None:
-            retitle(digest_rel)  # a lecture from before part notes: the next growth seeds it
-            continue
+    for digest_rel in legacy:
         staged = StagedParts(course_abs, digest_rel, manifest)
         undo.track(staged)
+        # Stored parts that this seed replaces are thrown away on a changed digest (I3, Q178); a
+        # lecture with no entry is a first seed, which says nothing.
+        had_parts = manifest.get_lecture(digest_rel) is not None
         try:
             staged.seed_from_digest(reseed=True)
         except PartError as exc:
-            # A block too short to be a part note: keep the digest, forget the stale parts.
+            # A block still too short to be a part note: keep the digest, forget the stale parts
+            # and their files, which go in this job's commit.
             staged.discard()
-            manifest.drop_lecture(digest_rel)
+            staged.drop_parts([PageRange(1, 10**9)])
+            work.part_paths.extend(staged.commit(manifest, ""))
+            work.staged.append(staged)
+            if had_parts:
+                emitter.parts_reseeded(course_dir=course_rel, digest_file=digest_rel)
             emitter.warning(
                 course_dir=course_rel,
                 message=f"{digest_rel}: its part notes were dropped ({exc})",
             )
             retitle(digest_rel)
             continue
+        if had_parts:
+            emitter.parts_reseeded(course_dir=course_rel, digest_file=digest_rel)
         retitle(digest_rel)
         commit_lecture(staged, course_abs / digest_rel)
 
@@ -708,6 +967,40 @@ def _remove_stray_manifest_temps(course_abs: Path) -> None:
             continue
 
 
+def _clear_rebuild_flag(root: Path, source_path: str, emitter: EventEmitter, course_rel: str) -> None:
+    """The rebuild is done: its flag goes (I1). The digest and the manifest are saved already, so
+    a flag that can't be cleared is only a warning: the next job rebuilds the file once more."""
+    try:
+        clear_flag(root, source_path, "rebuild")
+    except ArborError as exc:
+        emitter.warning(
+            course_dir=course_rel,
+            message=f"{source_path}: it was rebuilt but its rebuild flag could not be cleared ({exc})",
+        )
+
+
+def _save_settled_source(manifest: CourseManifest, sel: SelectedSource, source_hash: str) -> None:
+    """Save a cut that left every part in place: the file's new hash and page count, nothing else.
+
+    The source's stored fingerprints are cut to the pages it has now (the pages digested stay
+    as they were; pages nobody digested stay empty, so they are still offered). The class's
+    notebook is not owed: no digest changed.
+    """
+    previous = manifest.get_source(sel.path)
+    if previous is not None:
+        manifest.set_source(
+            sel.path,
+            SourceFingerprintState(
+                source_hash=source_hash,
+                page_count=sel.page_count,
+                fingerprint_kind=previous.fingerprint_kind,
+                page_fingerprints=_merge_fingerprints(previous, [], sel.page_count, set()),
+                updated_at=datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+    manifest.save()
+
+
 def _undo_source(undo: _SourceUndo, emitter: EventEmitter, course_rel: str) -> None:
     for problem in undo.rollback():
         emitter.warning(
@@ -834,7 +1127,12 @@ def run_update(
         emitter.run_done(processed=0, failed=0, skipped=0)
         return RunResult(0, 0, 0, None, [])
 
-    selected = [sel for sel in selected if sel.ranges]
+    # A source with no page to digest still runs when it has pages (a shorter file may only drop
+    # parts); one held back by an unfinished Replace is left alone (I1); a file with no pages
+    # at all is skipped, as before.
+    selected = [
+        sel for sel in selected if not sel.replace_pending and (sel.ranges or sel.page_count >= 1)
+    ]
     if not selected and not plan.synthesis_pending and not plan.commit_owed:
         emitter.nothing_to_process(already_digested=already_digested)
         emitter.run_done(processed=0, failed=0, skipped=0)
@@ -885,6 +1183,14 @@ def run_update(
             if course_rel not in done_courses:
                 done_courses.append(course_rel)
             _take_owed(root, course_rel, manifest, settings, commit_paths, maybe_gone, done_courses)
+            # A source whose owed deletion has just finished was digested by the dead job, and its
+            # file is gone: it is no work for this job, and a `rebuild` flag it kept (the kill came
+            # before the job cleared it) would rebuild a later upload of the same name (C101).
+            finished = {path.as_posix() for path in left_sources}
+            course_sels = [s for s in course_sels if s.path not in finished]
+            for source_path in sorted(finished):
+                if read_flags(root, source_path).rebuild:
+                    _clear_rebuild_flag(root, source_path, emitter, course_rel)
 
         for sel in course_sels:
             if _cancel_requested(cancel_file):
@@ -914,7 +1220,19 @@ def run_update(
                     course_abs=course_abs,
                     undo=undo,
                 )
-                if work.digest_rels:
+                if work.settled:
+                    _save_settled_source(manifest, sel, work.source_hash)
+                    commit_paths.append(Path(course_rel) / CourseManifest.FILENAME)
+                    if not settings.delete_sources_after_digest:
+                        # Never deleted: nothing of it was digested in this job.
+                        commit_paths.append(Path(sel.path))
+                    if course_rel not in done_courses:
+                        done_courses.append(course_rel)
+                    if sel.rebuild:
+                        # The job succeeded with every lecture kept or unchanged: the flag has
+                        # done its work, or planning would list the source forever (Q135).
+                        _clear_rebuild_flag(root, sel.path, emitter, course_rel)
+                elif work.digest_rels:
                     fp = fingerprint_source(root / sel.path, settings)
                     fingerprints = _merge_fingerprints(
                         manifest.get_source(sel.path),
@@ -947,6 +1265,8 @@ def run_update(
                         # entry for the next job in the class to finish (see _delete_left_sources).
                         _owe_source_deletion(manifest, sel.path, work.source_hash)
                     manifest.save()
+                    if sel.rebuild:
+                        _clear_rebuild_flag(root, sel.path, emitter, course_rel)
             except _Cancelled:
                 _undo_source(undo, emitter, course_rel)
                 cancelled = True
@@ -965,6 +1285,23 @@ def run_update(
                     **provider_failure_event_fields(e),
                 )
                 outcomes.append(SourceOutcome(course_rel, sel.path, False, "generate", str(e)))
+                continue
+
+            if work.settled:
+                # A rebuild that kept every lecture on disk removed those whose file is gone:
+                # the manifest no longer lists their parts, so now they can go, in this commit.
+                for staged in work.staged:
+                    try:
+                        staged.finish()
+                    except PartError as e:
+                        emitter.warning(course_dir=course_rel, message=str(e))
+                removed_parts = [Path(course_rel) / rel for rel in work.part_paths]
+                commit_paths.extend(removed_parts)
+                maybe_gone.update(removed_parts)
+                digest = (manifest.latest_for(sel.path) or {}).get("digest_file")
+                processed += 1
+                emitter.source_done(course_dir=course_rel, source=sel.path, digest=digest)
+                outcomes.append(SourceOutcome(course_rel, sel.path, True, digest_file=digest))
                 continue
 
             if not work.digest_rels:

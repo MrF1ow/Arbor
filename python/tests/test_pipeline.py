@@ -11,12 +11,14 @@ import pytest
 
 from arbor_worker.alignment import PageRange
 from arbor_worker.course_manifest import CourseManifest, DigestRecord, SourceFingerprintState
+from arbor_worker.digest_update import DigestAction
 from arbor_worker.events import EventEmitter, parse_lines
 from arbor_worker.pipeline import run_update
 from arbor_worker.planning import build_plan
 from arbor_worker.provider.base import ProviderError
 from arbor_worker.provider.fake import FakeProvider
 from arbor_worker.settings import default_settings
+from arbor_worker.source_flags import set_flag
 from prompt_marked_fake import PromptMarkedFake
 from ui_overhaul_fixtures import build_ui_overhaul_update_root, update_fake_digest_markdown
 
@@ -157,48 +159,121 @@ def test_grown_source_only_digests_the_tail(git_repo: Path, make_pdf):
     course.mkdir()
     make_pdf(course / "mega.pdf", pages=2)
     run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    stem = Path(digest_file).stem
+    first_part = course / "digests" / "parts" / stem / "p1-2.md"
+    first_text = first_part.read_text()
 
     make_pdf(course / "mega.pdf", pages=5)
     prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
     res = run_update(
         git_repo,
         "m",
         prov,
-        EventEmitter(io.StringIO()),
+        em,
         _settings(),
         selections={"Biology/mega.pdf": [PageRange(3, 5)]},
     )
 
     assert res.processed == 1
-    digest_call = next(c for c in prov.calls if c.image_paths)
-    assert len(digest_call.image_paths) == 3
-    assert len(list((course / "digests").glob("*.md"))) == 2
-    assert len(_manifest(course)["records"]) == 2
-    tail = _manifest(course)["records"][-1]
-    assert tail["start_page"] == 3
-    assert tail["end_page"] == 5
+    # Only the new pages go to the provider; the lecture is one digest over all five (P6).
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [3]
+    assert _generate_actions(buf) == ["extend"]
+    # Q36: the synthesis event names the parts it joins (the old part and the tail).
+    [started] = [e for e in parse_lines(buf.getvalue()) if e["type"] == "synthesis_started"]
+    assert started["part_count"] == 2
+    assert [p.name for p in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _blocks(course / digest_file) == [(1, 5)]
+    records = _manifest(course)["records"]
+    assert [(r["start_page"], r["end_page"]) for r in records] == [(1, 2), (3, 5)]
+    # The synthesis is given the stored parts: the first part as it was, then the tail.
+    [synthesis] = _synthesis_prompts(prov)
+    assert first_text in synthesis.prompt
+    assert synthesis.prompt.index(first_text) < synthesis.prompt.index("arbor-pages:3-5")
+    assert _part_files(course, digest_file) == ["p1-2.md", "p3-5.md"]
+    assert first_part.read_text() == first_text
+    changed = _git_out(git_repo, "show", "--name-only", "--format=", "HEAD").split()
+    assert f"Biology/digests/parts/{stem}/p1-2.md" not in changed  # byte for byte what it was
+    assert f"Biology/digests/parts/{stem}/p3-5.md" in changed
+
+    # A second growth is given the first part unchanged, and the tail as it was stored.
+    tail_text = (course / "digests" / "parts" / stem / "p3-5.md").read_text()
+    make_pdf(course / "mega.pdf", pages=7)
+    prov = PromptMarkedFake(GOOD_MD)
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(6, 7)]},
+    )
+
+    assert res.processed == 1
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [2]
+    [synthesis] = _synthesis_prompts(prov)
+    assert first_text in synthesis.prompt and tail_text in synthesis.prompt
+    assert first_part.read_text() == first_text
+    assert _blocks(course / digest_file) == [(1, 7)]
+    assert _part_files(course, digest_file) == ["p1-2.md", "p3-5.md", "p6-7.md"]
+    assert len(list((course / "digests").glob("*.md"))) == 1
 
 
-def test_truncation_empty_ranges_do_no_work(git_repo: Path, make_pdf):
+def test_a_shorter_reupload_with_no_selection_digests_the_pages_it_still_has(
+    git_repo: Path, make_pdf
+):
     course = git_repo / "Biology"
     course.mkdir()
     make_pdf(course / "mega.pdf", pages=5)
     run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
     make_pdf(course / "mega.pdf", pages=4)
-
     prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
     res = run_update(
-        git_repo,
-        "m",
-        prov,
-        EventEmitter(io.StringIO()),
-        _settings(),
-        selections={"Biology/mega.pdf": []},
+        git_repo, "m", prov, em, _settings(), selections={"Biology/mega.pdf": []},
     )
 
-    assert res.processed == 0 and res.failed == 0
-    assert not any(c.image_paths for c in prov.calls)
+    # The one part ran past the new end: it is digested again for the four pages left.
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [4]
+    digest_file, entry = _lecture_of(course)
+    assert [(p["start"], p["end"]) for p in entry["parts"]] == [(1, 4)]
+    assert _blocks(course / digest_file) == [(1, 4)]
+    assert [(r["start_page"], r["end_page"]) for r in _manifest(course)["records"]] == [(1, 4)]
     assert len(list((course / "digests").glob("*.md"))) == 1
+    assert build_plan(git_repo, _settings()).pending == []
+
+
+def test_a_shorter_reupload_that_only_loses_a_part_is_a_drop_and_no_longer_pending(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=5)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 4), PageRange(5, 5)]},
+    )
+    digest_file, entry = _lecture_of(course)
+    assert [(p["start"], p["end"]) for p in entry["parts"]] == [(1, 4), (5, 5)]
+    make_pdf(course / "mega.pdf", pages=4)
+    assert [p.path for p in build_plan(git_repo, _settings()).pending] == ["Biology/mega.pdf"]
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings(), selections={"Biology/mega.pdf": []})
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["drop"]
+    assert not any(c.image_paths for c in prov.calls)
+    events = parse_lines(buf.getvalue())
+    assert [e["count"] for e in events if e["type"] == "parts_dropped"] == [1]
+    _, entry = _lecture_of(course)
+    assert [(p["start"], p["end"]) for p in entry["parts"]] == [(1, 4)]
+    assert _part_files(course, digest_file) == ["p1-4.md"]
+    assert _blocks(course / digest_file) == [(1, 4)]
+    assert [(r["start_page"], r["end_page"]) for r in _manifest(course)["records"]] == [(1, 4)]
+    assert build_plan(git_repo, _settings()).pending == []
+    assert _status(git_repo) == []
 
 
 def test_new_source_empty_ranges_mean_full_ingest(git_repo: Path, make_pdf):
@@ -1640,7 +1715,8 @@ def test_regenerating_past_a_shortened_docx_uses_the_pages_it_still_has(git_repo
     call = _run_range(git_repo, "notes.docx", PageRange(1, 3))
 
     assert _source_text(call.prompt).strip() == "\n\n".join(_PARAS[:3])
-    assert "arbor-pages:1-5" in call.prompt
+    # The digest recorded 5 pages and the file has 3: it is digested for the pages it has left.
+    assert "arbor-pages:1-3" in call.prompt and "arbor-pages:1-5" not in call.prompt
 
 
 # --- P2 council fixes: no LibreOffice, an older app's cache, hidden slides ---
@@ -1890,7 +1966,8 @@ def test_a_thin_block_past_the_end_of_a_shortened_deck_is_read_from_the_slides_i
     )
 
     assert res.processed == 1 and res.failed == 0, res.outcomes
-    call = next(c for c in prov.calls if "arbor-pages:5-10" in c.prompt)
+    # The block recorded as 5-10 is digested again for the slides the deck has left: 5-6.
+    call = next(c for c in prov.calls if "arbor-pages:5-6" in c.prompt)
     assert [p.name for p in call.image_paths] == ["page-00005.png", "page-00006.png"]
     assert "BEGIN SOURCE TEXT" not in call.prompt
 
@@ -2345,9 +2422,33 @@ def test_a_whole_redigest_leaves_one_set_of_records_for_the_lecture(git_repo: Pa
         selections={"Biology/a.pdf": [PageRange(1, 3)]},
     )
 
+    # Both old runs are digested again and the page between them is added: one record each.
+    assert _generate_actions(buf) == ["regenerate", "regenerate", "extend"]
+    records = _manifest(course)["records"]
+    assert sorted((r["start_page"], r["end_page"]) for r in records) == [(1, 1), (2, 2), (3, 3)]
+    assert len(records) == 3  # not the old two beside the new three
+
+
+def test_a_rebuild_leaves_one_record_for_the_whole_file(git_repo: Path, make_pdf):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=3)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 1), PageRange(3, 3)]},
+    )
+    assert len(_manifest(course)["records"]) == 2
+    set_flag(git_repo, "Biology/a.pdf", "rebuild")
+    em, buf = _emitter()
+
+    run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings())
+
     assert _generate_actions(buf) == ["regenerate"]
+    digest_file, entry = _lecture_of(course)
     records = _manifest(course)["records"]
     assert [(r["start_page"], r["end_page"]) for r in records] == [(1, 3)]
+    assert [(p["start"], p["end"]) for p in entry["parts"]] == [(1, 3)]
+    assert _part_files(course, digest_file) == ["p1-3.md"]
 
 
 # ---- a synthesis whose block isn't first-to-last, and the undo order ----
@@ -2437,7 +2538,7 @@ def test_a_failure_after_a_patch_puts_back_the_old_digest_its_parts_and_the_mani
         selections={"Biology/s.pdf": [PageRange(2, 3), PageRange(5, 7)]},
     )
 
-    assert _generate_actions(buf) == ["patch", "create"]
+    assert _generate_actions(buf) == ["patch", "extend"]
     assert res.processed == 0 and res.failed == 1
     assert _tree_bytes(course / "digests") == before
     assert (course / "arbor-course.json").read_bytes() == manifest_before
@@ -2723,17 +2824,18 @@ def test_a_patch_of_a_lecture_with_a_block_too_short_to_be_a_part_still_succeeds
     make_pdf(course / "a.pdf", pages=4)
     run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
     digest_file, _ = _lecture_of(course)
-    # An older app's digest of two blocks, one of them too short to be stored as a part note.
+    # An older app's digest of two blocks with page 3 between them held by none, one of them too
+    # short to be stored as a part note (and the gap forbids joining it to the other).
     (course / digest_file).write_text(
         "<!-- arbor-pages:1-2 -->\ntiny\n<!-- /arbor-pages:1-2 -->\n\n"
-        f"<!-- arbor-pages:3-4 -->\n{GOOD_MD}<!-- /arbor-pages:3-4 -->\n"
+        f"<!-- arbor-pages:4-4 -->\n{GOOD_MD}<!-- /arbor-pages:4-4 -->\n"
     )
     make_pdf(course / "a.pdf", pages=4, text="Changed")
     em, buf = _emitter()
 
     res = run_update(
         git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings(),
-        selections={"Biology/a.pdf": [PageRange(3, 4)]},
+        selections={"Biology/a.pdf": [PageRange(4, 4)]},
     )
 
     assert _generate_actions(buf) == ["patch"]
@@ -3047,31 +3149,36 @@ def _a_markerless_multi_run_lecture(git_repo: Path, make_pdf) -> tuple[Path, str
 
 
 @pytest.mark.parametrize(
-    "selection",
-    [[PageRange(1, 3)], [PageRange(8, 10)], [PageRange(1, 10)], [PageRange(5, 5)]],
+    "selection, runs",
+    [
+        ([PageRange(1, 3)], [(1, 3), (8, 10)]),
+        ([PageRange(8, 10)], [(1, 3), (8, 10)]),
+        ([PageRange(1, 10)], [(1, 10)]),
+        ([PageRange(5, 5)], [(1, 3), (5, 5), (8, 10)]),
+    ],
     ids=["first-run", "last-run", "everything", "a-page-between-the-runs"],
 )
-def test_a_markerless_multi_run_lecture_is_rebuilt_whole_and_never_gets_a_second_lecture(
-    git_repo: Path, make_pdf, selection
+def test_a_markerless_multi_run_lecture_is_regenerated_over_its_own_runs_never_the_hull(
+    git_repo: Path, make_pdf, selection, runs
 ):
     course, digest_file = _a_markerless_multi_run_lecture(git_repo, make_pdf)
     em, buf = _emitter()
+    prov = PromptMarkedFake(GOOD_MD)
 
-    res = run_update(
-        git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
-        selections={"Biology/x.pdf": selection},
-    )
+    res = run_update(git_repo, "m", prov, em, _settings(), selections={"Biology/x.pdf": selection})
 
     assert res.processed == 1 and res.failed == 0
     assert _generate_actions(buf) == ["regenerate"]  # no create beside the lecture
     assert sorted(p.name for p in (course / "digests").glob("*.md")) == [Path(digest_file).name]
     kept_file, entry = _lecture_of(course)
     assert kept_file == digest_file
-    # The rebuild covers every page the lecture held, so no stored part was dropped unseen.
-    assert [(p["start"], p["end"]) for p in entry["parts"]] == [(1, 10)]
+    # Each stored run is digested on its own: the pages between them are never invented.
+    assert [(p["start"], p["end"]) for p in entry["parts"]] == runs
     assert _blocks(course / digest_file) == [(1, 10)]
-    assert [(r["start_page"], r["end_page"]) for r in _manifest(course)["records"]] == [(1, 10)]
-    assert _part_files(course, digest_file) == ["p1-10.md"]
+    assert [(r["start_page"], r["end_page"]) for r in _manifest(course)["records"]] == runs
+    assert _part_files(course, digest_file) == [f"p{a}-{b}.md" for a, b in runs]
+    digested = sorted(len(c.image_paths) for c in prov.calls if c.image_paths)
+    assert digested == sorted(b - a + 1 for a, b in runs)
     assert _status(git_repo) == []
 
 
@@ -3093,7 +3200,8 @@ def test_a_markerless_lecture_whose_entry_is_gone_is_matched_by_all_its_records(
     assert res.processed == 1 and res.failed == 0
     assert _generate_actions(buf) == ["regenerate"]
     assert sorted(p.name for p in (course / "digests").glob("*.md")) == [Path(digest_file).name]
-    assert [(r["start_page"], r["end_page"]) for r in _manifest(course)["records"]] == [(1, 10)]
+    # Its records say 1-3 and 8-10: those two runs are digested again, not the pages between.
+    assert [(r["start_page"], r["end_page"]) for r in _manifest(course)["records"]] == [(1, 3), (8, 10)]
 
 
 # ---- fix round 2: an owed commit never takes a hand edit (F51) ----
@@ -4151,3 +4259,2401 @@ def test_a_class_holding_a_file_whose_name_is_not_utf8_is_digested_and_committed
 
     assert result.processed == 1 and result.commit
     assert all("a.pdf" not in line and "digests" not in line for line in _status(git_repo))
+
+
+# --- P6: a grown, shortened or edited file updates its one lecture from the stored parts ---
+
+from arbor_worker.digest import validate_digest  # noqa: E402
+from arbor_worker.page_markers import PageRange as MarkerRange  # noqa: E402
+from arbor_worker.source_flags import read_flags  # noqa: E402
+
+
+def _passes_validate_digest(text: str, start: int, end: int) -> None:
+    validate_digest(text, page_range=MarkerRange(start, end))
+
+
+def _pdf_pages(path: Path, texts: list[str]) -> Path:
+    import fitz
+
+    doc = fitz.open()
+    for text in texts:
+        doc.new_page().insert_text((72, 72), text)
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _parts_of(course: Path, digest_file: str | None = None) -> list[tuple[int, int]]:
+    if digest_file is None:
+        digest_file, entry = _lecture_of(course)
+    else:
+        entry = _lectures(course)[digest_file]
+    return [(p["start"], p["end"]) for p in entry["parts"]]
+
+
+def _record_pages(course: Path) -> list[tuple[int, int]]:
+    return [(r["start_page"], r["end_page"]) for r in _manifest(course)["records"]]
+
+
+def _event(buf: io.StringIO, kind: str) -> list[dict]:
+    return [e for e in parse_lines(buf.getvalue()) if e["type"] == kind]
+
+
+def _commit_all(root: Path, message: str = "a change") -> None:
+    _git_out(root, "add", "-A")
+    _git_out(root, "commit", "-q", "-m", message)
+
+
+def _as_an_older_app_left_it(git_repo: Path, course: Path) -> None:
+    """No `lectures` entry and no part folder: a library from before part notes."""
+    manifest = _manifest(course)
+    manifest.pop("lectures")
+    (course / "arbor-course.json").write_text(json.dumps(manifest, indent=2))
+    shutil.rmtree(course / "digests" / "parts")
+    _commit_all(git_repo, "an older app's library")
+
+
+# -- #163: a shorter re-upload is digested for the pages it has --
+
+
+def test_issue_163_a_shorter_reupload_is_digested_for_the_pages_it_has(git_repo: Path, make_pdf):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=9)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    assert _blocks(course / digest_file) == [(1, 9)]  # the digest marks page 9
+    make_pdf(course / "mega.pdf", pages=8)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 8)]},
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _event(buf, "source_failed") == []
+    text = (course / digest_file).read_text()
+    assert _blocks(course / digest_file) == [(1, 8)] and "arbor-pages:1-9" not in text
+    _passes_validate_digest(text, 1, 8)
+    assert _parts_of(course) == [(1, 8)]
+    assert _record_pages(course) == [(1, 8)]
+    assert _manifest(course)["sources"]["Biology/mega.pdf"]["page_count"] == 8
+
+
+@pytest.mark.parametrize("planned", [False, True], ids=["selected", "planned"])
+def test_issue_163_a_library_with_a_marker_past_the_end_and_no_part_notes_is_repaired(
+    git_repo: Path, make_pdf, planned
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=9)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    _as_an_older_app_left_it(git_repo, course)
+    make_pdf(course / "mega.pdf", pages=8)
+    kwargs = {} if planned else {"selections": {"Biology/mega.pdf": [PageRange(1, 8)]}}
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(), **kwargs)
+
+    assert res.processed == 1 and res.failed == 0
+    assert _event(buf, "source_failed") == []
+    text = (course / digest_file).read_text()
+    assert _blocks(course / digest_file) == [(1, 8)]
+    _passes_validate_digest(text, 1, 8)
+    assert [d.name for d in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _lecture_of(course)[0] == digest_file and _parts_of(course) == [(1, 8)]
+    assert _record_pages(course) == [(1, 8)]
+
+
+def test_a_shorter_reupload_regenerates_only_the_part_it_cuts(git_repo: Path, make_pdf):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=9)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 3), PageRange(4, 9)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    first = course / "digests" / "parts" / Path(digest_file).stem / "p1-3.md"
+    first_bytes = first.read_bytes()
+    make_pdf(course / "mega.pdf", pages=8)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings(), selections={"Biology/mega.pdf": []})
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [5]  # pages 4-8
+    assert first.read_bytes() == first_bytes
+    assert _parts_of(course) == [(1, 3), (4, 8)]
+    assert _blocks(course / digest_file) == [(1, 8)]
+    assert _record_pages(course) == [(1, 3), (4, 8)]
+    [synthesis] = _synthesis_prompts(prov)
+    assert first_bytes.decode() in synthesis.prompt
+
+
+# -- edits, appends and shifts: one lecture, built from its stored parts --
+
+
+def test_an_edit_and_an_append_give_a_patch_and_an_extend(git_repo: Path, make_pdf):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=4)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    make_pdf(course / "mega.pdf", pages=7, text="Changed")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(),
+        selections={"Biology/mega.pdf": [PageRange(2, 3), PageRange(5, 7)]},
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["patch", "extend"]
+    assert [d.name for d in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _parts_of(course) == [(1, 4), (5, 7)]
+    assert _blocks(course / digest_file) == [(1, 7)]
+    assert _record_pages(course) == [(1, 4), (5, 7)]
+    patched = course / "digests" / "parts" / Path(digest_file).stem / "p1-4.md"
+    assert "freshly regenerated" in patched.read_text()
+    [synthesis] = _synthesis_prompts(prov)
+    assert patched.read_text() in synthesis.prompt
+
+
+def test_a_shifted_file_is_one_whole_lecture_regenerate(git_repo: Path):
+    course = git_repo / "Biology"
+    course.mkdir()
+    _pdf_pages(course / "mega.pdf", ["One", "Two", "Three", "Four", "Five"])
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    _pdf_pages(course / "mega.pdf", ["One", "Two", "Inserted", "Three", "Four", "Five"])
+    [item] = build_plan(git_repo, _settings()).pending
+    assert item.shifted and item.suggested_ranges == [PageRange(1, 6)]
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [6]
+    assert [d.name for d in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _parts_of(course) == [(1, 6)] and _blocks(course / digest_file) == [(1, 6)]
+    assert _record_pages(course) == [(1, 6)]
+    assert build_plan(git_repo, _settings()).pending == []
+
+
+def test_a_source_with_two_old_lectures_extends_the_one_covering_the_highest_page(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=6)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 3)]},
+    )
+    first, _ = _lecture_of(course)
+    # An older app digested pages 4-6 of the same file into a lecture of its own.
+    second = "digests/an-older-lecture.md"
+    (course / second).write_text(f"<!-- arbor-pages:4-6 -->\n{GOOD_MD}<!-- /arbor-pages:4-6 -->\n")
+    manifest = CourseManifest.load(course)
+    manifest.record(
+        _digest_record(
+            source_path="Biology/a.pdf", source_hash=hash_file(course / "a.pdf"), page_count=6,
+            start_page=4, end_page=6, digest_file=second,
+        )
+    )
+    manifest.save()
+    _commit_all(git_repo, "two lectures of one file")
+    first_bytes = (course / first).read_bytes()
+    make_pdf(course / "a.pdf", pages=8)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
+        selections={"Biology/a.pdf": [PageRange(7, 8)]},
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["extend"]
+    assert (course / first).read_bytes() == first_bytes
+    assert _blocks(course / second) == [(4, 8)]
+    assert _parts_of(course, second) == [(4, 6), (7, 8)]
+    assert sorted(d.name for d in (course / "digests").glob("*.md")) == sorted(
+        [Path(first).name, Path(second).name]
+    )
+
+
+def test_a_digest_edited_since_it_was_built_reseeds_its_parts_before_the_lecture_grows(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=6)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 3), PageRange(5, 6)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    assert _parts_of(course) == [(1, 3), (5, 6)]
+    path = course / digest_file
+    path.write_text(path.read_text().replace("\n- a\n", "\n- my own hand edit\n"))
+    _commit_all(git_repo, "a hand edit of the digest")
+    make_pdf(course / "a.pdf", pages=8)
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections={"Biology/a.pdf": [PageRange(7, 8)]}
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["extend"]
+    assert [e["digest_file"] for e in _event(buf, "parts_reseeded")] == [digest_file]
+    assert _parts_of(course) == [(1, 6), (7, 8)]
+    assert _part_files(course, digest_file) == ["p1-6.md", "p7-8.md"]
+    stem = course / "digests" / "parts" / Path(digest_file).stem
+    assert "my own hand edit" in (stem / "p1-6.md").read_text()
+    [synthesis] = _synthesis_prompts(prov)
+    assert "my own hand edit" in synthesis.prompt
+
+
+# -- the local flags: rebuild and replace_pending --
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["same-file", "replaced-file"])
+def test_a_source_flagged_rebuild_drops_its_parts_and_builds_one_lecture_from_the_whole_file(
+    git_repo: Path, make_pdf, replaced
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=6)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 3), PageRange(5, 6)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    assert _part_files(course, digest_file) == ["p1-3.md", "p5-6.md"]
+    if replaced:  # a different file under the same name: the content check says "different"
+        make_pdf(course / "a.pdf", pages=6, text="Alpha")
+    set_flag(git_repo, "Biology/a.pdf", "rebuild")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["regenerate"]
+    [dropped] = _event(buf, "parts_dropped")
+    assert (dropped["digest_file"], dropped["count"]) == (digest_file, 2)
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [6]  # the whole file
+    assert [d.name for d in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _lecture_of(course)[0] == digest_file and _parts_of(course) == [(1, 6)]
+    assert _part_files(course, digest_file) == ["p1-6.md"]
+    assert _blocks(course / digest_file) == [(1, 6)]
+    assert _record_pages(course) == [(1, 6)]
+    assert read_flags(git_repo, "Biology/a.pdf").rebuild is False
+    assert build_plan(git_repo, _settings()).pending == []
+    assert _status(git_repo) == []
+
+
+def test_a_source_flagged_replace_pending_is_left_alone_with_no_provider_call(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=4)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    before = _tree_bytes(course / "digests")
+    manifest_before = (course / "arbor-course.json").read_bytes()
+    make_pdf(course / "a.pdf", pages=4, text="Changed")
+    set_flag(git_repo, "Biology/a.pdf", "replace_pending")
+    prov = PromptMarkedFake(OTHER_MD)
+
+    res = run_update(git_repo, "m", prov, EventEmitter(io.StringIO()), _settings())
+
+    assert (res.processed, res.failed) == (0, 0)
+    assert prov.calls == []
+    assert _tree_bytes(course / "digests") == before
+    assert (course / "arbor-course.json").read_bytes() == manifest_before
+
+
+# -- a chunked file cut short, and a re-upload that merges while the source is deleted --
+
+
+def test_a_50_page_pdf_cut_to_25_pages_is_synthesised_from_its_one_chunk_part(
+    git_repo: Path, make_pdf
+):
+    settings = _chunk_settings(threshold=30, size=25)
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=50)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), settings)
+    digest_file, entry = _lecture_of(course)
+    assert [(p["start"], p["end"], p["kind"]) for p in entry["parts"]] == [
+        (1, 25, "chunk"), (26, 50, "chunk"),
+    ]
+    stem = course / "digests" / "parts" / Path(digest_file).stem
+    kept = (stem / "p1-25.md").read_bytes()
+    make_pdf(course / "mega.pdf", pages=25)
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, settings, selections={"Biology/mega.pdf": []})
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["drop"]
+    [synthesis] = prov.calls  # no page is digested again: one synthesis over the one chunk part
+    assert BEGIN_PART in synthesis.prompt and "-----BEGIN PART 2-----" not in synthesis.prompt
+    _, entry = _lecture_of(course)
+    assert [(p["start"], p["end"], p["kind"]) for p in entry["parts"]] == [(1, 25, "chunk")]
+    assert _part_files(course, digest_file) == ["p1-25.md"]
+    assert (stem / "p1-25.md").read_bytes() == kept
+    text = (course / digest_file).read_text()
+    _passes_validate_digest(text, 1, 25)
+    assert _blocks(course / digest_file) == [(1, 25)]
+    assert entry["digest_sha"] == hash_file(course / digest_file)
+    assert _record_pages(course) == [(1, 25)]
+    assert build_plan(git_repo, settings).pending == []
+
+
+def test_a_grown_reupload_merges_into_its_lecture_with_the_source_deleted_after_the_digest(
+    git_repo: Path, make_pdf
+):
+    settings = dataclasses.replace(_settings(), delete_sources_after_digest=True)
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=3)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), settings)
+    digest_file, _ = _lecture_of(course)
+    assert not (course / "mega.pdf").exists()
+    make_pdf(course / "mega.pdf", pages=5)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, settings)
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["extend"]
+    assert not (course / "mega.pdf").exists()
+    assert [d.name for d in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _parts_of(course) == [(1, 3), (4, 5)] and _blocks(course / digest_file) == [(1, 5)]
+    assert _record_pages(course) == [(1, 3), (4, 5)]
+    assert _status(git_repo) == []
+
+
+def test_a_failed_build_after_a_regenerate_leaves_lecture_parts_and_manifest_byte_identical(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=6)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 3), PageRange(5, 6)]},
+    )
+    make_pdf(course / "a.pdf", pages=6, text="Changed")
+    before = _tree_bytes(course / "digests")
+    manifest_before = (course / "arbor-course.json").read_bytes()
+    head = _git_out(git_repo, "rev-parse", "HEAD")
+
+    class FailTheBuild(PromptMarkedFake):
+        def run(self, request):
+            if BEGIN_PART in request.prompt:
+                self.calls.append(request)
+                raise ProviderError("the build fell over")
+            return super().run(request)
+
+    em, buf = _emitter()
+    res = run_update(
+        git_repo, "m", FailTheBuild(OTHER_MD), em, _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 3)]},
+    )
+
+    assert _generate_actions(buf) == ["regenerate"]  # the action ran; the build after it failed
+    assert res.processed == 0 and res.failed == 1
+    assert _tree_bytes(course / "digests") == before
+    assert (course / "arbor-course.json").read_bytes() == manifest_before
+    assert _git_out(git_repo, "rev-parse", "HEAD") == head
+
+
+def test_a_failed_extend_after_a_patch_leaves_lecture_parts_and_manifest_byte_identical(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=6)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    make_pdf(course / "a.pdf", pages=8, text="Changed")  # page 2 edited, pages 7-8 new
+    before = _tree_bytes(course / "digests")
+    manifest_before = (course / "arbor-course.json").read_bytes()
+    head = _git_out(git_repo, "rev-parse", "HEAD")
+
+    class FailTheExtend(PromptMarkedFake):
+        def run(self, request):
+            if "arbor-pages:7-8" in request.prompt:
+                self.calls.append(request)
+                raise ProviderError("the extend fell over")
+            return super().run(request)
+
+    em, buf = _emitter()
+    res = run_update(
+        git_repo, "m", FailTheExtend(OTHER_MD), em, _settings(),
+        selections={"Biology/a.pdf": [PageRange(2, 2), PageRange(7, 8)]},
+    )
+
+    # The patch had already run on the staged part when the extend failed.
+    assert _generate_actions(buf)[:2] == ["patch", "extend"]
+    assert res.processed == 0 and res.failed == 1
+    assert _tree_bytes(course / "digests") == before
+    assert (course / "arbor-course.json").read_bytes() == manifest_before
+    assert _git_out(git_repo, "rev-parse", "HEAD") == head
+    assert _status(git_repo) == [" M Biology/a.pdf"]  # only the file the user changed
+
+
+def test_a_plan_that_would_drop_every_part_fails_the_source_and_leaves_the_lecture_as_it_was(
+    git_repo: Path, make_pdf, monkeypatch
+):
+    # Q84: a drop of everything can't come from a plan outside a rebuild; if one ever did, the
+    # lecture is not emptied: the source fails and nothing moves.
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=10)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(8, 10)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    make_pdf(course / "a.pdf", pages=5)
+    before = _tree_bytes(course / "digests")
+    manifest_before = (course / "arbor-course.json").read_bytes()
+    drop_all = DigestAction("drop", PageRange(8, 10), digest_file, (PageRange(8, 10),))
+    monkeypatch.setattr("arbor_worker.pipeline.classify_digest_actions", lambda *a, **k: [drop_all])
+
+    em, buf = _emitter()
+    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings())
+
+    assert res.processed == 0 and res.failed == 1
+    assert "no page of it can be kept" in res.outcomes[0].message
+    assert _tree_bytes(course / "digests") == before
+    assert (course / "arbor-course.json").read_bytes() == manifest_before
+
+
+# -- coverage from the parts: a gap is an extend, never a second lecture --
+
+
+def test_pages_between_two_parts_are_one_extend_and_never_a_second_lecture(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=12)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 3), PageRange(8, 10)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections={"Biology/mega.pdf": [PageRange(4, 7)]}
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["extend"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [4]
+    assert [d.name for d in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _parts_of(course) == [(1, 3), (4, 7), (8, 10)]
+    assert _blocks(course / digest_file) == [(1, 10)]
+    assert sorted(_record_pages(course)) == [(1, 3), (4, 7), (8, 10)]
+
+
+def test_a_selection_around_an_existing_part_regenerates_it_and_extends_the_rest(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=10)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(4, 5)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 10)]},
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["regenerate", "extend"]  # never a second `create`
+    assert [d.name for d in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _parts_of(course) == [(1, 3), (4, 5), (6, 10)]
+    assert _blocks(course / digest_file) == [(1, 10)]
+
+
+def test_a_selection_over_a_lecture_part_keeps_a_hand_edit_of_a_part_the_selection_misses(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=12)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 3), PageRange(8, 10)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    stem = course / "digests" / "parts" / Path(digest_file).stem
+    edited = (stem / "p1-3.md").read_text() + "\nMY HAND EDIT of the first part.\n"
+    (stem / "p1-3.md").write_text(edited)  # uncommitted: the owner's own change
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(4, 7)]},
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert (stem / "p1-3.md").read_text() == edited  # not one byte moved
+    [synthesis] = _synthesis_prompts(prov)
+    assert "MY HAND EDIT of the first part." in synthesis.prompt
+    assert _parts_of(course) == [(1, 3), (4, 7), (8, 10)]
+
+
+# -- seeding: a lecture from before part notes keeps its work when a job is killed --
+
+
+def test_a_lecture_with_no_entry_is_seeded_before_its_first_patch_is_saved_so_a_kill_leaves_it_owed(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=4)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    _as_an_older_app_left_it(git_repo, course)
+    make_pdf(course / "a.pdf", pages=4, text="Changed")
+    make_pdf(course / "b.pdf", pages=2)
+
+    class KillOnB(PromptMarkedFake):
+        def run(self, request):
+            if "b.pdf" in request.prompt:
+                raise _Killed()
+            return super().run(request)
+
+    with pytest.raises(_Killed):
+        run_update(
+            git_repo, "m", KillOnB(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
+            selections={"Biology/a.pdf": [PageRange(2, 2)], "Biology/b.pdf": [PageRange(1, 2)]},
+        )
+
+    # a.pdf was saved before the kill: its lecture has an entry and a part, and is owed a commit.
+    assert "freshly regenerated" in (course / digest_file).read_text()
+    assert _parts_of(course, digest_file) == [(1, 4)]
+    assert _part_files(course, digest_file) == ["p1-4.md"]
+    assert any(digest_file in line for line in _status(git_repo))
+
+    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+
+    assert res.failed == 0 and res.commit is not None
+    assert _status(git_repo) == []
+    shown = _git_out(git_repo, "show", f"HEAD:Biology/{digest_file}")
+    assert "freshly regenerated" in shown
+    committed = json.loads(_git_out(git_repo, "show", "HEAD:Biology/arbor-course.json"))
+    assert [(p["start"], p["end"]) for p in committed["lectures"][digest_file]["parts"]] == [(1, 4)]
+    stem = Path(digest_file).stem
+    assert _git_out(git_repo, "show", f"HEAD:Biology/digests/parts/{stem}/p1-4.md")
+
+
+# -- a regenerate of a multi-run lecture reads only its stored runs --
+
+
+def test_a_regenerate_of_a_multi_run_lecture_never_digests_the_pages_between_its_runs(
+    git_repo: Path
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    texts = [f"Slide {n}" for n in range(1, 11)]
+    _pdf_pages(course / "x.pdf", texts)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/x.pdf": [PageRange(1, 3), PageRange(8, 10)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    (course / digest_file).write_text(GOOD_MD + "\nMy hand-written notes.\n")
+    _commit_all(git_repo, "a hand edit that dropped the page markers")
+    _pdf_pages(course / "x.pdf", [texts[0], "New 2", *texts[2:]])  # slide 2 changed
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(
+        git_repo, "m", prov, EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/x.pdf": [PageRange(2, 2)]},
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert sorted(len(c.image_paths) for c in prov.calls if c.image_paths) == [3, 3]
+    assert _parts_of(course) == [(1, 3), (8, 10)]
+    digested = [i + 1 for i, f in enumerate(_manifest(course)["sources"]["Biology/x.pdf"]["page_fingerprints"]) if f]
+    assert digested == [1, 2, 3, 8, 9, 10]
+
+
+# -- a docx or a text deck patched through its part is prompted with the windowed text only --
+
+
+def test_a_patched_docx_is_prompted_with_its_own_block_text_only(git_repo: Path):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_docx(course / "notes.docx", _PARAS)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/notes.docx": [PageRange(1, 2), PageRange(4, 5)]},
+    )
+    edited = [*_PARAS[:4], "Paragraph number 5 was rewritten completely."]
+    make_docx(course / "notes.docx", edited)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections={"Biology/notes.docx": [PageRange(5, 5)]}
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["patch"]
+    texts = [_source_text(c.prompt).strip() for c in prov.calls if "BEGIN SOURCE TEXT" in c.prompt]
+    assert texts == ["\n\n".join(edited[3:5])]  # the part 4-5, never the first two paragraphs
+    assert _parts_of(course) == [(1, 2), (4, 5)]
+    digest_file, _ = _lecture_of(course)
+    assert _blocks(course / digest_file) == [(1, 5)]
+
+
+def test_a_patched_text_deck_is_prompted_with_its_own_block_text_only(
+    git_repo: Path, make_pptx, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pptx(course / "deck.pptx", _SLIDES)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/deck.pptx": [PageRange(1, 2), PageRange(3, 4)]},
+    )
+    edited = [*_SLIDES[:3], _SLIDES[3].replace("subject", "matter")]
+    make_pptx(course / "deck.pptx", edited)
+    _no_slide_rendering(monkeypatch)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections={"Biology/deck.pptx": [PageRange(4, 4)]}
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _generate_actions(buf) == ["patch"]
+    texts = [_source_text(c.prompt) for c in prov.calls if "BEGIN SOURCE TEXT" in c.prompt]
+    assert len(texts) == 1
+    assert edited[2].strip() in texts[0] and edited[3].strip() in texts[0]
+    assert edited[0].strip() not in texts[0] and edited[1].strip() not in texts[0]
+
+
+# -- P6 fix round 1: a delete-only job ends its source, a cut of a partly digested file --
+
+
+def _each_started_source_ends(buf: io.StringIO) -> list[tuple[str, str]]:
+    """The source events in order; every `source_started` is followed by its done or failed."""
+    seen: list[tuple[str, str]] = []
+    open_source: str | None = None
+    for e in parse_lines(buf.getvalue()):
+        if e["type"] == "source_started":
+            assert open_source is None, f"{open_source} started and never ended"
+            open_source = e["source"]
+        elif e["type"] in ("source_done", "source_failed"):
+            assert open_source == e["source"], f"{e['type']} for {e['source']}, open: {open_source}"
+            open_source = None
+        else:
+            continue
+        seen.append((e["type"], e["source"]))
+    assert open_source is None, f"{open_source} started and never ended"
+    return seen
+
+
+def _a_10_page_file_digested_on_pages_1_to_8(git_repo: Path, make_pdf) -> Path:
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=10)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 8)]},
+    )
+    return course
+
+
+def test_a_cut_of_only_never_digested_pages_ends_its_source_in_one_job_with_no_render_or_call(
+    git_repo: Path, make_pdf, monkeypatch
+):
+    course = _a_10_page_file_digested_on_pages_1_to_8(git_repo, make_pdf)
+    digest_file, entry = _lecture_of(course)
+    lecture_before = _tree_bytes(course / "digests")
+    make_pdf(course / "mega.pdf", pages=8)
+    [pending] = build_plan(git_repo, _settings()).pending
+    assert (pending.alignment_status, pending.suggested_ranges) == ("changed", [])
+    monkeypatch.setattr(
+        "arbor_worker.pipeline.prepare_source",
+        lambda *a, **k: pytest.fail("a job with nothing to digest must not render the file"),
+    )
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert prov.calls == [] and _generate_actions(buf) == []
+    assert _each_started_source_ends(buf) == [
+        ("source_started", "Biology/mega.pdf"), ("source_done", "Biology/mega.pdf"),
+    ]
+    # Q87: the source is current with the new hash and page count, after this one job.
+    new_hash = hash_file(course / "mega.pdf")
+    manifest = _manifest(course)
+    assert [(r["source_hash"], r["page_count"]) for r in manifest["records"]] == [(new_hash, 8)]
+    assert (manifest["sources"]["Biology/mega.pdf"]["source_hash"], manifest["sources"]["Biology/mega.pdf"]["page_count"]) == (new_hash, 8)
+    assert len(manifest["sources"]["Biology/mega.pdf"]["page_fingerprints"]) == 8
+    assert build_plan(git_repo, _settings()).pending == []
+    # The lecture, its parts and its notebook were not touched, and the job is committed.
+    assert _tree_bytes(course / "digests") == lecture_before
+    assert _lecture_of(course) == (digest_file, entry)
+    assert _status(git_repo) == []
+    em, buf = _emitter()
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings())
+    assert "nothing_to_process" in _event_types(buf) and _each_started_source_ends(buf) == []
+
+
+def test_a_cut_that_only_drops_a_part_ends_its_source_in_one_job_with_balanced_events(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=5)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 4), PageRange(5, 5)]},
+    )
+    make_pdf(course / "mega.pdf", pages=4)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _each_started_source_ends(buf) == [
+        ("source_started", "Biology/mega.pdf"), ("source_done", "Biology/mega.pdf"),
+    ]
+    assert [(r["source_hash"], r["page_count"]) for r in _manifest(course)["records"]] == [
+        (hash_file(course / "mega.pdf"), 4)
+    ]
+    assert build_plan(git_repo, _settings()).pending == []
+    assert _status(git_repo) == []
+
+
+def test_a_cut_to_a_page_nobody_digested_digests_no_unchanged_page_and_adds_no_page(
+    git_repo: Path, make_pdf, monkeypatch
+):
+    course = _a_10_page_file_digested_on_pages_1_to_8(git_repo, make_pdf)
+    digest_file, entry = _lecture_of(course)
+    lecture_before = _tree_bytes(course / "digests")
+    make_pdf(course / "mega.pdf", pages=9)
+    monkeypatch.setattr(
+        "arbor_worker.pipeline.prepare_source",
+        lambda *a, **k: pytest.fail("a cut with nothing to digest must not render the file"),
+    )
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())  # no selection
+
+    # Pages 1-8 are as they were and page 9 was never chosen: no provider call at all.
+    assert (res.processed, res.failed) == (1, 0)
+    assert prov.calls == [] and _generate_actions(buf) == []
+    assert _tree_bytes(course / "digests") == lecture_before
+    assert _lecture_of(course) == (digest_file, entry) and _parts_of(course) == [(1, 8)]
+    assert [(r["start_page"], r["end_page"], r["page_count"]) for r in _manifest(course)["records"]] == [(1, 8, 9)]
+    # Page 9 is offered like any page nobody digested (it is not part of the cut), not digested.
+    [pending] = build_plan(git_repo, _settings()).pending
+    assert (pending.suggested_ranges, pending.content_status) == ([PageRange(9, 9)], "same")
+    assert _status(git_repo) == []
+
+
+def test_a_cut_of_a_file_digested_on_its_first_pages_only_is_a_pure_cut_with_no_call(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=10)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(1, 3)]},
+    )
+    lecture_before = _tree_bytes(course / "digests")
+    make_pdf(course / "mega.pdf", pages=5)
+    [pending] = build_plan(git_repo, _settings()).pending
+    assert (pending.alignment_status, pending.suggested_ranges) == ("changed", [])
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert prov.calls == [] and _generate_actions(buf) == []
+    assert _tree_bytes(course / "digests") == lecture_before
+    assert [(r["start_page"], r["end_page"], r["page_count"]) for r in _manifest(course)["records"]] == [(1, 3, 5)]
+    [pending] = build_plan(git_repo, _settings()).pending
+    assert pending.suggested_ranges == [PageRange(4, 5)]
+
+
+def test_a_cut_through_a_digested_part_of_a_partly_digested_file_digests_only_that_part(
+    git_repo: Path, make_pdf
+):
+    course = _a_10_page_file_digested_on_pages_1_to_8(git_repo, make_pdf)
+    make_pdf(course / "mega.pdf", pages=6)
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [6]
+    assert _parts_of(course) == [(1, 6)]
+    assert build_plan(git_repo, _settings()).pending == []
+
+
+# -- an old lecture with a block too short to be a part note grows and is cut like any lecture --
+
+_SHORT_TAIL = "short"
+
+
+def _a_6_page_lecture_whose_last_block_is_too_short(git_repo: Path, make_pdf) -> tuple[Path, str]:
+    """An older app's lecture: no `lectures` entry, no part notes, a digest of two touching
+    blocks (1-5 and 6-6) of which the second is too short to be a part note (a hand edit)."""
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=6)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 6)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    (course / digest_file).write_text(
+        f"<!-- arbor-pages:1-5 -->\n{GOOD_MD}<!-- /arbor-pages:1-5 -->\n"
+        f"<!-- arbor-pages:6-6 -->\n{_SHORT_TAIL}\n<!-- /arbor-pages:6-6 -->\n"
+    )
+    _as_an_older_app_left_it(git_repo, course)
+    return course, digest_file
+
+
+def test_an_old_lecture_with_a_block_too_short_to_be_a_part_note_grows_by_extending(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_6_page_lecture_whose_last_block_is_too_short(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=8)
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _event(buf, "source_failed") == []
+    assert _generate_actions(buf) == ["extend"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [2]  # the tail only
+    # Nothing is lost: the whole old digest, short block included, is the lecture's first part
+    # and goes to the synthesis with the new pages.
+    [synthesis] = _synthesis_prompts(prov)
+    assert _SHORT_TAIL in synthesis.prompt and "This overview is definitely long enough" in synthesis.prompt
+    assert _parts_of(course) == [(1, 6), (7, 8)]
+    assert _blocks(course / digest_file) == [(1, 8)]
+    assert _record_pages(course) == [(1, 6), (7, 8)]
+    assert build_plan(git_repo, _settings()).pending == []
+
+
+def test_an_old_lecture_with_a_block_too_short_to_be_a_part_note_is_cut_like_any_lecture(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_6_page_lecture_whose_last_block_is_too_short(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=5)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [5]
+    assert _parts_of(course) == [(1, 5)] and _blocks(course / digest_file) == [(1, 5)]
+    assert _record_pages(course) == [(1, 5)]
+    assert build_plan(git_repo, _settings()).pending == []
+
+
+def _a_lecture_with_a_short_block_and_a_gap_beside_it(git_repo: Path, make_pdf) -> tuple[Path, str]:
+    """Blocks 1-4 and 6-6 of a 6-page file, the second too short to be a part note, page 5 in none."""
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=6)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 6)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    (course / digest_file).write_text(
+        f"<!-- arbor-pages:1-4 -->\n{GOOD_MD}<!-- /arbor-pages:1-4 -->\n"
+        f"<!-- arbor-pages:6-6 -->\n{_SHORT_TAIL}\n<!-- /arbor-pages:6-6 -->\n"
+    )
+    _as_an_older_app_left_it(git_repo, course)
+    return course, digest_file
+
+
+def test_an_old_lecture_with_a_short_block_and_a_gap_beside_it_is_regenerated_whole_on_an_extend(
+    git_repo: Path, make_pdf
+):
+    # Q187, Q194, Q201: this used to fail the source, naming Replace.
+    course, digest_file = _a_lecture_with_a_short_block_and_a_gap_beside_it(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=8)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _event(buf, "source_failed") == []
+    assert _generate_actions(buf) == ["regenerate"]
+    # The pages its records name (1-6) and the new ones (7-8), at its own digest path.
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [6, 2]
+    assert [d.name for d in (course / "digests").glob("*.md")] == [Path(digest_file).name]
+    assert _blocks(course / digest_file) == [(1, 8)]
+    assert _parts_of(course) == [(1, 6), (7, 8)]
+    assert _record_pages(course) == [(1, 6), (7, 8)]
+    assert build_plan(git_repo, _settings()).pending == []
+
+
+def test_an_old_lecture_with_a_short_block_and_a_gap_beside_it_is_regenerated_whole_on_a_cut(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_lecture_with_a_short_block_and_a_gap_beside_it(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=3)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [3]
+    assert _blocks(course / digest_file) == [(1, 3)] and _parts_of(course) == [(1, 3)]
+    assert _record_pages(course) == [(1, 3)]
+
+
+def test_a_patch_and_an_extend_of_a_lecture_that_cannot_be_stored_are_one_regenerate(
+    git_repo: Path, make_pdf
+):
+    # Q217: the patch is folded into the one whole regenerate.
+    course, digest_file = _a_lecture_with_a_short_block_and_a_gap_beside_it(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=8, text="Changed")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(),
+        selections={"Biology/a.pdf": [PageRange(2, 2), PageRange(7, 8)]},
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [6, 2]
+    assert _blocks(course / digest_file) == [(1, 8)]
+
+
+def test_a_patch_of_a_lecture_that_cannot_be_stored_rewrites_it_where_it_is(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_lecture_with_a_short_block_and_a_gap_beside_it(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=6, text="Changed")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections={"Biology/a.pdf": [PageRange(2, 2)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["patch"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [4]  # block 1-4 only
+    text = (course / digest_file).read_text()
+    assert "freshly regenerated" in text and _SHORT_TAIL in text  # block 1-4 new, block 6-6 kept
+    assert _blocks(course / digest_file) == [(1, 4), (6, 6)]
+
+
+# -- P6 fix round 2: a change to a partly digested file digests only what the plan suggests (F78) --
+
+_PAGES_10 = [f"Page {name} has its own distinct text" for name in "ABCDEFGHIJ"]
+_PAGES_12 = _PAGES_10 + ["Page K has its own distinct text", "Page L has its own distinct text"]
+
+
+def _a_10_page_file_digested_on_pages(git_repo: Path, first: int, last: int) -> Path:
+    course = git_repo / "Biology"
+    course.mkdir()
+    _pdf_pages(course / "a.pdf", _PAGES_10)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(first, last)]},
+    )
+    return course
+
+
+def test_a_pure_append_to_a_file_digested_on_its_first_pages_extends_and_leaves_them_alone(
+    git_repo: Path,
+):
+    course = _a_10_page_file_digested_on_pages(git_repo, 1, 3)
+    digest_file, _ = _lecture_of(course)
+    part_1_3 = course / "digests" / "parts" / Path(digest_file).stem / "p1-3.md"
+    before = part_1_3.read_bytes()
+    _pdf_pages(course / "a.pdf", _PAGES_12)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    # Only the two new pages are digested: not the stored part, not the pages nobody chose.
+    assert _generate_actions(buf) == ["extend"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [2]
+    assert _parts_of(course) == [(1, 3), (11, 12)]
+    assert part_1_3.read_bytes() == before
+    # Pages 4-10 stay what they were: undigested, and offered as ever.
+    [pending] = build_plan(git_repo, _settings()).pending
+    assert pending.suggested_ranges == [PageRange(4, 10)]
+
+
+def test_an_edit_of_a_digested_page_of_a_partly_digested_file_patches_the_part_holding_it(
+    git_repo: Path,
+):
+    course = _a_10_page_file_digested_on_pages(git_repo, 1, 8)
+    edited = list(_PAGES_10)
+    edited[1] = "Page B was rewritten completely"
+    _pdf_pages(course / "a.pdf", edited)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    # The same as for a fully digested file: one patch of the part holding page 2, no
+    # regenerate of unchanged parts, and no page of 9-10, which nobody digested.
+    assert _generate_actions(buf) == ["patch"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [8]
+    assert _parts_of(course) == [(1, 8)]
+    assert "freshly regenerated" in "".join(
+        p.read_text() for p in (course / "digests" / "parts").rglob("p1-8.md")
+    )
+
+
+def test_an_edit_and_an_append_to_a_partly_digested_file_patch_and_extend(git_repo: Path):
+    course = _a_10_page_file_digested_on_pages(git_repo, 1, 8)
+    grown = list(_PAGES_12)
+    grown[1] = "Page B was rewritten completely"
+    _pdf_pages(course / "a.pdf", grown)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["patch", "extend"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [8, 2]
+    assert _parts_of(course) == [(1, 8), (11, 12)]
+    assert build_plan(git_repo, _settings()).pending[0].suggested_ranges == [PageRange(9, 10)]
+
+
+def test_a_grown_file_digested_on_part_of_its_pages_is_never_a_whole_file_regenerate(
+    git_repo: Path,
+):
+    course = _a_10_page_file_digested_on_pages(git_repo, 1, 3)
+    _pdf_pages(course / "a.pdf", _PAGES_12)
+    [pending] = build_plan(git_repo, _settings()).pending
+
+    assert (pending.alignment_status, pending.shifted) == ("clean_append", False)
+    assert pending.suggested_ranges == [PageRange(11, 12)]
+
+
+# -- P6 fix round 2: a re-saved file whose pages all match is settled, not regenerated (F80) --
+
+
+def _resaved_with_new_metadata(pdf: Path, title: str = "re-exported") -> None:
+    import fitz
+
+    with fitz.open(str(pdf)) as doc:
+        doc.set_metadata({"title": title})
+        doc.save(str(pdf.with_name("resaved.tmp")))
+    pdf.with_name("resaved.tmp").replace(pdf)
+
+
+def test_a_resaved_file_whose_pages_all_match_is_settled_with_no_render_or_call(
+    git_repo: Path, monkeypatch
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    _pdf_pages(course / "a.pdf", _PAGES_10)
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 10)]},
+    )
+    lecture_before = _tree_bytes(course / "digests")
+    entry_before = _lecture_of(course)
+    _resaved_with_new_metadata(course / "a.pdf")
+    [pending] = build_plan(git_repo, _settings()).pending
+    assert (pending.alignment_status, pending.suggested_ranges) == ("identical", [])
+    monkeypatch.setattr(
+        "arbor_worker.pipeline.prepare_source",
+        lambda *a, **k: pytest.fail("a re-saved file with nothing to digest must not be rendered"),
+    )
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert prov.calls == [] and _generate_actions(buf) == []
+    assert _each_started_source_ends(buf) == [
+        ("source_started", "Biology/a.pdf"), ("source_done", "Biology/a.pdf"),
+    ]
+    # The lecture, its parts and its records' pages are as they were; the new file is stamped.
+    assert _tree_bytes(course / "digests") == lecture_before
+    assert _lecture_of(course) == entry_before
+    new_hash = hash_file(course / "a.pdf")
+    manifest = _manifest(course)
+    assert [(r["source_hash"], r["page_count"]) for r in manifest["records"]] == [(new_hash, 10)]
+    assert manifest["sources"]["Biology/a.pdf"]["source_hash"] == new_hash
+    assert build_plan(git_repo, _settings()).pending == []
+    assert _status(git_repo) == []
+
+
+def test_a_resaved_partly_digested_file_is_settled_and_still_offers_the_undigested_pages(
+    git_repo: Path,
+):
+    course = _a_10_page_file_digested_on_pages(git_repo, 1, 3)
+    lecture_before = _tree_bytes(course / "digests")
+    _resaved_with_new_metadata(course / "a.pdf")
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert prov.calls == [] and _generate_actions(buf) == []
+    assert _tree_bytes(course / "digests") == lecture_before
+    [pending] = build_plan(git_repo, _settings()).pending
+    assert (pending.content_status, pending.suggested_ranges) == ("same", [PageRange(4, 10)])
+
+
+# -- P6 fix round 2: a lecture with a short block touching the others keeps its hand text (F79) --
+
+_HAND_TITLE = "# My hand title"
+_HAND_NOTE = "A note the student wrote above the blocks."
+_KEEPME = "short hand note KEEPME"
+
+
+def _a_6_page_lecture_with_a_hand_note_and_a_short_last_block(
+    git_repo: Path, make_pdf
+) -> tuple[Path, str]:
+    """An older app's lecture a student edited: a title and a note above two touching blocks,
+    1-5 and 6-6, of which the second is too short to be a part note. No `lectures` entry."""
+    course = git_repo / "Biology"
+    course.mkdir()
+    _pdf_pages(course / "a.pdf", _PAGES_10[:6])
+    run_update(
+        git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(1, 6)]},
+    )
+    digest_file, _ = _lecture_of(course)
+    (course / digest_file).write_text(
+        f"{_HAND_TITLE}\n\n{_HAND_NOTE}\n\n"
+        f"<!-- arbor-pages:1-5 -->\n{GOOD_MD}<!-- /arbor-pages:1-5 -->\n"
+        f"<!-- arbor-pages:6-6 -->\n{_KEEPME}\n<!-- /arbor-pages:6-6 -->\n"
+    )
+    _as_an_older_app_left_it(git_repo, course)
+    return course, digest_file
+
+
+def _the_one_part(course: Path, digest_file: str) -> str:
+    return (course / "digests" / "parts" / Path(digest_file).stem / "p1-6.md").read_text()
+
+
+def test_a_patch_of_a_lecture_with_a_short_block_touching_the_others_keeps_the_short_block_and_note(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_6_page_lecture_with_a_hand_note_and_a_short_last_block(git_repo, make_pdf)
+    edited = list(_PAGES_10[:6])
+    edited[2] = "Page C was rewritten completely"
+    _pdf_pages(course / "a.pdf", edited)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections={"Biology/a.pdf": [PageRange(3, 3)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _event(buf, "source_failed") == []
+    assert _generate_actions(buf) == ["patch"]
+    # Only the block holding page 3 is digested again (pages 1-5), not the short block beside it.
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [5]
+    # What the selection never touched is still in the part: the short block and the note.
+    part = _the_one_part(course, digest_file)
+    assert _KEEPME in part and _HAND_NOTE in part and _HAND_TITLE in part
+    assert "freshly regenerated" in part  # block 1-5 is the new one
+    assert "This overview is definitely long enough" not in part
+    assert _parts_of(course, digest_file) == [(1, 6)]
+    # The digest is built from that part: the synthesis was given all of it.
+    [synthesis] = _synthesis_prompts(prov)
+    assert _KEEPME in synthesis.prompt and _HAND_NOTE in synthesis.prompt
+    _passes_validate_digest((course / digest_file).read_text(), 1, 6)
+    assert build_plan(git_repo, _settings()).pending == []
+
+
+def test_a_lecture_with_a_short_block_touching_the_others_grows_after_a_patch(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_6_page_lecture_with_a_hand_note_and_a_short_last_block(git_repo, make_pdf)
+    edited = list(_PAGES_10[:6])
+    edited[2] = "Page C was rewritten completely"
+    _pdf_pages(course / "a.pdf", edited)
+    run_update(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(3, 3)]},
+    )
+    _pdf_pages(course / "a.pdf", edited + _PAGES_10[6:8])
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["extend"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [2]
+    assert _parts_of(course, digest_file) == [(1, 6), (7, 8)]
+    assert _KEEPME in _the_one_part(course, digest_file)
+    [synthesis] = _synthesis_prompts(prov)
+    assert _KEEPME in synthesis.prompt and _HAND_NOTE in synthesis.prompt
+    _passes_validate_digest((course / digest_file).read_text(), 1, 8)
+
+
+def test_a_lecture_with_a_short_block_touching_the_others_is_cut_after_a_patch(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_6_page_lecture_with_a_hand_note_and_a_short_last_block(git_repo, make_pdf)
+    edited = list(_PAGES_10[:6])
+    edited[2] = "Page C was rewritten completely"
+    _pdf_pages(course / "a.pdf", edited)
+    run_update(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/a.pdf": [PageRange(3, 3)]},
+    )
+    _pdf_pages(course / "a.pdf", edited[:4])
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [4]
+    assert _parts_of(course, digest_file) == [(1, 4)]
+    _passes_validate_digest((course / digest_file).read_text(), 1, 4)
+    assert build_plan(git_repo, _settings()).pending == []
+
+
+def test_a_lecture_with_a_short_block_touching_the_others_grows_with_every_text_in_its_first_part(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_6_page_lecture_with_a_hand_note_and_a_short_last_block(git_repo, make_pdf)
+    _pdf_pages(course / "a.pdf", _PAGES_10[:8])
+    prov = PromptMarkedFake(OTHER_MD)
+
+    res = run_update(git_repo, "m", prov, _emitter()[0], _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    # The part is the digest as the student left it: title, note, both blocks.
+    part = _the_one_part(course, digest_file)
+    assert _HAND_TITLE in part and _HAND_NOTE in part and _KEEPME in part
+    assert [(s.page_range.start, s.page_range.end) for s in parse_page_markers(part).spans] == [(1, 5), (6, 6)]
+    [synthesis] = _synthesis_prompts(prov)
+    assert _KEEPME in synthesis.prompt and _HAND_NOTE in synthesis.prompt
+
+
+def test_a_patch_of_the_short_block_itself_rewrites_that_block_and_keeps_the_rest(
+    git_repo: Path, make_pdf
+):
+    course, digest_file = _a_6_page_lecture_with_a_hand_note_and_a_short_last_block(git_repo, make_pdf)
+    edited = list(_PAGES_10[:6])
+    edited[5] = "Page F was rewritten completely"
+    _pdf_pages(course / "a.pdf", edited)
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections={"Biology/a.pdf": [PageRange(6, 6)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["patch"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [1]  # page 6 alone
+    part = _the_one_part(course, digest_file)
+    assert _KEEPME not in part and "freshly regenerated" in part
+    assert _HAND_NOTE in part and "This overview is definitely long enough" in part  # block 1-5
+
+
+# -- rev 2: one file that holds more than one lecture (D6, D11, D13, I1) --
+#
+# The fixture writes what an older app left: records, digests and fingerprints, no part notes.
+
+import re  # noqa: E402
+
+from multi_lecture_fixture import build_multi_lecture_library, marked  # noqa: E402
+
+from arbor_worker.source_flags import read_all  # noqa: E402
+
+
+def _the_file_is_cut_and_committed(git_repo: Path, lectures, cut: int):
+    lib = build_multi_lecture_library(git_repo, lectures)
+    lib.cut(cut)
+    lib.commit("the file is cut")
+    return lib
+
+
+def _stored_as_parts(lib, index: int) -> None:
+    """Give lecture `index` its part notes, as an earlier job of the new app would have."""
+    manifest = lib.manifest()
+    digest = lib.digest_files[index]
+    staged = StagedParts(lib.course, digest, manifest)
+    staged.seed_from_digest()
+    staged.commit(manifest, hash_file(lib.course / digest))
+    manifest.save()
+    staged.finish()
+    lib.commit("parts stored")
+
+
+def test_a_cut_that_leaves_the_last_lecture_no_page_keeps_it_and_only_stamps_the_file(
+    git_repo: Path,
+):
+    lib = _the_file_is_cut_and_committed(git_repo, [(1, 18), (19, 20)], 18)
+    digests_before = _tree_bytes(lib.course / "digests")
+    records_before = lib.records()
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert prov.calls == []
+    assert _tree_bytes(lib.course / "digests") == digests_before  # digests and no part files
+    assert _event(buf, "parts_dropped") == [] and _event(buf, "parts_reseeded") == []
+    # D13's stamp: the new hash and page count on the source's latest record and nowhere else.
+    stamped = [dict(r) for r in records_before]
+    stamped[-1].update(source_hash=hash_file(lib.source), page_count=18)
+    assert lib.records() == stamped
+    entry = lib.manifest().get_source(lib.source_rel)
+    assert (entry.source_hash, entry.page_count) == (hash_file(lib.source), 18)
+    assert build_plan(git_repo, lib.settings).pending == []
+
+
+def test_a_rebuild_of_a_cut_file_regenerates_the_lecture_with_pages_and_keeps_the_other(
+    git_repo: Path,
+):
+    lib = _the_file_is_cut_and_committed(git_repo, [(1, 5), (6, 8)], 5)
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    second = (lib.course / lib.digest_files[1]).read_bytes()
+    second_record = lib.records()[1]
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [5]
+    first = lib.course / lib.digest_files[0]
+    assert _blocks(first) == [(1, 5)] and "freshly regenerated" in first.read_text()
+    assert (lib.course / lib.digest_files[1]).read_bytes() == second
+    assert second_record in lib.records()  # not even its stamp: the regenerate is the latest record
+    assert read_all(git_repo).get(lib.source_rel) is None  # the flag is cleared
+    assert build_plan(git_repo, lib.settings).pending == []
+    assert (_event(buf, "parts_dropped"), _event(buf, "parts_reseeded")) == ([], [])
+
+
+def test_pages_no_lecture_holds_are_one_create_when_every_lecture_is_kept(git_repo: Path):
+    lib = _the_file_is_cut_and_committed(git_repo, [(11, 14), (15, 20)], 10)
+    before = _tree_bytes(lib.course / "digests")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, lib.settings, selections={lib.source_rel: [PageRange(1, 10)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["create"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [10]
+    after = _tree_bytes(lib.course / "digests")
+    new_digests = sorted(n for n in set(after) - set(before) if "/" not in n)
+    assert len(new_digests) == 1 and re.fullmatch(r"\d{4}-\d{2}-\d{2}(-\d+)?\.md", new_digests[0])
+    assert all(after[name] == data for name, data in before.items())  # the kept lectures: untouched
+    assert sorted(_record_pages(lib.course)) == [(1, 10), (11, 14), (15, 20)]
+
+
+def test_new_pages_extend_the_lecture_with_a_page_left_and_not_a_kept_one(git_repo: Path):
+    # Lecture 2 holds pages 16-20, past the new end 14: it is kept. Lecture 1 has pages left.
+    lib = _the_file_is_cut_and_committed(git_repo, [(1, 10), (16, 20)], 14)
+    kept = (lib.course / lib.digest_files[1]).read_bytes()
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, lib.settings, selections={lib.source_rel: [PageRange(11, 14)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["extend"]
+    first = lib.course / lib.digest_files[0]
+    assert _blocks(first) == [(1, 14)]
+    assert _parts_of(lib.course, lib.digest_files[0]) == [(1, 10), (11, 14)]
+    assert (lib.course / lib.digest_files[1]).read_bytes() == kept
+    assert not (lib.course / "digests" / "parts" / Path(lib.digest_files[1]).stem).exists()
+
+
+def test_a_job_with_nothing_to_digest_or_drop_keeps_its_source_with_delete_after_digest_on(
+    git_repo: Path,
+):
+    lib = _the_file_is_cut_and_committed(git_repo, [(1, 18), (19, 20)], 18)
+    settings = dataclasses.replace(lib.settings, delete_sources_after_digest=True)
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(git_repo, "m", prov, EventEmitter(io.StringIO()), settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert prov.calls == [] and lib.source.is_file()
+
+
+def test_a_job_with_a_drop_deletes_its_source_with_delete_after_digest_on(git_repo: Path):
+    lib = _the_file_is_cut_and_committed(git_repo, [(1, 5), [(6, 8), (9, 10)]], 8)
+    settings = dataclasses.replace(lib.settings, delete_sources_after_digest=True)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["drop"]
+    assert not lib.source.exists()
+
+
+def test_a_lecture_with_no_parts_is_seeded_before_a_cut_and_the_first_seed_emits_nothing(
+    git_repo: Path,
+):
+    lib = _the_file_is_cut_and_committed(git_repo, [(1, 5), [(6, 8), (9, 10)]], 8)
+    em, buf = _emitter()
+
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, lib.settings)
+
+    # Seeded as its two blocks, then the one past the new end dropped: the drop is the only event.
+    assert _parts_of(lib.course, lib.digest_files[1]) == [(6, 8)]
+    assert [e["count"] for e in _event(buf, "parts_dropped")] == [1]
+    assert _event(buf, "parts_reseeded") == []
+    assert _blocks(lib.course / lib.digest_files[1]) == [(6, 8)]
+    assert not (lib.course / "digests" / "parts" / Path(lib.digest_files[0]).stem).exists()
+
+
+def test_a_rebuild_is_never_seeded_so_it_drops_nothing_for_a_lecture_with_no_parts(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8)])
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate", "regenerate"]
+    assert (_event(buf, "parts_dropped"), _event(buf, "parts_reseeded")) == ([], [])
+    assert [_parts_of(lib.course, d) for d in lib.digest_files] == [[(1, 5)], [(6, 8)]]
+    assert read_all(git_repo).get(lib.source_rel) is None
+
+
+def test_a_rebuild_drops_the_parts_a_lecture_has_and_says_how_many(git_repo: Path):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), [(6, 7), (8, 8)]])
+    _stored_as_parts(lib, 1)
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    em, buf = _emitter()
+
+    run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert [(e["digest_file"], e["count"]) for e in _event(buf, "parts_dropped")] == [
+        (lib.digest_files[1], 2)
+    ]
+    assert _parts_of(lib.course, lib.digest_files[1]) == [(6, 7), (8, 8)]  # its own two runs again
+
+
+def test_a_failure_in_the_second_lecture_of_a_rebuild_leaves_every_lecture_as_it_was(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8)])
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    before = _tree_bytes(lib.course)
+    head = _git_out(git_repo, "rev-parse", "HEAD")
+
+    class FailOnTheSecondLecture(PromptMarkedFake):
+        def run(self, request):
+            if "arbor-pages:6-8" in request.prompt:
+                self.calls.append(request)
+                raise ProviderError("provider fell over on the second lecture")
+            return super().run(request)
+
+    em, buf = _emitter()
+    res = run_update(git_repo, "m", FailOnTheSecondLecture(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (0, 1)
+    assert _generate_actions(buf) == ["regenerate", "regenerate"]  # the first one did run
+    assert _tree_bytes(lib.course) == before
+    assert _git_out(git_repo, "rev-parse", "HEAD") == head
+    [failed] = _event(buf, "source_failed")
+    assert failed["source"] == lib.source_rel and "second lecture" in failed["message"]
+    assert read_all(git_repo)[lib.source_rel].rebuild is True
+
+
+def test_a_lecture_whose_digest_is_gone_is_regenerated_whole_over_its_pages_and_the_new_ones(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(3, 6)])
+    (lib.course / lib.digest_files[0]).unlink()
+    lib.grow(10)
+    lib.commit("the digest is deleted and the file grew")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, lib.settings, selections={lib.source_rel: [PageRange(9, 10)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    digest = lib.course / lib.digest_files[0]  # back at the path the records name
+    assert digest.is_file() and [d.name for d in (lib.course / "digests").glob("*.md")] == [digest.name]
+    assert sorted(_record_pages(lib.course)) == [(3, 6), (9, 10)]
+    assert _blocks(digest) == [(3, 10)]  # one block over the lecture's pages, as a build writes it
+
+
+def test_a_gone_digest_is_regenerated_over_the_pages_selected_before_its_records_too(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(5, 8)])
+    (lib.course / lib.digest_files[0]).unlink()
+    lib.commit("the digest is deleted")
+
+    run_update(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), lib.settings,
+        selections={lib.source_rel: [PageRange(1, 2)]},
+    )
+
+    assert _blocks(lib.course / lib.digest_files[0]) == [(1, 8)]
+
+
+def test_a_gone_digest_beside_one_that_has_its_file_is_removed_with_its_records_and_parts(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8)])
+    _stored_as_parts(lib, 1)
+    gone = lib.digest_files[1]
+    parts_folder = lib.course / "digests" / "parts" / Path(gone).stem
+    assert parts_folder.is_dir()
+    (lib.course / gone).unlink()
+    lib.grow(10)
+    lib.commit("the second lecture's file is deleted and the file grew")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, lib.settings, selections={lib.source_rel: [PageRange(9, 10)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["extend"]  # the lecture that is there, never the gone one
+    assert _blocks(lib.course / lib.digest_files[0]) == [(1, 10)]
+    assert not (lib.course / gone).exists() and not parts_folder.exists()
+    assert gone not in lib.manifest().lectures()
+    assert sorted(_record_pages(lib.course)) == [(1, 5), (9, 10)]
+    assert _git_out(git_repo, "status", "--porcelain") == ""  # the removal is in the job's commit
+    assert _event(buf, "parts_dropped") == []  # nothing is shown for a lecture the user deleted
+
+
+def test_a_rebuild_with_one_lecture_on_disk_gives_it_the_whole_file_at_its_recorded_path(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8)])
+    (lib.course / lib.digest_files[1]).unlink()
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    lib.commit("the second lecture's file is deleted")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert [len(c.image_paths) for c in prov.calls if c.image_paths] == [8]
+    assert [d.name for d in (lib.course / "digests").glob("*.md")] == [Path(lib.digest_files[0]).name]
+    assert _blocks(lib.course / lib.digest_files[0]) == [(1, 8)]
+    assert _record_pages(lib.course) == [(1, 8)]
+    assert read_all(git_repo).get(lib.source_rel) is None
+
+
+def test_a_rebuild_with_no_digest_file_on_disk_gives_the_whole_file_to_the_first_record(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8)])
+    for digest in lib.digest_files:
+        (lib.course / digest).unlink()
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    lib.commit("both files are deleted")
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), lib.settings
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert [d.name for d in (lib.course / "digests").glob("*.md")] == [Path(lib.digest_files[0]).name]
+    assert _record_pages(lib.course) == [(1, 8)]
+
+
+def test_a_rebuild_of_two_lectures_extends_the_highest_one_and_leaves_a_gap_for_the_next_review(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (7, 8)], pages=10)
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate", "regenerate", "extend"]
+    assert _blocks(lib.course / lib.digest_files[0]) == [(1, 5)]
+    assert _blocks(lib.course / lib.digest_files[1]) == [(7, 10)]
+    assert [p.suggested_ranges for p in build_plan(git_repo, lib.settings).pending] == [
+        [PageRange(6, 6)]
+    ]  # page 6 was in no lecture: it is offered again
+
+
+def _a_lecture_with_a_short_block_beside_another(git_repo: Path):
+    """Lecture 1 holds pages 1-3 and 9-10, the last block too short to be a part note, with the
+    pages between them in lecture 2: an older app's digest the new app can't store as parts."""
+    lib = build_multi_lecture_library(git_repo, [[(1, 3), (9, 10)], (4, 8)])
+    (lib.course / lib.digest_files[0]).write_text(
+        marked(1, 3) + "<!-- arbor-pages:9-10 -->\nshort\n<!-- /arbor-pages:9-10 -->\n"
+    )
+    return lib
+
+
+def test_an_extend_of_a_lecture_that_cannot_be_stored_regenerates_it_whole_beside_another(
+    git_repo: Path,
+):
+    lib = _a_lecture_with_a_short_block_beside_another(git_repo)
+    lib.grow(12)
+    lib.commit("the file grew")
+    other = (lib.course / lib.digest_files[1]).read_bytes()
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, lib.settings, selections={lib.source_rel: [PageRange(11, 12)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert sorted(_record_pages(lib.course)) == [(1, 3), (4, 8), (9, 10), (11, 12)]
+    assert _blocks(lib.course / lib.digest_files[0]) == [(1, 12)]
+    assert (lib.course / lib.digest_files[1]).read_bytes() == other
+
+
+def test_a_job_that_only_stamps_the_file_leaves_the_records_of_a_gone_lecture_for_the_next_job(
+    git_repo: Path,
+):
+    # Q180: a gone lecture's records and part files go "in the next job's commit": the next job
+    # that acts on the source. A stamp-only job moves nothing else.
+    lib = build_multi_lecture_library(git_repo, [(1, 10), (11, 14), (15, 20)])
+    _stored_as_parts(lib, 2)
+    gone = lib.digest_files[2]
+    (lib.course / gone).unlink()
+    lib.cut(10)
+    lib.commit("the third lecture's file is deleted and the file is cut")
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(git_repo, "m", prov, EventEmitter(io.StringIO()), lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0) and prov.calls == []
+    assert sorted(_record_pages(lib.course)) == [(1, 10), (11, 14), (15, 20)]
+    assert gone in lib.manifest().lectures()
+    assert (lib.course / "digests" / "parts" / Path(gone).stem).is_dir()
+
+
+def test_a_kept_lecture_is_no_longer_kept_once_the_file_regrows_to_its_pages(git_repo: Path):
+    # Q181: the file is cut to 5 pages (lecture 2, on 6-8, is kept) and then regrows to 6: it
+    # reaches the lecture, so its notes for 7-8 go as a direct cut to 6 would drop them.
+    lib = _the_file_is_cut_and_committed(git_repo, [(1, 5), (6, 8)], 5)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), lib.settings)
+    lib.grow(6)
+    lib.commit("the file regrew to six pages")
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings,
+        selections={lib.source_rel: [PageRange(6, 6)]},
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _parts_of(lib.course, lib.digest_files[1]) == [(6, 6)]
+    assert _blocks(lib.course / lib.digest_files[1]) == [(6, 6)]
+    assert _blocks(lib.course / lib.digest_files[0]) == [(1, 5)]
+
+
+def _a_lecture_whose_whole_digest_is_too_short_to_be_a_part(git_repo: Path, make_pdf):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=6)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    (course / digest_file).write_text("<!-- arbor-pages:1-6 -->\n" + _SHORT_TAIL + "\n<!-- /arbor-pages:1-6 -->\n")
+    _as_an_older_app_left_it(git_repo, course)
+    return course, digest_file
+
+
+def test_a_whole_digest_too_short_for_a_part_is_regenerated_whole_on_an_extend(
+    git_repo: Path, make_pdf
+):
+    # Q214: nothing of it can be stored, the same as blocks that don't touch.
+    course, digest_file = _a_lecture_whose_whole_digest_is_too_short_to_be_a_part(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=8)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings())
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert _blocks(course / digest_file) == [(1, 8)] and _parts_of(course) == [(1, 6), (7, 8)]
+
+
+def test_a_regenerate_of_a_whole_block_of_a_lecture_that_cannot_be_stored_is_a_patch_in_place(
+    git_repo: Path, make_pdf
+):
+    # Q222: the user re-chooses block 1-4 whole; it is rewritten where it is, block 6-6 kept.
+    course, digest_file = _a_lecture_with_a_short_block_and_a_gap_beside_it(git_repo, make_pdf)
+    make_pdf(course / "a.pdf", pages=6, text="Changed")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(
+        git_repo, "m", prov, em, _settings(), selections={"Biology/a.pdf": [PageRange(1, 4)]}
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["patch"]
+    assert _blocks(course / digest_file) == [(1, 4), (6, 6)]
+    assert "freshly regenerated" in (course / digest_file).read_text()
+
+
+def test_a_rebuild_of_a_file_whose_lectures_are_all_kept_settles_and_clears_the_flag(
+    git_repo: Path,
+):
+    # Q135: the job succeeded with nothing to do, so the flag has done its work. The pages no
+    # lecture holds are offered again by the next review, as any other pages nobody digested.
+    lib = _the_file_is_cut_and_committed(git_repo, [(11, 14), (15, 20)], 10)
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    before = _tree_bytes(lib.course / "digests")
+    prov = PromptMarkedFake(GOOD_MD)
+
+    res = run_update(git_repo, "m", prov, EventEmitter(io.StringIO()), lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0) and prov.calls == []
+    assert _tree_bytes(lib.course / "digests") == before
+    assert read_all(git_repo).get(lib.source_rel) is None
+    [pending] = build_plan(git_repo, lib.settings).pending
+    assert (pending.rebuild, pending.suggested_ranges) == (False, [PageRange(1, 10)])
+
+
+def test_a_cut_of_a_lecture_whose_digest_is_gone_drops_its_stored_parts_past_the_new_end(git_repo: Path):
+    # QA F83: a one-lecture source whose digest file is gone but whose parts are stored, cut to
+    # 10 pages, is regenerated whole to the new end (D11), and the parts past it go (D13).
+    lib = build_multi_lecture_library(git_repo, [[(1, 10), (11, 20)]])
+    _stored_as_parts(lib, 0)
+    (lib.course / lib.digest_files[0]).unlink()
+    lib.cut(10)
+    lib.commit("digest deleted, file cut to 10")
+    provider = PromptMarkedFake(OTHER_MD)
+    emitter, buf = _emitter()
+
+    result = run_update(git_repo, "m", provider, emitter, lib.settings)
+
+    assert (result.processed, result.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    digest = lib.course / lib.digest_files[0]
+    assert _blocks(digest) == [(1, 10)]
+    parts = _manifest(lib.course)["lectures"][lib.digest_files[0]]["parts"]
+    assert [(p["start"], p["end"]) for p in parts] == [(1, 10)]
+    part_dir = lib.course / "digests" / "parts" / Path(lib.digest_files[0]).stem
+    assert sorted(p.name for p in part_dir.iterdir()) == ["p1-10.md"]
+    assert [(r["start_page"], r["end_page"]) for r in _manifest(lib.course)["records"]] == [(1, 10)]
+    assert [e["count"] for e in _event(buf, "parts_dropped")] == [1]
+
+
+def test_a_rebuild_that_removes_a_gone_lecture_says_how_many_parts_it_discards(git_repo: Path):
+    # QA F85: a rebuild discards the stored parts of a lecture whose digest file is gone, and
+    # `parts_dropped` says so (I3, Q36); outside a rebuild the removal shows nothing.
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8)])
+    _stored_as_parts(lib, 1)
+    for digest_file in lib.digest_files:
+        (lib.course / digest_file).unlink()
+    lib.commit("both digests deleted")
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    emitter, buf = _emitter()
+
+    result = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), emitter, lib.settings)
+
+    assert (result.processed, result.failed) == (1, 0)
+    dropped = _event(buf, "parts_dropped")
+    assert [(e["digest_file"], e["count"]) for e in dropped] == [(lib.digest_files[1], 1)]
+    assert lib.digest_files[1] not in (_manifest(lib.course).get("lectures") or {})
+
+
+# ---- P6 council round 1, fix 1: a gone lecture's pages, a settled rebuild, a digest that isn't text ----
+
+
+def test_a_rebuild_whose_lectures_on_disk_are_all_kept_removes_a_gone_lecture_and_offers_its_pages_again(
+    git_repo: Path,
+):
+    # C91 (Q161, Q173, Q198): lectures on 1-5, 6-8 and 9-10, the first one's digest deleted, the file
+    # cut to 5 pages and flagged `rebuild`. The two lectures on disk are left with no page, so they
+    # are kept and nothing is digested; the job still removes the gone one with its records,
+    # entry and part files in its commit, and the pages it held are held by no lecture.
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8), (9, 10)])
+    _stored_as_parts(lib, 0)
+    gone = lib.digest_files[0]
+    (lib.course / gone).unlink()
+    lib.cut(5)
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    lib.commit("the first digest is deleted, the file is cut and flagged")
+    kept = {f: (lib.course / f).read_bytes() for f in lib.digest_files[1:]}
+    prov = PromptMarkedFake(GOOD_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0) and prov.calls == []
+    assert res.commit is not None and _git_out(git_repo, "status", "--porcelain") == ""
+    assert sorted(_record_pages(lib.course)) == [(6, 8), (9, 10)]
+    assert gone not in (_manifest(lib.course).get("lectures") or {})
+    assert not (lib.course / "digests" / "parts" / Path(gone).stem).exists()
+    assert {f: (lib.course / f).read_bytes() for f in lib.digest_files[1:]} == kept
+    assert read_all(git_repo).get(lib.source_rel) is None  # the flag is cleared
+    assert [(e["digest_file"], e["count"]) for e in _event(buf, "parts_dropped")] == [(gone, 1)]
+    [pending] = build_plan(git_repo, lib.settings).pending
+    assert (pending.rebuild, pending.suggested_ranges) == (False, [PageRange(1, 5)])
+
+    # The next job takes those pages as a new lecture, since every lecture of the source is kept.
+    em, buf = _emitter()
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["create"]
+    assert build_plan(git_repo, lib.settings).pending == []
+
+
+def test_removing_a_gone_lecture_leaves_its_pages_no_digested_pages_for_a_later_cut(
+    git_repo: Path,
+):
+    # C93 (Q161, Q198): lectures on 1-4 and 5-7, the first one's digest deleted, page 6 edited. The
+    # job patches the lecture on disk and removes the gone one; the pages it held are then held by
+    # no lecture, so they are offered again and a file cut to them reads `different`, not
+    # `contains_old` (it would then fail every job: nothing of the lecture on disk is in it).
+    lib = build_multi_lecture_library(git_repo, [(1, 4), (5, 7)])
+    (lib.course / lib.digest_files[0]).unlink()
+    lib.edit(6)
+    lib.commit("the first digest is deleted and page 6 edited")
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), lib.settings
+    )
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert sorted(_record_pages(lib.course)) == [(5, 7)]
+    [pending] = build_plan(git_repo, lib.settings).pending
+    assert pending.suggested_ranges == [PageRange(1, 4)]  # held by no lecture now
+
+    lib.cut(4)
+    lib.commit("the file is cut to the removed lecture's pages")
+
+    [pending] = build_plan(git_repo, lib.settings).pending
+    assert pending.content_status == "different"
+
+
+def _a_digest_saved_as_windows_1252(lib) -> None:
+    digest = lib.course / lib.digest_files[0]
+    digest.write_bytes(digest.read_bytes() + "\n## Notes\ncafé “smart quotes”\n".encode("cp1252"))
+
+
+def test_a_digest_that_is_not_utf8_fails_the_source_naming_the_file_and_changes_nothing(
+    git_repo: Path,
+):
+    # C94: the codec error doesn't say which file it is; and the lecture is never read as gone or
+    # without markers, which would rewrite or remove it.
+    lib = build_multi_lecture_library(git_repo, [(1, 5)])
+    _a_digest_saved_as_windows_1252(lib)
+    lib.grow(8)
+    lib.commit("a hand edit saved as Windows-1252, and the file grew")
+    before = _tree_bytes(lib.course)
+    head = _git_out(git_repo, "rev-parse", "HEAD")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (0, 1) and prov.calls == []
+    [failed] = _event(buf, "source_failed")
+    assert lib.digest_files[0] in failed["message"] and "UTF-8" in failed["message"]
+    assert _tree_bytes(lib.course) == before
+    assert _git_out(git_repo, "rev-parse", "HEAD") == head
+
+
+def _a_lecture_whose_digest_was_hand_edited_into_blocks_that_cannot_be_parts(git_repo: Path):
+    """Lecture 1-4 and 6-6 with part notes stored; then its digest is edited so the second block is
+    too short to be a part beside a gap: the entry is stale and nothing can be stored from it."""
+    lib = build_multi_lecture_library(git_repo, [[(1, 4), (6, 6)]], pages=6)
+    _stored_as_parts(lib, 0)
+    digest = lib.course / lib.digest_files[0]
+    digest.write_text(marked(1, 4) + "<!-- arbor-pages:6-6 -->\nshort\n<!-- /arbor-pages:6-6 -->\n")
+    return lib
+
+
+def test_a_digest_that_still_cannot_be_stored_after_a_patch_reseeds_nothing_and_removes_its_old_parts(
+    git_repo: Path,
+):
+    # C95 (I3, Q178): the patch of block 1-4 rewrites the digest in place; block 6-6 is still too
+    # short to be a part beside a gap, so nothing can be stored. The old parts are thrown away
+    # on a changed digest: `parts_reseeded` says so and their files go in the job's commit.
+    lib = _a_lecture_whose_digest_was_hand_edited_into_blocks_that_cannot_be_parts(git_repo)
+    lib.edit(2)
+    lib.commit("the digest is hand edited and page 2 edited")
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["patch"]
+    assert [e["digest_file"] for e in _event(buf, "parts_reseeded")] == [lib.digest_files[0]]
+    assert _event(buf, "parts_dropped") == []
+    assert not (lib.course / "digests" / "parts" / Path(lib.digest_files[0]).stem).exists()
+    assert lib.digest_files[0] not in (_manifest(lib.course).get("lectures") or {})
+    assert _git_out(git_repo, "status", "--porcelain") == ""
+
+
+def test_a_patched_digest_that_can_be_stored_again_replaces_its_stale_parts_and_says_so(
+    git_repo: Path,
+):
+    # The other outcome of the same loop: the patch fixes the short block, so the digest is stored
+    # as parts again and the old ones, stale on the changed digest, are thrown away (I3).
+    lib = _a_lecture_whose_digest_was_hand_edited_into_blocks_that_cannot_be_parts(git_repo)
+    lib.edit(6)
+    lib.commit("the digest is hand edited and page 6 edited")
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["patch"]
+    assert [e["digest_file"] for e in _event(buf, "parts_reseeded")] == [lib.digest_files[0]]
+    assert _parts_of(lib.course, lib.digest_files[0]) == [(1, 4), (6, 6)]
+    assert _git_out(git_repo, "status", "--porcelain") == ""
+
+
+def test_a_lecture_with_no_stored_parts_that_still_cannot_be_stored_after_a_patch_emits_no_reseed(
+    git_repo: Path,
+):
+    # Q178: nothing is thrown away on a first seed, so the failed store says nothing but its warning.
+    lib = build_multi_lecture_library(git_repo, [[(1, 4), (6, 6)]], pages=6)
+    digest = lib.course / lib.digest_files[0]
+    digest.write_text(marked(1, 4) + "<!-- arbor-pages:6-6 -->\nshort\n<!-- /arbor-pages:6-6 -->\n")
+    lib.edit(2)
+    lib.commit("an older app's lecture with a short block, and page 2 edited")
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _event(buf, "parts_reseeded") == [] and _event(buf, "parts_dropped") == []
+    [warning] = _event(buf, "warning")
+    assert warning["message"].startswith(f"{lib.digest_files[0]}: its part notes were dropped (")
+    assert not (lib.course / "digests" / "parts").exists()
+    assert _manifest(lib.course).get("lectures") is None
+
+
+# ---- P6 council round 2: C97 to C101 ----
+
+
+_NO_MARKERS = re.compile(r"<!-- /?arbor-pages:[^>]*-->\n")
+
+
+def _strip_the_markers(path: Path) -> None:
+    """A hand edit that dropped every `arbor-pages` marker and kept the notes."""
+    path.write_text(_NO_MARKERS.sub("", path.read_text()))
+
+
+@pytest.mark.parametrize("text", ["# My notes\nshort\n", ""], ids=["short", "empty"])
+def test_a_markerless_digest_too_short_for_a_part_is_regenerated_whole_when_the_file_grows(
+    git_repo: Path, text: str
+):
+    # C97: nothing can be stored from it, so the job didn't fail before its first provider call.
+    lib = build_multi_lecture_library(git_repo, [(1, 10)])
+    digest = lib.course / lib.digest_files[0]
+    digest.write_text(text)
+    lib.grow(12)
+    lib.commit("hand edited to no markers, and the file grew")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert _blocks(digest) == [(1, 12)]  # at the recorded path, one block over every page
+    assert _parts_of(lib.course, lib.digest_files[0]) == [(1, 10), (11, 12)]
+    assert _record_pages(lib.course) == [(1, 10), (11, 12)]
+    assert (_event(buf, "parts_reseeded"), _event(buf, "parts_dropped")) == ([], [])
+    assert _status(git_repo) == []
+
+
+def test_a_markerless_digest_too_short_for_a_part_beside_another_lecture_is_regenerated_whole(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 10)])
+    first, second = lib.digest_files
+    (lib.course / second).write_text("# My notes\nshort\n")
+    lib.grow(12)
+    lib.commit("the second lecture hand edited to no markers, and the file grew")
+    first_before = (lib.course / first).read_bytes()
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert _blocks(lib.course / second) == [(6, 12)]
+    assert _parts_of(lib.course, second) == [(6, 10), (11, 12)]
+    assert (lib.course / first).read_bytes() == first_before  # the first lecture is not opened
+    assert not (lib.course / "digests" / "parts" / Path(first).stem).exists()
+    assert sorted(_record_pages(lib.course)) == [(1, 5), (6, 10), (11, 12)]
+    assert _status(git_repo) == []
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["first seed", "stale entry"])
+def test_a_markerless_digest_says_parts_reseeded_only_when_it_threw_stored_parts_away(
+    git_repo: Path, stored: bool
+):
+    # C98 and Q178: a hand edit that stripped the markers is stored again on a digest_sha mismatch.
+    lib = build_multi_lecture_library(git_repo, [[(1, 5), (6, 10)]])
+    if stored:
+        _stored_as_parts(lib, 0)
+    _strip_the_markers(lib.course / lib.digest_files[0])
+    lib.grow(12)
+    lib.commit("the markers were stripped by hand, and the file grew")
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["extend"]
+    assert [e["digest_file"] for e in _event(buf, "parts_reseeded")] == (
+        [lib.digest_files[0]] if stored else []
+    )
+    assert _event(buf, "parts_dropped") == []
+    assert _parts_of(lib.course, lib.digest_files[0]) == [(1, 10), (11, 12)]
+
+
+def test_a_markerless_lecture_with_a_gap_between_its_runs_never_holds_the_pages_between_them(
+    git_repo: Path,
+):
+    # C100: stored as one part over 1-10 it would hold pages 4-7, and a cut through it would read them.
+    lib = build_multi_lecture_library(git_repo, [[(1, 3), (8, 10)]])
+    first = lib.digest_files[0]
+    _strip_the_markers(lib.course / first)
+    lib.grow(12)
+    lib.commit("the markers were stripped by hand, and the file grew")
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["regenerate"]
+    assert _parts_of(lib.course, first) == [(1, 3), (8, 10), (11, 12)]
+    assert sorted(_record_pages(lib.course)) == [(1, 3), (8, 10), (11, 12)]
+    fingerprints = lib.manifest().get_source(lib.source_rel).page_fingerprints
+    assert [bool(fp) for fp in fingerprints] == [True] * 3 + [False] * 4 + [True] * 5
+    assert _status(git_repo) == []
+
+    lib.cut(6)
+    lib.commit("cut to 6 pages")
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["drop"] and prov.calls == []  # no page of 4-6 is read
+    assert _parts_of(lib.course, first) == [(1, 3)]
+    fingerprints = lib.manifest().get_source(lib.source_rel).page_fingerprints
+    assert [bool(fp) for fp in fingerprints] == [True] * 3 + [False] * 3  # and none is marked digested
+
+
+class _KilledOnCall(PromptMarkedFake):
+    """A provider whose `n`th call is the job dying."""
+
+    def __init__(self, markdown: str, n: int):
+        super().__init__(markdown)
+        self.n = n
+
+    def run(self, request):
+        if len(self.calls) + 1 == self.n:
+            self.calls.append(request)
+            raise _Killed()
+        return super().run(request)
+
+
+def test_a_kill_between_two_lectures_of_a_cut_is_repaired_by_the_next_job(git_repo: Path):
+    # C99: the first lecture's digest was cut on disk, the manifest never saved.
+    lib = build_multi_lecture_library(
+        git_repo, [[(1, 2), (3, 4), (15, 16)], [(5, 6), (7, 8), (17, 18)]]
+    )
+    first, second = lib.digest_files
+    _stored_as_parts(lib, 0)
+    _stored_as_parts(lib, 1)
+    lib.cut(12)
+    lib.commit("the file is cut")
+    with pytest.raises(_Killed):  # the second provider call is the second lecture's synthesis
+        run_update(git_repo, "m", _KilledOnCall(OTHER_MD, 2), EventEmitter(io.StringIO()), lib.settings)
+    assert _blocks(lib.course / first) == [(1, 4)]
+    assert (lib.course / "digests" / "parts" / Path(first).stem / "p15-16.md").is_file()
+
+    em, buf = _emitter()
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert [(r["start_page"], r["end_page"]) for r in lib.records() if r["digest_file"] == first] == [
+        (1, 2), (3, 4),
+    ]
+    assert _parts_of(lib.course, first) == [(1, 4)]  # stored again from its cut digest
+    assert _lectures(lib.course)[first]["digest_sha"] == hash_file(lib.course / first)
+    assert [e["digest_file"] for e in _event(buf, "parts_reseeded")] == [first]
+    assert _parts_of(lib.course, second) == [(5, 6), (7, 8)]
+    assert _part_files(lib.course, first) == ["p1-4.md"]
+    assert _status(git_repo) == []
+    # What the cut left is only the pages no lecture holds (9-12), offered as an ordinary row.
+    [pending] = build_plan(git_repo, lib.settings).pending
+    assert pending.suggested_ranges == [PageRange(9, 12)]
+
+
+def test_a_kill_after_the_one_lecture_with_a_page_left_was_cut_is_repaired_with_nothing_else_to_do(
+    git_repo: Path, monkeypatch
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 7)])
+    first, second = lib.digest_files
+    _stored_as_parts(lib, 0)
+    _stored_as_parts(lib, 1)
+    lib.cut(1)
+    lib.commit("the file is cut to one page")
+    real_commit = StagedParts.commit
+
+    def killed_after_the_commit(self, *args, **kwargs):
+        real_commit(self, *args, **kwargs)
+        raise _Killed()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StagedParts, "commit", killed_after_the_commit)
+        with pytest.raises(_Killed):
+            run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), lib.settings)
+    second_before = _tree_bytes(lib.course / "digests" / "parts" / Path(second).stem)
+
+    em, buf = _emitter()
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == []  # no action: the repair is the job
+    assert [(r["start_page"], r["end_page"]) for r in lib.records() if r["digest_file"] == first] == [(1, 1)]
+    assert _parts_of(lib.course, first) == [(1, 1)]
+    assert [e["digest_file"] for e in _event(buf, "parts_reseeded")] == [first]
+    # The lecture with no page left is kept: its records, parts and digest are as they were.
+    assert [(r["start_page"], r["end_page"]) for r in lib.records() if r["digest_file"] == second] == [(6, 7)]
+    assert _tree_bytes(lib.course / "digests" / "parts" / Path(second).stem) == second_before
+    assert _status(git_repo) == []
+
+
+# ---- P6 council round 3: C102, C103 ----
+
+
+def test_a_kill_between_two_lectures_of_a_cut_with_no_part_notes_is_repaired_by_the_next_job(
+    git_repo: Path,
+):
+    # C102: a library from before part notes has no `lectures` entry, so what the dead job seeded
+    # and committed was never saved; the repair is the same, and a first seed says nothing (Q178).
+    lib = build_multi_lecture_library(
+        git_repo, [[(1, 2), (3, 4), (15, 16)], [(5, 6), (7, 8), (17, 18)]]
+    )
+    first, second = lib.digest_files
+    lib.cut(12)
+    lib.commit("the file is cut")
+    with pytest.raises(_Killed):  # the second provider call is the second lecture's synthesis
+        run_update(git_repo, "m", _KilledOnCall(OTHER_MD, 2), EventEmitter(io.StringIO()), lib.settings)
+    assert _blocks(lib.course / first) == [(1, 4)]
+    assert _lectures(lib.course) == {}
+    assert _status(git_repo) != []
+
+    em, buf = _emitter()
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert [(r["start_page"], r["end_page"]) for r in lib.records() if r["digest_file"] == first] == [
+        (1, 2), (3, 4),
+    ]
+    assert _parts_of(lib.course, first) == [(1, 4)]  # stored from its cut digest
+    assert _lectures(lib.course)[first]["digest_sha"] == hash_file(lib.course / first)
+    assert _part_files(lib.course, first) == ["p1-4.md"]
+    assert _parts_of(lib.course, second) == [(5, 6), (7, 8)]
+    assert _event(buf, "parts_reseeded") == []  # a first seed says nothing (Q178)
+    assert [e["digest_file"] for e in _event(buf, "parts_dropped")] == [second]  # its cut's drop
+    assert _status(git_repo) == []
+    # No two lectures claim a page: what the cut left is only 9-12, no lecture's.
+    [pending] = build_plan(git_repo, lib.settings).pending
+    assert pending.suggested_ranges == [PageRange(9, 12)]
+
+
+def test_a_kill_after_the_only_lecture_of_a_cut_was_written_with_no_part_notes_is_repaired(
+    git_repo: Path, monkeypatch
+):
+    # C102, one lecture: its cut digest and parts were committed, the manifest never saved.
+    lib = build_multi_lecture_library(git_repo, [[(1, 5), (6, 10)]])
+    (first,) = lib.digest_files
+    lib.cut(7)
+    lib.commit("the file is cut")
+    real_commit = StagedParts.commit
+
+    def killed_after_the_commit(self, *args, **kwargs):
+        real_commit(self, *args, **kwargs)
+        raise _Killed()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StagedParts, "commit", killed_after_the_commit)
+        with pytest.raises(_Killed):
+            run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), lib.settings)
+    assert _blocks(lib.course / first) == [(1, 7)]  # the synthesis joined the cut parts
+    assert _lectures(lib.course) == {} and (6, 10) in _record_pages(lib.course)
+
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == [] and prov.calls == []  # the repair is the job
+    assert _record_pages(lib.course) == [(1, 5), (6, 7)]
+    assert _parts_of(lib.course, first) == [(1, 7)]  # stored from its cut digest
+    assert _lectures(lib.course)[first]["digest_sha"] == hash_file(lib.course / first)
+    assert (_event(buf, "parts_reseeded"), _event(buf, "parts_dropped")) == ([], [])
+    assert _status(git_repo) == []
+    assert build_plan(git_repo, lib.settings).pending == []
+
+
+def test_a_lecture_with_no_part_notes_that_is_kept_keeps_its_records_beside_a_repaired_one(
+    git_repo: Path,
+):
+    # C102 and D6: only a lecture with a page left is repaired; one with none stays as it is.
+    lib = build_multi_lecture_library(git_repo, [[(1, 5), (6, 12)], (13, 14)])
+    first, second = lib.digest_files
+    (lib.course / first).write_text(marked(1, 5) + marked(6, 8))  # cut by a job that died
+    lib.cut(8)
+    lib.commit("the first lecture was cut, the second is past the end")
+    second_before = (lib.course / second).read_bytes()
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert sorted(_record_pages(lib.course)) == [(1, 5), (6, 8), (13, 14)]
+    assert _parts_of(lib.course, first) == [(1, 5), (6, 8)]
+    assert second not in _lectures(lib.course)  # not stored: it is kept as it is
+    assert (lib.course / second).read_bytes() == second_before
+    assert _event(buf, "parts_reseeded") == []
+    assert _status(git_repo) == []
+
+
+def test_a_markerless_lecture_is_left_alone_when_the_edit_is_a_page_another_lecture_holds_in_its_gap(
+    git_repo: Path,
+):
+    # C103: A holds 1-5 and 11-15 with no markers, B holds 6-10; only B's page 7 is edited.
+    lib = build_multi_lecture_library(git_repo, [[(1, 5), (11, 15)], (6, 10)])
+    first, second = lib.digest_files
+    _strip_the_markers(lib.course / first)
+    lib.edit(7)
+    lib.commit("page 7 was edited")
+    first_before = (lib.course / first).read_bytes()
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, lib.settings)
+
+    assert (res.processed, res.failed) == (1, 0)
+    assert _generate_actions(buf) == ["patch"]
+    assert (lib.course / first).read_bytes() == first_before  # not re-digested
+    assert [(r["start_page"], r["end_page"]) for r in lib.records() if r["digest_file"] == first] == [
+        (1, 5), (11, 15),
+    ]  # page 7 is not added to it
+    assert first not in _lectures(lib.course)  # it was never opened, so nothing was stored
+    assert _status(git_repo) == []
+
+
+@pytest.mark.parametrize("deleted_by_the_dead_job", [False, True], ids=["file left", "file deleted"])
+def test_a_kill_after_a_rebuild_was_saved_with_delete_after_digest_is_finished_by_the_next_job(
+    git_repo: Path, monkeypatch, deleted_by_the_dead_job: bool
+):
+    # C101: the owed deletion is the whole job; nothing is rebuilt a second time.
+    lib = build_multi_lecture_library(git_repo, [(1, 5)])
+    _stored_as_parts(lib, 0)
+    settings = dataclasses.replace(lib.settings, delete_sources_after_digest=True)
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    real_save = CourseManifest.save
+    saves = []
+
+    def killed_after_the_first_save(self, *args, **kwargs):
+        real_save(self, *args, **kwargs)
+        saves.append(1)
+        if len(saves) == 1:
+            raise _Killed()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CourseManifest, "save", killed_after_the_first_save)
+        with pytest.raises(_Killed):
+            run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), settings)
+    assert lib.source.is_file() and read_all(git_repo)[lib.source_rel].rebuild is True
+    if deleted_by_the_dead_job:
+        lib.source.unlink()
+    prov = PromptMarkedFake(OTHER_MD)
+    em, buf = _emitter()
+
+    res = run_update(git_repo, "m", prov, em, settings)
+
+    assert res.failed == 0 and _event(buf, "source_failed") == []
+    assert not lib.source.exists() and read_all(git_repo).get(lib.source_rel) is None
+    assert _generate_actions(buf) == [] and prov.calls == []
+    assert _status(git_repo) == []

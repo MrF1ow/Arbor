@@ -19,6 +19,8 @@ from arbor_worker.part_notes import (
     build_digest,
     part_folder,
     read_parts,
+    seed_blocks,
+    seed_kind,
     validate_part,
 )
 from arbor_worker.provider.base import Model, ProviderRequest, ProviderResult
@@ -543,6 +545,43 @@ def test_seed_from_digest_refuses_a_digest_with_no_markers_and_no_record(tmp_pat
     _digest_file(tmp_path, _body("legacy"))
     with pytest.raises(PartError):
         StagedParts(tmp_path, DIGEST, CourseManifest.load(tmp_path)).seed_from_digest()
+
+
+def test_seed_from_digest_wraps_a_digest_with_no_markers_over_records_that_touch(tmp_path: Path):
+    _record_only(tmp_path, start=1, end=5)
+    _record_only(tmp_path, start=6, end=10)
+    _digest_file(tmp_path, _body("legacy"))
+
+    seeded = StagedParts(tmp_path, DIGEST, CourseManifest.load(tmp_path)).seed_from_digest()
+
+    assert (seeded.start, seeded.end) == (1, 10)
+
+
+def test_seed_from_digest_refuses_a_digest_with_no_markers_whose_records_leave_a_gap(tmp_path: Path):
+    # One part over 1-10 would claim pages 4-7, which nobody digested (RFC D11, C100).
+    _record_only(tmp_path, start=1, end=3)
+    _record_only(tmp_path, start=8, end=10)
+    _digest_file(tmp_path, _body("legacy"))
+    staged = StagedParts(tmp_path, DIGEST, CourseManifest.load(tmp_path))
+
+    with pytest.raises(PartError, match="4-7"):
+        staged.seed_from_digest()
+
+    assert staged.parts() == []
+
+
+@pytest.mark.parametrize("text", ["", "# My notes\nshort\n"], ids=["empty", "short"])
+def test_seed_from_digest_refuses_a_digest_with_no_markers_too_short_for_a_part(
+    tmp_path: Path, text: str
+):
+    _record_only(tmp_path, start=1, end=10)
+    _digest_file(tmp_path, text)
+    staged = StagedParts(tmp_path, DIGEST, CourseManifest.load(tmp_path))
+
+    with pytest.raises(PartError, match="1-10"):
+        staged.seed_from_digest()
+
+    assert staged.parts() == []
 
 
 def test_seed_from_digest_does_nothing_when_the_lecture_already_has_parts(tmp_path: Path):
@@ -1622,3 +1661,84 @@ def test_seeding_from_a_digest_that_is_not_text_is_a_part_error(tmp_path: Path):
     staged = StagedParts(tmp_path, DIGEST, CourseManifest.load(tmp_path))
     with pytest.raises(PartError, match="not text"):
         staged.seed_from_digest()
+
+
+# --- seed_blocks: what seeding stores, read before a job has opened the lecture --------------
+
+
+def test_seed_blocks_of_a_one_block_digest_is_the_digest_whole():
+    markdown = "A note above it.\n\n" + _marked(1, 10, "old")
+    assert seed_blocks(markdown) == [(PageRange(1, 10), markdown)]
+
+
+def test_seed_blocks_of_a_digest_of_several_blocks_is_one_part_per_block_in_page_order():
+    markdown = _marked(8, 10, "b") + _marked(1, 3, "a")
+    blocks = seed_blocks(markdown)
+    assert [pages for pages, _ in blocks] == [PageRange(1, 3), PageRange(8, 10)]
+    for pages, block in blocks:
+        validate_part(block, pages.start, pages.end, "digest")
+
+
+def test_seed_blocks_is_none_when_the_markers_are_no_use():
+    assert seed_blocks(_body("no markers")) is None
+    assert seed_blocks("<!-- arbor-pages:1-3 -->\n" + _body("never closed")) is None
+
+
+_SHORT_4_5 = "<!-- arbor-pages:4-5 -->\nshort\n<!-- /arbor-pages:4-5 -->\n"
+
+
+def test_seed_blocks_of_touching_blocks_one_too_short_is_the_whole_digest_as_one_part():
+    markdown = "# Hand title\n\nA hand note.\n\n" + _marked(1, 3, "a") + _SHORT_4_5
+
+    [(pages, block)] = seed_blocks(markdown)
+
+    # The short block can't be a part of its own: the digest as it is, title, note and both
+    # blocks, is one part over the pages the blocks cover together. A patch then owns one block.
+    assert pages == PageRange(1, 5)
+    assert block == markdown
+    validate_part(block, 1, 5, "chunk")
+    assert seed_kind(block) == "chunk"
+    assert [(s.page_range.start, s.page_range.end) for s in parse_page_markers(block).spans] == [(1, 3), (4, 5)]
+
+
+def test_seed_kind_is_digest_for_one_block_and_chunk_for_several():
+    assert seed_kind(_marked(1, 3, "a")) == "digest"
+    assert seed_kind(_marked(1, 3, "a") + _marked(4, 5, "b")) == "chunk"
+
+
+def test_seed_blocks_refuses_a_block_too_short_to_be_a_part_note_when_a_gap_lies_beside_it():
+    # Joining 1-3 and 6-7 would claim pages 4-5, which nobody digested.
+    with pytest.raises(PartError):
+        seed_blocks(_marked(1, 3, "a") + "<!-- arbor-pages:6-7 -->\nshort\n<!-- /arbor-pages:6-7 -->\n")
+
+
+def test_seed_blocks_refuses_a_digest_that_is_too_short_even_as_one_block():
+    with pytest.raises(PartError):
+        seed_blocks(
+            "<!-- arbor-pages:1-3 -->\nshort\n<!-- /arbor-pages:1-3 -->\n"
+            "<!-- arbor-pages:4-5 -->\nalso short\n<!-- /arbor-pages:4-5 -->\n"
+        )
+
+
+def test_seed_blocks_is_what_seed_from_digest_stores(tmp_path: Path):
+    markdown = _marked(1, 3, "a") + _marked(8, 10, "b")
+    _record_only(tmp_path, start=1, end=10)
+    _digest_file(tmp_path, markdown)
+    staged = StagedParts(tmp_path, DIGEST, CourseManifest.load(tmp_path))
+    staged.seed_from_digest()
+    assert [(p.start, p.end, p.markdown) for p in staged.parts()] == [
+        (pages.start, pages.end, block) for pages, block in seed_blocks(markdown)
+    ]
+
+
+def test_seed_from_digest_stores_touching_blocks_one_too_short_as_one_part(tmp_path: Path):
+    markdown = _marked(1, 3, "a") + _SHORT_4_5
+    _record_only(tmp_path, start=1, end=5)
+    _digest_file(tmp_path, markdown)
+    staged = StagedParts(tmp_path, DIGEST, CourseManifest.load(tmp_path))
+
+    staged.seed_from_digest()
+
+    [part] = staged.parts()
+    assert (part.start, part.end, part.kind) == (1, 5, "chunk")
+    assert part.markdown == markdown  # both blocks, as the digest holds them

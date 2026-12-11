@@ -7,17 +7,23 @@ import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from arbor_worker.alignment import AlignmentStatus, PageRange, align_fingerprints
-from arbor_worker.course_manifest import CourseManifest
+from arbor_worker.alignment import AlignmentResult, AlignmentStatus, PageRange, align_fingerprints
+from arbor_worker.course_manifest import CourseManifest, SourceFingerprintState
 from arbor_worker.courses import IGNORED_DIR_NAMES, discover_sources
 from arbor_worker.digest_update import merge_ranges
 from arbor_worker.errors import PlanError
 from arbor_worker.gitstate import git_command
 from arbor_worker.hashing import hash_file
-from arbor_worker.page_fingerprints import fingerprint_source
+from arbor_worker.import_check import MIN_LENGTH_RATIO, ContentCheck, check_content
+from arbor_worker.page_fingerprints import (
+    PageFingerprintResult,
+    fingerprint_source,
+    uninformative_fingerprints,
+)
 from arbor_worker.part_notes import PARTS_ROOT, PartError, part_file
 from arbor_worker.probe import count_pages
 from arbor_worker.settings import WorkerSettings
+from arbor_worker.source_flags import SourceFlags, read_all
 
 
 @dataclass(frozen=True)
@@ -32,6 +38,17 @@ class PendingSource:
     # Pages already digested from this exact file (same hash): a queued job whose
     # selection lies wholly inside them skips it (plan Q22). Not in plan_to_dict.
     digested_pages: frozenset[int] = frozenset()
+    # How the file compares with what was digested (RFC I3, D8, D9): `same`, `contains_old` or
+    # `different`; None when there is nothing to compare (a new source, or a manifest from
+    # before page fingerprints).
+    content_status: str | None = None
+    # The old pages are all there but an insert or delete moved them: the whole file is digested
+    # again into the same lecture (D12).
+    shifted: bool = False
+    # Flags kept on this machine (source_flags.py): `rebuild` digests the whole file again;
+    # `replace_pending` holds the source back until the user finishes a Replace.
+    rebuild: bool = False
+    replace_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -56,6 +73,17 @@ class SelectedSource:
     source_type: str
     page_count: int
     ranges: list[PageRange]
+    shifted: bool = False
+    rebuild: bool = False
+    replace_pending: bool = False
+
+
+@dataclass(frozen=True)
+class _Assessment:
+    ranges: list[PageRange]
+    alignment: AlignmentStatus
+    content_status: str | None = None
+    shifted: bool = False
 
 
 def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
@@ -68,6 +96,7 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
     manifests: dict[str, CourseManifest] = {}
     pending: list[PendingSource] = []
     current: list[str] = []
+    flags = read_all(root)
 
     for src in sources:
         course_rel = str(src.course_dir)
@@ -79,13 +108,16 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
         rel = str(src.path)
         abs_path = root / src.path
         source_hash = hash_file(abs_path)
-        if manifest.is_current(rel, source_hash):
+        source_flags = flags.get(rel, SourceFlags())
+        # A source flagged `rebuild` is listed whatever its hash says: its whole file is digested
+        # again (I1).
+        if manifest.is_current(rel, source_hash) and not source_flags.rebuild:
             current.append(rel)
             continue
 
         page_count = count_pages(abs_path, src.source_type)
         previous = manifest.latest_for(rel)
-        suggested_ranges, alignment_status = _suggest_ranges(
+        assessed = _suggest_ranges(
             manifest,
             rel,
             abs_path,
@@ -94,6 +126,11 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
             settings,
             source_hash,
         )
+        ranges = assessed.ranges
+        digested_pages = _digested_pages(manifest, rel, source_hash, page_count)
+        if source_flags.rebuild and page_count >= 1:
+            ranges = [PageRange(1, page_count)]
+            digested_pages = frozenset()  # a queued job must not skip it as already digested
 
         pending.append(
             PendingSource(
@@ -101,10 +138,14 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
                 course=course_rel,
                 source_type=src.source_type,
                 page_count=page_count,
-                suggested_ranges=suggested_ranges,
-                alignment_status=alignment_status,
+                suggested_ranges=ranges,
+                alignment_status=assessed.alignment,
                 previously_digested=previous is not None,
-                digested_pages=_digested_pages(manifest, rel, source_hash, page_count),
+                digested_pages=digested_pages,
+                content_status=assessed.content_status,
+                shifted=assessed.shifted,
+                rebuild=source_flags.rebuild,
+                replace_pending=source_flags.replace_pending,
             )
         )
 
@@ -362,7 +403,8 @@ def plan_to_dict(plan: UpdatePlan) -> dict:
     Each pending item includes ``suggested_ranges`` as ``[start, end]`` pairs
     (1-based, inclusive) and ``alignment_status`` (``clean_append``,
     ``changed``, ``ambiguous``, or ``identical``). Empty ``suggested_ranges``
-    with ``changed`` is truncation/delete-only — not a full-file ingest hint.
+    with ``changed`` is truncation/delete-only — not a full-file ingest hint; with
+    ``identical`` it is a re-saved file whose pages all match (nothing to digest).
     Blank/empty selection ranges still mean ingest-all except for that case.
     ``synthesis_pending`` names the courses with work and no file to review: a notebook a
     cancel left unbuilt, or a commit a killed job left owed (those are only committed, with no
@@ -380,6 +422,10 @@ def plan_to_dict(plan: UpdatePlan) -> dict:
                 "suggested_ranges": [[r.start, r.end] for r in p.suggested_ranges],
                 "alignment_status": p.alignment_status,
                 "previously_digested": p.previously_digested,
+                "content_status": p.content_status,
+                "shifted": p.shifted,
+                "rebuild": p.rebuild,
+                "replace_pending": p.replace_pending,
             }
             for p in plan.pending
         ]
@@ -466,6 +512,9 @@ def apply_selections(
                 source_type=p.source_type,
                 page_count=p.page_count,
                 ranges=ranges,
+                shifted=p.shifted,
+                rebuild=p.rebuild,
+                replace_pending=p.replace_pending,
             )
         )
     return out
@@ -479,41 +528,195 @@ def _suggest_ranges(
     previous: dict | None,
     settings: WorkerSettings,
     source_hash: str,
-) -> tuple[list[PageRange], AlignmentStatus]:
+) -> _Assessment:
     stored = manifest.get_source(rel)
     if stored is not None and stored.page_fingerprints:
         if stored.source_hash == source_hash:
             uncovered = _uncovered_ranges(stored.page_fingerprints, page_count)
             if uncovered:
-                return uncovered, "changed"
+                return _Assessment(uncovered, "changed", "same")
         current = fingerprint_source(abs_path, settings)
-        result = align_fingerprints(stored.page_fingerprints, current.fingerprints)
-        return result.suggested_ranges, result.status
+        result = _align_digested(stored.page_fingerprints, current.fingerprints)
+        # The content check runs for each source whose hash differs (D8): an insert or a delete
+        # that moved the digested pages makes the digest a whole-file rebuild (D12). It reads the
+        # digested pages of the lectures whose digest file is on disk (`_only_live_pages`).
+        counted = _only_live_pages(stored, _live_pages(manifest, rel))
+        check = _checked_content(
+            counted,
+            check_content(counted, source_hash, lambda: current, lambda: page_count),
+            current,
+        )
+        ranges = result.suggested_ranges
+        if check.shifted and page_count >= 1:
+            ranges = [PageRange(1, page_count)]
+        return _Assessment(ranges, result.status, check.status, check.shifted)
 
+    # A `sources` entry with nothing fingerprinted has nothing to compare, so the file is
+    # `different`; only a source with no entry at all has no status (I3, Q131).
+    status = None
+    if stored is not None:
+        nothing = PageFingerprintResult(stored.fingerprint_kind, [])
+        status = check_content(stored, source_hash, lambda: nothing, lambda: page_count).status
     if previous is not None and page_count > int(previous["page_count"]):
-        return [PageRange(int(previous["page_count"]) + 1, page_count)], "clean_append"
-    return [], "ambiguous"
+        return _Assessment(
+            [PageRange(int(previous["page_count"]) + 1, page_count)], "clean_append", status
+        )
+    return _Assessment([], "ambiguous", status)
+
+
+def _live_pages(manifest: CourseManifest, rel: str) -> set[int] | None:
+    """The pages held by the source's lectures whose digest file is on disk, as its records name them.
+
+    `None` when every lecture of the source has its file, or none has: then every digested page
+    counts. A lecture whose digest file is gone beside one that has its file counts as deleted
+    (Q161, Q180), as the worker counts it (`digest_update.live_lectures`), so its pages are no
+    "digested page left" for the content check (Q198).
+    """
+    by_file: dict[str, set[int]] = {}
+    for rec in manifest.records():
+        if rec.get("source_path") != rel or not rec.get("digest_file"):
+            continue
+        try:
+            pages = range(int(rec["start_page"]), int(rec["end_page"]) + 1)
+        except (KeyError, TypeError, ValueError):
+            continue
+        by_file.setdefault(str(rec["digest_file"]), set()).update(pages)
+    present = {f for f in by_file if (manifest.course_dir / f).is_file()}
+    if not present or len(present) == len(by_file):
+        return None
+    return {page for f in present for page in by_file[f]}
+
+
+def _only_live_pages(
+    stored: SourceFingerprintState, live_pages: set[int] | None
+) -> SourceFingerprintState:
+    """The stored entry with the pages of a lecture whose digest file is gone counted as never digested.
+
+    A page nobody digested counts for or against nothing in the content check (Q61), so the
+    status of a source whose lecture was deleted is read from the lectures that are left, on
+    every path of the check, not only for a pure cut (Q161, Q180, Q198). `live_pages` is
+    `_live_pages`: `None` leaves the entry as it is.
+    """
+    if live_pages is None:
+        return stored
+    return replace(
+        stored,
+        page_fingerprints=[
+            fp if page in live_pages else ""
+            for page, fp in enumerate(stored.page_fingerprints, start=1)
+        ],
+    )
+
+
+def _checked_content(
+    stored: SourceFingerprintState,
+    check: ContentCheck,
+    current: PageFingerprintResult,
+) -> ContentCheck:
+    """The content check of a plan item (I3): D9's, except that a pure cut reads `contains_old`.
+
+    A cut that only lost pages from its end holds every digested page it still has, as it was
+    (`_is_a_pure_cut`), so it reads `contains_old` when it passes D9's floors: at least half the old
+    page count and one digested page left whose fingerprint says something (Q195, Q200). The file
+    is judged as a whole, not lecture by lecture: a lecture with no page left doesn't make the
+    cut something else. This is the plan item's rule only; the import dialog keeps the 0.8
+    match test of `check_content`, so a 14-page file cut to 10 is `different` when it is
+    uploaded again and an ordinary update row when it was cut in place (Q208). `stored` is read
+    as `_only_live_pages` leaves it, so the page left is a page of a lecture that has its digest file.
+    """
+    if check.status != "different" or check.shifted:
+        return check
+    old = list(stored.page_fingerprints)[: stored.page_count]
+    new = current.fingerprints
+    if current.kind != stored.fingerprint_kind or not _is_a_pure_cut(old, new):
+        return check
+    if len(new) < stored.page_count * MIN_LENGTH_RATIO:
+        return check
+    say_nothing = uninformative_fingerprints(stored.fingerprint_kind, old)
+    if not any(fp and fp not in say_nothing for fp in old[: len(new)]):
+        return check
+    return replace(check, status="contains_old")
+
+
+def _align_digested(stored: list[str], current: list[str]) -> AlignmentResult:
+    """The new file's pages against the stored ones, comparing only pages that were digested (D9).
+
+    A stored `""` is a page nobody digested, which counts for or against nothing. `align_fingerprints`
+    counts it as a page that is gone, so a file digested on under 0.8 of its pages came out
+    `ambiguous` whatever changed, and the job digested the whole file again. Here:
+    - a pure cut is a delete-only plan: only the parts past the new end go (Q87);
+    - the digested pages are aligned with the new file on their own; what is offered is a digested
+      page that no longer matches (a patch) and a page past the old end (an extend, D12). A page
+      the old file had and nobody digested is not offered because the file changed: it is
+      offered the way it always is (`_uncovered_ranges`), once the file is current;
+    - a file whose pages all match, only its bytes changed (new metadata, a re-export), has nothing
+      to digest.
+    """
+    if _is_a_pure_cut(stored, current):
+        # Every page left is one the lecture holds, in place. The alignment calls a cut to
+        # under 0.8 of the pages "ambiguous", which would offer the whole file again.
+        return AlignmentResult("changed", [], 1.0)
+    digested = [fp for fp in stored if fp]
+    if not digested or len(digested) == len(stored):
+        return align_fingerprints(stored, current)
+    result = align_fingerprints(digested, current)
+    if result.status == "ambiguous":
+        return result
+    old_end = len(stored)
+    pages = [
+        page
+        for r in result.suggested_ranges
+        for page in range(r.start, r.end + 1)
+        if page > old_end or stored[page - 1]
+    ]
+    ranges = _page_runs(pages)
+    # An append is clean only when what is left to digest begins past the old end.
+    status = result.status
+    if status == "clean_append" and (not ranges or ranges[0].start <= old_end):
+        status = "changed"
+    return AlignmentResult(status, ranges, result.matched_fraction)
+
+
+def _is_a_pure_cut(stored: list[str], current: list[str]) -> bool:
+    """Whether the file only lost pages from its end: every digested page left is as it was.
+
+    Only digested pages are compared, as the content check does (D9): a stored `""` is a page
+    nobody digested, which counts for or against nothing, so a cut of a partly digested file is
+    a pure cut too. At least one digested page must be left, or nothing of the lecture stays.
+    """
+    if not 0 < len(current) < len(stored):
+        return False
+    kept = [(old, new) for old, new in zip(stored, current) if old]
+    return bool(kept) and all(old == new for old, new in kept)
 
 
 def _uncovered_ranges(fingerprints: list[str], page_count: int) -> list[PageRange]:
     fps = list(fingerprints) + [""] * max(0, page_count - len(fingerprints))
-    pages = [i + 1 for i, fp in enumerate(fps[:page_count]) if not fp]
-    if not pages:
-        return []
+    return _page_runs([i + 1 for i, fp in enumerate(fps[:page_count]) if not fp])
+
+
+def _page_runs(pages: list[int]) -> list[PageRange]:
+    """Pages in ascending order as the runs of consecutive pages they make."""
     ranges: list[PageRange] = []
-    start = prev = pages[0]
-    for page in pages[1:]:
-        if page == prev + 1:
-            prev = page
-            continue
-        ranges.append(PageRange(start, prev))
-        start = prev = page
-    ranges.append(PageRange(start, prev))
+    for page in pages:
+        if ranges and page == ranges[-1].end + 1:
+            ranges[-1] = PageRange(ranges[-1].start, page)
+        else:
+            ranges.append(PageRange(page, page))
     return ranges
 
 
 def _delete_only_changed(pending: PendingSource) -> bool:
-    return pending.alignment_status == "changed" and not pending.suggested_ranges
+    """Whether nothing is to be digested: a cut, or a file whose pages all match, only re-saved.
+
+    Only a source with a lecture can be settled this way: a file no lecture holds is digested
+    whole (D8).
+    """
+    return (
+        pending.previously_digested
+        and pending.alignment_status in ("changed", "identical")
+        and not pending.suggested_ranges
+    )
 
 
 def _effective_ranges(
