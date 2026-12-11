@@ -49,6 +49,9 @@ class PendingSource:
     # `replace_pending` holds the source back until the user finishes a Replace.
     rebuild: bool = False
     replace_pending: bool = False
+    # The lectures this source has: its distinct digest files that are on disk, as `replace-lecture`
+    # and the import check count them (I3, Q116, Q146, Q161). 0 for a source no lecture holds.
+    lecture_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -146,6 +149,7 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
                 shifted=assessed.shifted,
                 rebuild=source_flags.rebuild,
                 replace_pending=source_flags.replace_pending,
+                lecture_count=len(_lectures_on_disk(manifest, rel)),
             )
         )
 
@@ -426,6 +430,7 @@ def plan_to_dict(plan: UpdatePlan) -> dict:
                 "shifted": p.shifted,
                 "rebuild": p.rebuild,
                 "replace_pending": p.replace_pending,
+                "lecture_count": p.lecture_count,
             }
             for p in plan.pending
         ]
@@ -564,6 +569,21 @@ def _suggest_ranges(
     return _Assessment([], "ambiguous", status)
 
 
+def _lectures_on_disk(manifest: CourseManifest, rel: str) -> list[str]:
+    """The source's lectures: each distinct digest file its records name, once, when it is on disk.
+
+    The one count of lectures: `lecture_count`, the content check (`_live_pages`) and the worker
+    (`digest_update.live_lectures`) all take a lecture whose digest file is gone as no lecture
+    (Q146, Q161, Q180). In the order their first records come in the manifest.
+    """
+    files: list[str] = []
+    for rec in manifest.records():
+        digest_file = rec.get("digest_file")
+        if rec.get("source_path") == rel and digest_file and str(digest_file) not in files:
+            files.append(str(digest_file))
+    return [f for f in files if (manifest.course_dir / f).is_file()]
+
+
 def _live_pages(manifest: CourseManifest, rel: str) -> set[int] | None:
     """The pages held by the source's lectures whose digest file is on disk, as its records name them.
 
@@ -581,7 +601,8 @@ def _live_pages(manifest: CourseManifest, rel: str) -> set[int] | None:
         except (KeyError, TypeError, ValueError):
             continue
         by_file.setdefault(str(rec["digest_file"]), set()).update(pages)
-    present = {f for f in by_file if (manifest.course_dir / f).is_file()}
+    on_disk = set(_lectures_on_disk(manifest, rel))
+    present = {f for f in by_file if f in on_disk}
     if not present or len(present) == len(by_file):
         return None
     return {page for f in present for page in by_file[f]}

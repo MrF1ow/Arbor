@@ -184,6 +184,7 @@ def test_plan_to_dict_shape(tmp_path: Path, make_pdf):
         "shifted": False,
         "rebuild": False,
         "replace_pending": False,
+        "lecture_count": 0,
     }
 
 
@@ -1147,3 +1148,100 @@ def test_an_edited_file_whose_first_lectures_digest_is_gone_reads_different_like
 
     assert row["status"] == "different"
     assert p.content_status == "different"
+
+
+# --- P13: a plan item says how many lectures its source has (I3, Q116, Q146, Q161) ---
+
+
+def test_a_source_with_one_lecture_on_disk_has_a_lecture_count_of_one(git_repo: Path):
+    lib = build_multi_lecture_library(git_repo, [(1, 6)])
+    lib.grow(8)
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.lecture_count == 1
+
+
+def test_a_source_with_two_lectures_on_disk_has_a_lecture_count_of_two(git_repo: Path):
+    lib = build_multi_lecture_library(git_repo, [(1, 12), (13, 20)])
+    lib.grow(22)
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.lecture_count == 2
+
+
+def test_a_lecture_of_several_runs_counts_once(git_repo: Path):
+    # Two records name the first lecture's digest file; the count is of digest files.
+    lib = build_multi_lecture_library(git_repo, [[(1, 3), (8, 10)], (11, 12)])
+    lib.grow(14)
+    assert len(lib.records()) == 3
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.lecture_count == 2
+
+
+def test_a_lecture_whose_digest_file_is_gone_is_not_counted(git_repo: Path):
+    lib = build_multi_lecture_library(git_repo, [(1, 12), (13, 20)])
+    (lib.course / lib.digest_files[1]).unlink()
+    lib.grow(22)
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.lecture_count == 1
+
+
+def test_a_source_with_no_lecture_on_disk_has_a_lecture_count_of_zero(git_repo: Path):
+    lib = build_multi_lecture_library(git_repo, [(1, 12), (13, 20)])
+    for digest_file in lib.digest_files:
+        (lib.course / digest_file).unlink()
+    lib.grow(22)
+    assert len(lib.records()) == 2  # the records still name both lectures
+
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert p.lecture_count == 0
+
+
+def test_a_source_with_no_records_has_a_lecture_count_of_zero(tmp_path: Path, make_pdf):
+    (tmp_path / "Biology").mkdir()
+    make_pdf(tmp_path / "Biology" / "mega.pdf", pages=3)
+
+    [p] = build_plan(tmp_path, default_settings()).pending
+
+    assert p.lecture_count == 0
+
+
+def test_a_sources_lecture_count_leaves_out_the_lectures_of_another_source_in_its_class(
+    git_repo: Path,
+):
+    lib = build_multi_lecture_library(git_repo, [(1, 12), (13, 20)])
+    lib.grow(22)
+    other = lib.course / "b.pdf"
+    write_pdf(other, 3)
+    _record_for(lib.course, "Biology/b.pdf", hash_file(other), 3)
+    (lib.course / "digests" / "2026-08-12.md").write_text("# Other\n")
+    write_pdf(other, 5)
+    lib.commit("a second source")
+
+    counts = {p.path: p.lecture_count for p in build_plan(git_repo, lib.settings).pending}
+
+    assert counts == {"Biology/a.pdf": 2, "Biology/b.pdf": 1}
+
+
+def test_plan_update_prints_the_lecture_count_beside_the_other_plan_item_fields(
+    git_repo: Path, capsys: pytest.CaptureFixture[str]
+):
+    import json
+
+    from arbor_worker import cli
+
+    lib = build_multi_lecture_library(git_repo, [(1, 12), (13, 20)])
+    lib.grow(22)
+
+    assert cli.main(["plan-update", "--root", str(git_repo)]) == 0
+    [item] = json.loads(capsys.readouterr().out)["pending"]
+
+    assert item["lecture_count"] == 2
+    assert {"content_status", "shifted", "rebuild", "replace_pending"} <= set(item)
