@@ -330,3 +330,46 @@ def test_stamp_latest_of_a_source_with_no_record_changes_nothing(tmp_path: Path)
     before = m.snapshot()
     m.stamp_latest("Bio/never.pdf", "new", 3)
     assert m.snapshot() == before
+
+
+# ---- P8: where a source is named, and moving it ----
+
+
+def _fingerprints(pages: int = 2) -> SourceFingerprintState:
+    return SourceFingerprintState("hash-1", pages, "pdf_image", [f"f{i}" for i in range(pages)], "2026-08-12T00:00:00+00:00")
+
+
+def test_source_paths_lists_every_path_the_manifest_names(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record(source_path="Bio/recorded.pdf"))
+    m.record(_record(source_path="Bio/recorded.pdf", digest_file="digests/2026-08-13.md"))
+    m.set_source("Bio/fingerprinted-only.pdf", _fingerprints())
+
+    assert m.source_paths() == {"Bio/recorded.pdf", "Bio/fingerprinted-only.pdf"}
+    assert CourseManifest.load(tmp_path / "nothing").source_paths() == set()
+
+
+def test_move_source_rewrites_every_record_and_the_fingerprint_entry(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record(source_path="Bio/old.pdf"))
+    m.record(_record(source_path="Bio/old.pdf", digest_file="digests/2026-08-13.md"))
+    m.record(_record(source_path="Bio/other.pdf", digest_file="digests/2026-08-14.md"))
+    m.set_source("Bio/old.pdf", _fingerprints())
+    m.set_source("Bio/other.pdf", _fingerprints(3))
+
+    m.move_source("Bio/old.pdf", "Bio/new.pdf")
+
+    assert [r["source_path"] for r in m.records()] == ["Bio/new.pdf", "Bio/new.pdf", "Bio/other.pdf"]
+    assert set(m.sources()) == {"Bio/new.pdf", "Bio/other.pdf"}
+    assert m.get_source("Bio/new.pdf") == _fingerprints()
+    assert m.source_paths() == {"Bio/new.pdf", "Bio/other.pdf"}
+
+
+def test_move_source_of_a_path_the_manifest_does_not_name_changes_nothing(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    before = m.snapshot()
+
+    m.move_source("Bio/absent.pdf", "Bio/new.pdf")
+
+    assert m.data == before

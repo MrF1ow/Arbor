@@ -105,6 +105,28 @@ class CourseManifest:
             return None
         return matches[-1]
 
+    def source_paths(self) -> set[str]:
+        """Every source path the manifest names: a record's `source_path` or a `sources` key.
+
+        A source whose file was deleted after its digest is still named here, so its path is
+        not free for another file to take.
+        """
+        paths = {r["source_path"] for r in self.records() if isinstance(r.get("source_path"), str)}
+        paths.update(self.data.get("sources", {}))
+        return paths
+
+    def move_source(self, old_path: str, new_path: str) -> None:
+        """Point every record, and the `sources` entry, of `old_path` at `new_path`.
+
+        Nothing happens when the manifest does not name `old_path`.
+        """
+        for rec in self.data.get("records", []):
+            if rec.get("source_path") == old_path:
+                rec["source_path"] = new_path
+        sources = self.data.get("sources")
+        if isinstance(sources, dict) and old_path in sources:
+            sources[new_path] = sources.pop(old_path)
+
     def stamp_latest(self, source_path: str, source_hash: str, page_count: int) -> None:
         """Put the file as it is now on the source's latest record (a job that only dropped parts).
 

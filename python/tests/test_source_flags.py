@@ -134,6 +134,73 @@ def test_entry_moves_to_a_new_path(root: Path):
     assert "Bio/x.pdf" not in read_all(root)
 
 
+def test_a_move_onto_an_existing_entry_merges_the_flags_of_both(root: Path):
+    # P1 C1: the destination's flags used to be replaced, so `rebuild` was lost here. `b` is a
+    # source that exists: its file is on disk.
+    (root / "Bio").mkdir()
+    (root / "Bio" / "b.pdf").write_bytes(b"x")
+    set_flag(root, "Bio/a.pdf", "replace_pending")
+    set_flag(root, "Bio/b.pdf", "rebuild")
+    move_entry(root, "Bio/a.pdf", "Bio/b.pdf")
+    assert read_flags(root, "Bio/b.pdf") == SourceFlags(False, True, True)
+    assert "Bio/a.pdf" not in read_all(root)
+
+
+def test_a_move_onto_a_source_only_the_manifest_names_merges_the_flags_of_both(root: Path):
+    # A source whose file was deleted after its digest is still a source: its record holds the path.
+    course = root / "Bio"
+    course.mkdir()
+    _manifest(course, recorded=["Bio/b.pdf"])
+    set_flag(root, "Bio/a.pdf", "replace_pending")
+    set_flag(root, "Bio/b.pdf", "rebuild")
+    move_entry(root, "Bio/a.pdf", "Bio/b.pdf")
+    assert read_flags(root, "Bio/b.pdf") == SourceFlags(False, True, True)
+
+
+def test_a_move_onto_an_entry_nothing_holds_still_merges_it_a_flow_drops_it_when_it_journals_the_move(
+    root: Path,
+):
+    # The leftover at a free name is `begin_move`'s to drop (see the journal tests below), so that an
+    # undo can put it back; a plain move never decides what holds a path.
+    (root / "Bio").mkdir()
+    set_flag(root, "Bio/a.pdf", "auto_name")
+    set_flag(root, "Bio/b.pdf", "replace_pending")
+    move_entry(root, "Bio/a.pdf", "Bio/b.pdf")
+    assert read_flags(root, "Bio/b.pdf") == SourceFlags(True, False, True)
+
+
+def test_a_move_can_clear_a_flag_in_the_same_write(root: Path):
+    set_flag(root, "Bio/old.pdf", "auto_name")
+    set_flag(root, "Bio/old.pdf", "rebuild")
+    move_entry(root, "Bio/old.pdf", "Bio/new.pdf", clear=["auto_name"])
+    assert read_flags(root, "Bio/new.pdf") == SourceFlags(False, True, False)
+    assert "Bio/old.pdf" not in read_all(root)
+    # An entry left with no flag is dropped, not stored empty.
+    set_flag(root, "Bio/only.pdf", "auto_name")
+    move_entry(root, "Bio/only.pdf", "Bio/only-new.pdf", clear=["auto_name"])
+    assert set(read_all(root)) == {"Bio/new.pdf"}
+    assert set(_raw(root)) == {"Bio/new.pdf"}
+
+
+def test_a_move_can_set_a_flag_whether_or_not_the_old_path_has_an_entry(root: Path):
+    set_flag(root, "Bio/old.pdf", "rebuild")
+    move_entry(root, "Bio/old.pdf", "Bio/new.pdf", set=["auto_name"])
+    assert read_flags(root, "Bio/new.pdf") == SourceFlags(True, True, False)
+    move_entry(root, "Bio/never-flagged.pdf", "Bio/fresh.pdf", set=["auto_name"])
+    assert read_flags(root, "Bio/fresh.pdf") == SourceFlags(True, False, False)
+    assert "Bio/never-flagged.pdf" not in read_all(root)
+
+
+def test_a_move_that_sets_and_clears_one_flag_is_refused_and_changes_nothing(root: Path):
+    set_flag(root, "Bio/old.pdf", "rebuild")
+    before = flags_path(root).read_bytes()
+    with pytest.raises(ValueError):
+        move_entry(root, "Bio/old.pdf", "Bio/new.pdf", set=["auto_name"], clear=["auto_name"])
+    with pytest.raises(ValueError):
+        move_entry(root, "Bio/old.pdf", "Bio/new.pdf", clear=["nonsense"])
+    assert flags_path(root).read_bytes() == before
+
+
 def test_held_lock_fails_and_changes_nothing(root: Path):
     set_flag(root, "Bio/a.pdf", "rebuild")
     before = flags_path(root).read_text()
@@ -363,7 +430,222 @@ def test_drop_stale_keeps_an_entry_when_the_course_manifest_cannot_be_read(root:
     assert read_flags(root, "Bio/maybe.pdf").replace_pending is True
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["[]", "5", '"x"', "null", '{"sources": 5}', '{"records": {"a": 1}}', '{"records": [5]}'],
+)
+def test_drop_stale_keeps_an_entry_when_the_course_manifest_is_json_of_another_shape(root: Path, text: str):
+    # P1 F6/C2: `[]` used to crash drop_stale with an AttributeError.
+    course = root / "Bio"
+    course.mkdir()
+    (course / "arbor-course.json").write_text(text)
+    set_flag(root, "Bio/maybe.pdf", "replace_pending")
+
+    assert drop_stale(root) == []
+
+    assert read_flags(root, "Bio/maybe.pdf").replace_pending is True
+
+
 def test_missing_flags_file_is_not_created_by_reads_or_drop(root: Path):
     read_flags(root, "Bio/a.pdf")
     drop_stale(root)
     assert not flags_path(root).exists()
+
+
+# ---- P8 fix 2: the journal of a move in flight (RFC D19, Q68; I5) ----------------------------
+
+
+def _move(root: Path, **fields) -> dict:
+    """Journal a move of `Bio/a.pdf` to `Bio/b.pdf` (what a flow does before its first step)."""
+    record = {
+        "kind": "split",
+        "course": "Bio",
+        "old": "Bio/a.pdf",
+        "new": "Bio/b.pdf",
+        "paths": ["Bio/a.pdf", "Bio/b.pdf"],
+        "message": "lecture: keep Bio/b.pdf as a new file",
+    }
+    record.update(fields)
+    return source_flags.begin_move(root, record)
+
+
+def test_a_move_in_flight_is_journaled_next_to_the_flags_file_with_the_flags_it_found(root: Path):
+    update_flags(root, "Bio/a.pdf", set=["rebuild"])
+
+    record = _move(root)
+
+    assert record["phase"] == "planned" and record["id"]
+    assert record["flags_before"] == {"Bio/a.pdf": {"auto_name": False, "rebuild": True, "replace_pending": False}, "Bio/b.pdf": None}
+    assert source_flags.pending_moves(root) == [record]
+    # Beside the flags file, in the folder git never sees, and a move of its own never rewrites the
+    # flags: they move with the file, a step later.
+    assert source_flags.moves_path(root).parent == flags_path(root).parent
+    assert read_flags(root, "Bio/a.pdf").rebuild is True
+
+
+def test_a_journal_that_has_nothing_in_flight_is_no_file(root: Path):
+    assert source_flags.pending_moves(root) == []
+    record = _move(root)
+    source_flags.end_move(root, record["id"])
+
+    assert source_flags.pending_moves(root) == []
+    assert not source_flags.moves_path(root).exists()
+
+
+def test_a_move_drops_a_leftover_entry_at_the_free_name_it_is_about_to_take(root: Path):
+    set_flag(root, "Bio/b.pdf", "replace_pending")  # a past file's flags, nothing holds the name
+
+    record = _move(root)
+
+    assert read_all(root) == {}
+    # ... and the entry is kept in the journal, so an undo puts it back exactly.
+    assert record["flags_before"]["Bio/b.pdf"]["replace_pending"] is True
+    source_flags.end_move(root, record["id"], restore_flags=True)
+    assert read_flags(root, "Bio/b.pdf").replace_pending is True
+
+
+def test_ending_a_move_with_restore_puts_both_entries_back_and_forgets_it(root: Path):
+    update_flags(root, "Bio/a.pdf", set=["auto_name", "rebuild"])
+    record = _move(root)
+    move_entry(root, "Bio/a.pdf", "Bio/b.pdf", clear=["auto_name"])  # a step of the move
+
+    source_flags.end_move(root, record["id"], restore_flags=True)
+
+    assert read_all(root) == {"Bio/a.pdf": SourceFlags(auto_name=True, rebuild=True)}
+    assert source_flags.pending_moves(root) == []
+
+
+def test_a_kill_while_ending_an_undone_move_has_put_the_flags_back_already(root: Path, monkeypatch):
+    # The flags are written first: a kill between the two writes leaves the record for a recovery
+    # to finish, not a forgotten move whose flags are lost.
+    update_flags(root, "Bio/a.pdf", set=["auto_name", "rebuild"])
+    record = _move(root)
+    move_entry(root, "Bio/a.pdf", "Bio/b.pdf", clear=["auto_name"])
+
+    def killed(*args, **kwargs):
+        raise KeyboardInterrupt  # a BaseException: no handler of the move runs
+
+    monkeypatch.setattr(source_flags, "_write_moves", killed)
+    with pytest.raises(KeyboardInterrupt):
+        source_flags.end_move(root, record["id"], restore_flags=True)
+    monkeypatch.undo()
+
+    assert read_all(root) == {"Bio/a.pdf": SourceFlags(auto_name=True, rebuild=True)}
+    assert [m["id"] for m in source_flags.pending_moves(root)] == [record["id"]]
+
+
+def test_a_move_is_marked_applied_and_reads_so_in_the_journal(root: Path):
+    record = _move(root)
+
+    source_flags.set_move_phase(root, record["id"], "applied")
+
+    assert [m["phase"] for m in source_flags.pending_moves(root)] == ["applied"]
+
+
+def test_pending_moves_can_be_read_for_one_class(root: Path):
+    _move(root)
+    _move(root, course="Chem", old="Chem/x.pdf", new="Chem/y.pdf", paths=["Chem/x.pdf", "Chem/y.pdf"])
+
+    assert [m["course"] for m in source_flags.pending_moves(root, "Chem")] == ["Chem"]
+    assert len(source_flags.pending_moves(root)) == 2
+
+
+def test_beginning_a_move_with_the_flags_locked_fails_and_journals_nothing(root: Path):
+    with held_lock(root):
+        with pytest.raises(ArborError, match=LOCK_FAILED_MESSAGE):
+            source_flags.begin_move(
+                root, {"kind": "split", "course": "Bio", "old": "Bio/a.pdf", "new": "Bio/b.pdf"}, lock_timeout=0.1
+            )
+
+    assert source_flags.pending_moves(root) == []
+
+
+def test_an_unparsable_journal_refuses_a_new_move_and_reads_as_empty(root: Path):
+    _move(root)
+    source_flags.moves_path(root).write_text("{ torn")
+
+    assert source_flags.pending_moves(root) == []
+    with pytest.raises(ArborError, match="source-moves.json"):
+        _move(root)
+    assert source_flags.moves_path(root).read_text() == "{ torn"
+
+
+def test_drop_stale_keeps_the_entries_of_a_move_in_flight_whichever_path_has_the_file(root: Path):
+    # A kill between the file move and the flags move leaves the entry at a path no file has.
+    # The move's recovery finishes it, so nothing may drop it first.
+    (root / "Bio").mkdir()
+    update_flags(root, "Bio/a.pdf", set=["rebuild"])
+    _move(root)
+
+    assert drop_stale(root) == []
+
+    assert read_flags(root, "Bio/a.pdf").rebuild is True
+
+
+def test_drop_stale_drops_the_entry_again_once_the_move_is_over(root: Path):
+    (root / "Bio").mkdir()
+    update_flags(root, "Bio/a.pdf", set=["rebuild"])
+    record = _move(root)
+    source_flags.end_move(root, record["id"])
+
+    assert drop_stale(root) == ["Bio/a.pdf"]
+
+
+# ---- P8 council fix 2 (C111, C118) --------------------------------------------------------------
+
+
+def _commit_file(root: Path, name: str, text: str, message: str) -> str:
+    """Commit `name` with `text`; returns the revision."""
+    (root / name).write_text(text)
+    for args in (["add", name], ["commit", "-q", "-m", message]):
+        subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_a_path_has_landed_only_when_a_commit_after_the_revision_the_move_was_applied_at_took_it(root: Path):
+    """C111: `landed` reads the commits since `applied_head`. When that revision is no longer
+    behind HEAD (an amend, or a rebase that rewrote it) the commits since it include the rewrite
+    of the very commit it was taken at, which says nothing of whether a later commit took the
+    path: it reads as not landed, so the path stays owed."""
+    applied = _commit_file(root, "f.txt", "one\n", "the move was applied at this commit")
+    record = {"applied_head": applied}
+    assert not source_flags.landed(root, record, "f.txt")  # nothing since
+
+    _commit_file(root, "f.txt", "two\n", "a job's commit")
+    assert source_flags.landed(root, record, "f.txt")  # a commit since took it
+    assert not source_flags.landed(root, record, "g.txt")  # ... not this path
+
+    # The revision the move was applied at is rewritten (an amend; a rebase does the same).
+    subprocess.run(["git", "-C", str(root), "reset", "-q", "--hard", applied], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-q", "--amend", "--only", "--allow-empty", "-m", "rewritten"],
+        check=True,
+        capture_output=True,
+    )
+    assert not source_flags.landed(root, record, "f.txt")  # `applied` is gone from HEAD's history
+    assert not source_flags.landed(root, {"applied_head": "0" * 40}, "f.txt")  # a revision git does not know
+    assert not source_flags.landed(root, {}, "f.txt")  # none remembered
+    # A move applied before the repository had a commit remembers `None`: every commit is since.
+    assert source_flags.landed(root, {"applied_head": None}, "f.txt")
+    assert not source_flags.landed(root, {"applied_head": None}, "g.txt")
+
+
+def test_drop_move_gives_a_leftover_entry_back_only_where_no_file_is(root: Path):
+    """C118: the entry `begin_move` dropped at the free name goes back when nothing is at that
+    name any more, and stays out when a file has taken it."""
+    (root / "Bio").mkdir()
+    (root / "Bio" / "a.pdf").write_bytes(b"a")
+    for file_there in (False, True):
+        set_flag(root, "Bio/b.pdf", "rebuild")  # left over by a file that was there once
+        record = _move(root)
+        assert read_all(root) == {}  # dropped when the move began
+        if file_there:
+            (root / "Bio" / "b.pdf").write_bytes(b"another file took the name")
+
+        source_flags.drop_move(root, record["id"])
+
+        assert read_all(root) == ({} if file_there else {"Bio/b.pdf": SourceFlags(rebuild=True)})
+        assert source_flags.pending_moves(root) == []
+        clear_flag(root, "Bio/b.pdf", "rebuild")

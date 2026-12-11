@@ -23,7 +23,7 @@ from arbor_worker.page_fingerprints import (
 from arbor_worker.part_notes import PARTS_ROOT, PartError, part_file
 from arbor_worker.probe import count_pages
 from arbor_worker.settings import WorkerSettings
-from arbor_worker.source_flags import SourceFlags, read_all
+from arbor_worker.source_flags import SourceFlags, pending_moves, read_all, still_owed
 
 
 @dataclass(frozen=True)
@@ -89,8 +89,27 @@ class _Assessment:
     shifted: bool = False
 
 
-def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
+def build_plan(
+    root: Path, settings: WorkerSettings, *, recover: bool = True, courses: list[str] | None = None
+) -> UpdatePlan:
+    """What an Update would do. First settles the moves a killed worker left half done (`recover`;
+    RFC D19, Q68): a source file moved by Rename lecture, New lecture or the auto-name whose
+    manifest or flags were not yet, read as it is, would be digested again as a second lecture.
+    The steps are finished from the move's journal record, and the commit it owes is left to the job
+    (`owed_paths`). A class whose move could not be finished is held out of the plan, none of its
+    sources pending, until it can be. A caller that must not touch the library while a job runs in
+    it passes `recover=False`: the class is held the same way. A job scoped to some classes
+    (`courses`) recovers only theirs: another class's files are another job's to change."""
     root = Path(root)
+    moves = pending_moves(root)
+    if moves and recover:
+        from arbor_worker.lecture_rename import recover_moves
+
+        scoped = sorted({str(m.get("course")) for m in moves} & set(courses)) if courses else [None]
+        for course in scoped:
+            recover_moves(root, course=course, commit=False)
+        moves = pending_moves(root)
+    held = {move.get("course") for move in moves if move.get("phase") != "applied"}
     sources = discover_sources(
         root,
         cache_dir_name=settings.cache_dir_name,
@@ -103,6 +122,8 @@ def build_plan(root: Path, settings: WorkerSettings) -> UpdatePlan:
 
     for src in sources:
         course_rel = str(src.course_dir)
+        if course_rel in held:
+            continue
         manifest = manifests.get(course_rel)
         if manifest is None:
             manifest = CourseManifest.load(root / src.course_dir)
@@ -275,6 +296,13 @@ def owed_paths(
     Part files are Arbor's own: a changed part a lecture lists is taken with the class's next
     commit, hand edits included (they carry no hash to tell them apart).
 
+    A move Arbor made and did not commit (Rename lecture, the auto-name after a lecture's title,
+    New lecture) is owed whole, with either setting: every path its journal record lists, the new
+    file, the old path's deletion, the manifest, and for Rename lecture the digest and the
+    library's `.arbor/courses.json`, once the move is applied and git still sees one of them
+    changed (see `_moves_owed`). Only a move Arbor journaled counts: a source the user deleted or
+    renamed by hand stays the user's own change, whatever file is beside it.
+
     A manifest whose `synthesis_pending` was cleared since HEAD but is not committed is owed too:
     the job that built the class's notebook was killed, or its commit failed, after it saved the
     manifest (a notebook-only job has no other file to name the work).
@@ -288,6 +316,7 @@ def owed_paths(
     """
     prefix = f"{course_rel}/"
     manifest_path = prefix + CourseManifest.FILENAME
+    moves_owed = _moves_owed(root, course_rel)
     named = {prefix + rel for rel in manifest.digest_files()}
     listed_parts: set[str] = set()
     written_digests: dict[str, object] = {}  # a lecture's digest -> the sha its entry holds
@@ -307,13 +336,13 @@ def owed_paths(
         if rec.get("source_path") and rec.get("source_hash"):
             digested.setdefault(rec["source_path"], set()).add(rec["source_hash"])
     if not named and not digested:
-        return []  # the manifest names nothing: no need to ask git
+        return moves_owed  # the manifest names nothing: no need to ask git
 
     status = git_stdout(
         root, ["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--", course_rel]
     )
     if status is None:
-        return []
+        return moves_owed
 
     def is_arbors_digest(path: str) -> bool:
         if path not in written_digests:
@@ -360,6 +389,7 @@ def owed_paths(
                 continue
     if manifest_dirty:
         owed.extend(deleted_sources)
+    owed = list(dict.fromkeys([*owed, *moves_owed]))
     if (
         not owed
         and manifest_changed
@@ -370,6 +400,51 @@ def owed_paths(
     if owed and notebook_changed is not None:
         owed.append(notebook_changed)
     return owed
+
+
+def _moves_owed(root: Path, course_rel: str) -> list[Path]:
+    """The paths of this class's applied moves that git still sees changed: a worker was killed,
+    or its commit failed, after it made the move and before it committed it. A move not yet
+    applied is not owed (its files are half moved: `build_plan` holds the class out of the plan
+    until the move is finished), and one whose paths are all committed is owed nothing."""
+    from arbor_worker.lecture_rename import check_record
+
+    manifest_path = f"{course_rel}/{CourseManifest.FILENAME}"  # every caller commits it with the owed paths
+    # A record that names another class's file, or a file that is not its move's own (a hand-edited
+    # journal), owes nothing: recovery refuses it, and a job must not commit what it names either.
+    moves = [
+        move
+        for move in pending_moves(root, course_rel)
+        if move.get("phase") == "applied" and check_record(root, move)
+    ]
+    paths = [
+        path
+        for move in moves
+        for path in move.get("paths", [])
+        if isinstance(path, str) and path != manifest_path
+    ]
+    if not paths:
+        return []
+    status = git_stdout(
+        root, ["status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", "--", *paths]
+    )
+    if status is None:
+        return []
+    changed = {line[3:] for line in status.split("\0") if len(line) >= 4}
+    # A path a commit has taken since its move was applied is not owed by the move's record any
+    # more, whatever git shows changed there now: that is the user's own change (a job commits the
+    # paths of a move it recovered and nothing ends the record then). Nor is a digest the user
+    # edited by hand since the move made it (`still_owed`).
+    owed = {
+        path
+        for move in moves
+        for path in move.get("paths", [])
+        if isinstance(path, str)
+        and path != manifest_path
+        and path in changed
+        and still_owed(root, move, path)
+    }
+    return [Path(path) for path in dict.fromkeys(paths) if path in owed]
 
 
 def _committed_hash(root: Path, rel: str) -> str | None:

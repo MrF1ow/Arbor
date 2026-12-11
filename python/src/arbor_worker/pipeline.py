@@ -1111,7 +1111,7 @@ def run_update(
     root = Path(root)
     emitter.run_started(root=str(root), model_id=model_id, provider=provider.name)
 
-    plan = build_plan(root, settings)
+    plan = build_plan(root, settings, courses=courses)
     if courses:
         plan = scope_plan(plan, courses)
     requested = dict(selections or {})

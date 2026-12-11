@@ -1245,3 +1245,252 @@ def test_plan_update_prints_the_lecture_count_beside_the_other_plan_item_fields(
 
     assert item["lecture_count"] == 2
     assert {"content_status", "shifted", "rebuild", "replace_pending"} <= set(item)
+
+
+# ---- P8 fix 2: a move Arbor journaled and was killed before committing is owed whole ----------
+
+
+def _journaled(
+    git_repo: Path,
+    kind: str,
+    old: str | None,
+    new: str | None,
+    paths: list[str],
+    *,
+    applied: bool = True,
+    digest: str | None = None,
+) -> dict:
+    """What a flow leaves when its worker is killed: its record in the journal."""
+    from arbor_worker import source_flags
+
+    move = {"kind": kind, "course": "Biology", "old": old, "new": new, "paths": paths, "message": "lecture: move"}
+    if digest is not None:
+        move["digest"] = digest
+    record = source_flags.begin_move(git_repo, move)
+    if applied:
+        source_flags.set_move_phase(git_repo, record["id"], "applied")
+    return record
+
+
+def _arbor_moved(course: Path, old: str, new: str) -> None:
+    """The steps of a rename or auto-name that were done: the file moved and the manifest pointing at it."""
+    (course / old).rename(course / new)
+    manifest = CourseManifest.load(course)
+    manifest.move_source(f"Biology/{old}", f"Biology/{new}")
+    manifest.save()
+
+
+@pytest.mark.parametrize("with_sources", [True, False])
+@pytest.mark.parametrize("staged", [False, True])
+def test_a_move_arbor_journaled_and_did_not_commit_is_owed_with_its_old_paths_deletion(
+    git_repo: Path, make_pdf, with_sources: bool, staged: bool
+):
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    _arbor_moved(course, "a.pdf", "Moved.pdf")
+    _journaled(git_repo, "auto_name", "Biology/a.pdf", "Biology/Moved.pdf",
+               ["Biology/arbor-course.json", "Biology/a.pdf", "Biology/Moved.pdf"])  # fmt: skip
+    if staged:  # killed between `git add` and `git commit`
+        _git(git_repo, "add", "-A")
+
+    assert _owed(git_repo, with_sources=with_sources) == ["Biology/Moved.pdf", "Biology/a.pdf"]
+    assert build_plan(git_repo, _fast_settings()).commit_owed == ["Biology"]
+
+
+@pytest.mark.parametrize("with_sources", [True, False])
+def test_a_split_arbor_journaled_and_did_not_commit_is_owed_with_its_old_paths_deletion(
+    git_repo: Path, make_pdf, with_sources: bool
+):
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    (course / "a.pdf").rename(course / "a-2.pdf")
+    _journaled(git_repo, "split", "Biology/a.pdf", "Biology/a-2.pdf", ["Biology/a.pdf", "Biology/a-2.pdf"])
+
+    assert _owed(git_repo, with_sources=with_sources) == ["Biology/a-2.pdf", "Biology/a.pdf"]
+
+
+def test_the_title_overrides_file_is_owed_with_a_rename_that_was_not_committed(git_repo: Path, make_pdf):
+    import json
+
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    path = git_repo / ".arbor" / "courses.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "courses": {"Biology": {"titles": {"digests/2026-08-12.md": "Heart"}}}}))
+    _journaled(git_repo, "rename", None, None,
+               ["Biology/digests/2026-08-12.md", ".arbor/courses.json", "Biology/arbor-course.json"],
+               digest="digests/2026-08-12.md")  # fmt: skip
+
+    assert _owed(git_repo, with_sources=True) == [".arbor/courses.json"]
+    assert build_plan(git_repo, _fast_settings()).commit_owed == ["Biology"]
+    assert course.is_dir()
+
+
+def test_a_move_is_owed_even_when_its_classs_manifest_names_nothing(git_repo: Path):
+    import json
+
+    (git_repo / "Biology").mkdir()
+    path = git_repo / ".arbor" / "courses.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "courses": {"Biology": {"titles": {"digests/x.md": "Heart"}}}}))
+    _journaled(git_repo, "rename", None, None, [".arbor/courses.json", "Biology/arbor-course.json"])
+
+    assert _owed(git_repo, with_sources=True) == [".arbor/courses.json"]
+
+
+def test_a_source_the_user_deleted_by_hand_stays_the_users_change_beside_a_copy_with_the_same_bytes(
+    git_repo: Path, make_pdf
+):
+    # F102: the guess that took this deletion for Arbor's looked at a flagged file with the old file's
+    # bytes beside it. Only a move Arbor journaled is Arbor's, whatever is beside the deletion.
+    import shutil
+
+    from arbor_worker.source_flags import set_flag
+
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    shutil.copy(course / "a.pdf", course / "notes-2.pdf")  # a keep-both import of the same bytes
+    set_flag(git_repo, "Biology/notes-2.pdf", "auto_name")
+    (course / "a.pdf").unlink()  # the user's own deletion
+
+    assert _owed(git_repo, with_sources=True) == []
+    assert _owed(git_repo, with_sources=False) == []
+
+
+def test_a_source_the_user_renamed_by_hand_stays_the_users_change(git_repo: Path, make_pdf):
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    (course / "a.pdf").rename(course / "Mine.pdf")
+
+    assert _owed(git_repo, with_sources=True) == []
+    assert _owed(git_repo, with_sources=False) == []
+
+
+def test_a_deleted_source_that_is_not_the_one_arbor_moved_stays_the_users_change(
+    git_repo: Path, make_pdf
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "a.pdf", pages=2)
+    make_pdf(course / "c.pdf", pages=2, text="Other")
+    _digest_with_a_fake(git_repo, commit=True)
+    (course / "a.pdf").unlink()  # the user's deletion
+    _arbor_moved(course, "c.pdf", "Moved.pdf")  # Arbor's move, of another file
+    _journaled(git_repo, "auto_name", "Biology/c.pdf", "Biology/Moved.pdf",
+               ["Biology/arbor-course.json", "Biology/c.pdf", "Biology/Moved.pdf"])  # fmt: skip
+
+    assert _owed(git_repo, with_sources=True) == ["Biology/Moved.pdf", "Biology/c.pdf"]
+
+
+def test_a_move_that_is_not_applied_yet_is_not_owed_and_its_class_is_held_out_of_the_plan(
+    git_repo: Path, make_pdf
+):
+    # A move with steps left is half done: its files are not a state to commit, nor to digest.
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    (course / "a.pdf").rename(course / "a-2.pdf")  # the file moved, the manifest still names a.pdf
+    _journaled(git_repo, "auto_name", "Biology/a.pdf", "Biology/a-2.pdf",
+               ["Biology/arbor-course.json", "Biology/a.pdf", "Biology/a-2.pdf"], applied=False)  # fmt: skip
+
+    assert _owed(git_repo, with_sources=True) == []
+    plan = build_plan(git_repo, _fast_settings(), recover=False)
+    assert plan.pending == [] and plan.current == [] and plan.commit_owed == []
+
+
+def test_a_move_with_nothing_of_it_uncommitted_is_owed_nothing_and_is_forgotten_by_the_next_plan(
+    git_repo: Path, make_pdf
+):
+    from arbor_worker import source_flags
+
+    _a_digested_and_committed_class(git_repo, make_pdf)
+    _journaled(git_repo, "auto_name", "Biology/a.pdf", "Biology/a.pdf", ["Biology/a.pdf"])  # all committed
+
+    assert _owed(git_repo, with_sources=True) == []
+    assert build_plan(git_repo, _fast_settings()).commit_owed == []
+    assert source_flags.pending_moves(git_repo) == []
+
+
+def test_a_move_of_another_class_is_not_this_classs_commit(git_repo: Path, make_pdf):
+    from arbor_worker import source_flags
+
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    (course / "a.pdf").rename(course / "a-2.pdf")
+    source_flags.begin_move(
+        git_repo,
+        {"kind": "split", "course": "Chemistry", "old": "Biology/a.pdf", "new": "Biology/a-2.pdf",
+         "paths": ["Biology/a.pdf", "Biology/a-2.pdf"], "message": "m"},
+    )  # fmt: skip
+    for move in source_flags.pending_moves(git_repo):
+        source_flags.set_move_phase(git_repo, move["id"], "applied")
+
+    assert _owed(git_repo, with_sources=True) == []
+
+
+def test_plan_update_does_not_settle_a_move_while_a_job_runs(git_repo: Path, make_pdf, monkeypatch, capsys):
+    import json
+
+    from arbor_worker import cli, source_flags
+
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    (course / "a.pdf").rename(course / "a-2.pdf")  # a split's file move, nothing else done
+    _journaled(git_repo, "split", "Biology/a.pdf", "Biology/a-2.pdf",
+               ["Biology/a.pdf", "Biology/a-2.pdf"], applied=False)  # fmt: skip
+    monkeypatch.setattr("arbor_worker.gitstate.jobs_running", lambda root: True)
+
+    assert cli.main(["plan-update", "--root", str(git_repo)]) == 0
+    assert json.loads(capsys.readouterr().out)["pending"] == []
+    assert [m["phase"] for m in source_flags.pending_moves(git_repo)] == ["planned"]  # left for the job
+
+    monkeypatch.undo()
+    assert cli.main(["plan-update", "--root", str(git_repo)]) == 0
+    capsys.readouterr()
+    # With no job running the review settles the move and commits it (C110): a job for another
+    # class would otherwise leave this class's moved files uncommitted.
+    assert source_flags.pending_moves(git_repo) == []
+    assert _git(git_repo, "status", "--porcelain").strip() == ""
+    assert _git(git_repo, "log", "-1", "--format=%s").strip() == "lecture: move"
+
+
+def test_a_job_scoped_to_one_class_leaves_another_classs_killed_move_to_that_class(
+    git_repo: Path, make_pdf
+):
+    """QA F103: a job for one class never moves another class's files (Q14): the move a killed
+    worker left in Biology waits for a job (or a plan) that covers Biology."""
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    record = _journaled(git_repo, "auto_name", "Biology/a.pdf", "Biology/Moved.pdf",
+                        ["Biology/arbor-course.json", "Biology/a.pdf", "Biology/Moved.pdf"],
+                        applied=False)  # fmt: skip
+
+    plan = build_plan(git_repo, _fast_settings(), courses=["Chemistry"])
+
+    assert (course / "a.pdf").is_file() and not (course / "Moved.pdf").exists()
+    assert [m["phase"] for m in source_flags_pending(git_repo)] == ["planned"]
+    assert all(p.course != "Biology" for p in plan.pending)
+
+    build_plan(git_repo, _fast_settings(), courses=["Biology"])
+
+    assert (course / "Moved.pdf").is_file() and not (course / "a.pdf").exists()
+    assert [(m["id"], m["phase"]) for m in source_flags_pending(git_repo)] == [(record["id"], "applied")]
+
+
+def source_flags_pending(root: Path) -> list[dict]:
+    from arbor_worker import source_flags
+
+    return source_flags.pending_moves(root)
+
+
+def test_a_change_made_after_a_commit_took_a_moves_paths_is_not_owed_by_its_lingering_record(
+    git_repo: Path, make_pdf
+):
+    """C105: a record owns its paths only until a commit has taken them. A job that committed the
+    move without ending its record leaves it behind; a hand deletion of the renamed source after
+    that is the user's own change."""
+    from arbor_worker import source_flags
+
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    _arbor_moved(course, "a.pdf", "Moved.pdf")
+    paths = ["Biology/arbor-course.json", "Biology/a.pdf", "Biology/Moved.pdf"]
+    record = _journaled(git_repo, "auto_name", "Biology/a.pdf", "Biology/Moved.pdf", paths, applied=False)
+    head = _git(git_repo, "rev-parse", "HEAD").strip()
+    source_flags.set_move_phase(git_repo, record["id"], "applied", applied_head=head)
+    assert _owed(git_repo, with_sources=True) == ["Biology/Moved.pdf", "Biology/a.pdf"]
+
+    _git(git_repo, "add", "-A")
+    _git(git_repo, "commit", "-q", "-m", "digest: Biology")  # the job's commit lands the move
+    (course / "Moved.pdf").unlink()  # the user's own change, later
+
+    assert _owed(git_repo, with_sources=True) == []

@@ -229,11 +229,32 @@ def _parse_range(raw) -> PageRange:
 
 
 def cmd_plan_update(args) -> int:
+    from arbor_worker.gitstate import jobs_running, repo_lock
+    from arbor_worker.lecture_rename import recover_moves
+    from arbor_worker.library import LibraryError, assert_can_write
     from arbor_worker.planning import build_plan, plan_to_dict
+    from arbor_worker.source_flags import pending_moves
 
     root = Path(args.root)
     settings = load_settings(root)
-    print(json.dumps(plan_to_dict(build_plan(root, settings))))
+    # Asking for a plan settles the moves a killed worker left half done (RFC D19), unless a job
+    # runs: it holds its classes' files, so a class with a move to settle is only held back. With
+    # no job running it also commits what it settles, as every flow that moves a source does: the
+    # desktop's jobs run one class at a time, so a job for another class would leave this class's
+    # moved files uncommitted and sync would refuse the tree. The job check is made under the repo
+    # lock, which a job takes before it starts.
+    # A plan is still a read for a library the user cannot write (a viewer, or a read-only file
+    # system, where not even the repo lock can be opened): nothing is settled there, and the class
+    # with a move to settle is held out of the plan, as while a job runs.
+    if pending_moves(root):
+        try:
+            assert_can_write(root)
+            with repo_lock(root):
+                if not jobs_running(root):
+                    recover_moves(root)  # a class it cannot finish stays held out of the plan below
+        except (LibraryError, OSError):
+            pass
+    print(json.dumps(plan_to_dict(build_plan(root, settings, recover=False))))
     return 0
 
 
@@ -1894,11 +1915,16 @@ def cmd_course_meta(args) -> int:
     return 0
 
 
+def _lecture_command_errors() -> tuple[type[Exception], ...]:
+    """What `rename-lecture`, `apply-auto-names` and `split-source` refuse with: each ends in one
+    line on stderr and exit 1, never a traceback."""
+    from arbor_worker.lecture_rename import LECTURE_COMMAND_ERRORS
+
+    return LECTURE_COMMAND_ERRORS
+
+
 def cmd_rename_lecture(args) -> int:
-    from arbor_worker.gitstate import GitStateError
-    from arbor_worker.lecture_rename import LectureRenameError, rename_lecture
-    from arbor_worker.course_meta import CourseMetaError
-    from arbor_worker.library import LibraryError
+    from arbor_worker.lecture_rename import rename_lecture
 
     try:
         result = rename_lecture(
@@ -1908,8 +1934,46 @@ def cmd_rename_lecture(args) -> int:
             args.title,
             rename_source=not args.keep_source_name,
         )
-    except (LectureRenameError, CourseMetaError, LibraryError, GitStateError, OSError) as error:
-        print(str(error), file=sys.stderr)
+    except _lecture_command_errors() as error:
+        print(" ".join(str(error).split()), file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_apply_auto_names(args) -> int:
+    """`apply-auto-names`: name each flagged source after its lecture's title and print the
+    moves as `[{from, to}]` (RFC I9). Prints `[]` when nothing moved, a job runs included.
+
+    A source that can't be named doesn't stop the others. When any fails the exit code is 1, one
+    line on stderr says why for each of them, and the moves made are still printed (when there are
+    any): those sources keep their flag, so the next idle tries them again."""
+    from arbor_worker.lecture_rename import AutoNameIncomplete, apply_auto_names
+
+    try:
+        result = apply_auto_names(Path(args.root))
+    except AutoNameIncomplete as incomplete:
+        if incomplete.moved:
+            print(json.dumps(incomplete.moved))
+        for _path, line in incomplete.failures:
+            print(line, file=sys.stderr)
+        return 1
+    except _lecture_command_errors() as error:
+        print(" ".join(str(error).split()), file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_split_source(args) -> int:
+    """`split-source`: New lecture. Move a source of the class to `<name>-2.<ext>` and print
+    `{from, to}` (RFC I8). The desktop runs it as a library-wide job, so no job check here."""
+    from arbor_worker.lecture_rename import split_source
+
+    try:
+        result = split_source(Path(args.root), args.course, args.path)
+    except _lecture_command_errors() as error:
+        print(" ".join(str(error).split()), file=sys.stderr)
         return 1
     print(json.dumps(result))
     return 0
@@ -1927,21 +1991,11 @@ class LectureReplaceError(ArborError):
     code = "LECTURE_REPLACE_REFUSED"
 
 
-def _is_inside(root: Path, rel: str) -> bool:
-    """True when `rel`, a path from a manifest, names something under `root`: not an absolute
-    path, not a `..` that climbs out. Reads the text of the path only (a link inside the
-    library may point where it likes)."""
-    base = os.path.abspath(root)
-    try:
-        return os.path.commonpath([base, os.path.abspath(root / rel)]) == base
-    except ValueError:  # another drive
-        return False
-
-
 def _plan_replace(root: Path, course: str, key: str):
     """Everything `replace_lecture` checks, and the study removal it plans. Reads only, so a
     refusal changes nothing on disk."""
     from arbor_worker.course_manifest import CourseManifest
+    from arbor_worker.lecture_rename import is_inside_library
     from arbor_worker.skills.lecture_reset import plan_study_removal
     from arbor_worker.source_flags import _read_raw, flags_path
     from arbor_worker.study_progress import assert_progress_readable
@@ -1976,7 +2030,7 @@ def _plan_replace(root: Path, course: str, key: str):
         raise LectureReplaceError(
             "This file has more than one lecture. Delete the extra lecture's file first"
         )
-    if not _is_inside(root, source_rel):
+    if not is_inside_library(root, source_rel):
         # The manifest is a file anyone can edit: a path that points elsewhere must not stand
         # in for the lecture's source, and no flag is keyed by it.
         raise LectureReplaceError("The lecture's source file isn't inside the library.")
@@ -2051,7 +2105,7 @@ def replace_lecture(
         _write_courses_atomic,
     )
     from arbor_worker.gitstate import commit_batch
-    from arbor_worker.lecture_rename import digest_key
+    from arbor_worker.lecture_rename import _finish_earlier_moves, digest_key
     from arbor_worker.library import assert_can_write
     from arbor_worker.machine import machine_id
     from arbor_worker.skills.lecture_reset import lecture_study_removal
@@ -2072,6 +2126,9 @@ def replace_lecture(
     _plan_replace(root, course, key)  # refuse before taking any lock
 
     with progress_lock(root, course), repo_lock(root):
+        # A move a killed worker left in this class is finished first (D15, D19): left for later,
+        # it would pin its old title back on the lecture this Replace resets.
+        _finish_earlier_moves(root, course, runner)
         source_rel, planned = _plan_replace(root, course, key)  # again: a sync may have run since
         # The row names every id the Replace removes, this user's old progress entries too: it is
         # what other users' readers use to skip their own entries for the same items.

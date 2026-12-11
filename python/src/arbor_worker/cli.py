@@ -345,6 +345,20 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--digest", required=True, help="digests/x.md or Course/digests/x.md.")
     rl.add_argument("--now", default=None, help="UTC instant (ISO-8601) for the history reset row.")
 
+    aan = sub.add_parser(
+        "apply-auto-names",
+        help="Rename each auto-named source after its lecture's title, as JSON. Does nothing while a job runs.",
+    )
+    aan.add_argument("--root", required=True, help="Path to the Knowledge root.")
+
+    ss = sub.add_parser(
+        "split-source",
+        help="New lecture: move a source to <name>-2.<ext> so it is digested as a new file.",
+    )
+    ss.add_argument("--root", required=True, help="Path to the Knowledge root.")
+    ss.add_argument("--course", required=True, help="Course directory name.")
+    ss.add_argument("--path", required=True, help="The source's path from the Knowledge root.")
+
     ci = sub.add_parser(
         "classify-import",
         help="Check picked files against the class's sources by name and content, as JSON.",
@@ -491,6 +505,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "replace-lecture":
         from arbor_worker.commands import cmd_replace_lecture
         return cmd_replace_lecture(args)
+    if args.command == "apply-auto-names":
+        from arbor_worker.commands import cmd_apply_auto_names
+        return cmd_apply_auto_names(args)
+    if args.command == "split-source":
+        from arbor_worker.commands import cmd_split_source
+        return cmd_split_source(args)
     if args.command == "classify-import":
         from arbor_worker.commands import cmd_classify_import
         return cmd_classify_import(args)

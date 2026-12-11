@@ -37,6 +37,8 @@ def test_subcommands_registered():
         "generate",
         "classify-import",
         "replace-lecture",
+        "apply-auto-names",
+        "split-source",
     }.issubset(choices)
     assert "embed" not in choices
     assert "embed-search" not in choices
@@ -802,3 +804,197 @@ def test_replace_lecture_refuses_a_missing_library_folder(tmp_path):
     assert (code, out) == (1, "")
     assert err == "Lecture not found: Bio/digests/2026-01-01-0900.md\n"
     assert not (tmp_path / "nope").exists()
+
+
+# ---- P8: apply-auto-names, split-source and the rename's one-line refusals ----
+
+
+def _flagged_library(git_repo, git, make_pdf, *, title="Cell Respiration"):
+    """A committed class whose one digested source, `Bio/lec.pdf`, is flagged `auto_name`."""
+    from arbor_worker import source_flags
+    from tests.test_lecture_rename import _lecture_library
+
+    _lecture_library(git_repo, git, make_pdf, title=title)
+    source_flags.set_flag(git_repo, "Bio/lec.pdf", "auto_name")
+    return git_repo
+
+
+def _refuse_every_commit(root: Path) -> None:
+    """A pre-commit hook that says no, as a company hook or a held index would."""
+    hook = root / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho 'the hook says no' >&2\nexit 1\n")
+    hook.chmod(0o755)
+
+
+def test_apply_auto_names_prints_each_rename_as_one_json_line(git_repo, git, make_pdf):
+    _flagged_library(git_repo, git, make_pdf)
+
+    code, out, err = run(["apply-auto-names", "--root", str(git_repo)])
+
+    assert (code, err) == (0, "")
+    assert out == '[{"from": "Bio/lec.pdf", "to": "Bio/Cell Respiration.pdf"}]\n'
+    assert (git_repo / "Bio" / "Cell Respiration.pdf").is_file()
+    assert git(git_repo)("status", "--porcelain") == ""
+
+
+def test_apply_auto_names_with_nothing_flagged_prints_an_empty_list(git_repo):
+    code, out, err = run(["apply-auto-names", "--root", str(git_repo)])
+
+    assert (code, out, err) == (0, "[]\n", "")
+
+
+def test_apply_auto_names_does_nothing_while_a_job_runs(git_repo, git, make_pdf):
+    import os
+
+    from tests.test_lecture_rename import _tree
+
+    _flagged_library(git_repo, git, make_pdf)
+    marker = git_repo / ".git" / "arbor-locks" / "jobs-running"
+    marker.parent.mkdir(exist_ok=True)
+    marker.write_text(f"{os.getpid()}\n")  # the desktop writes its own PID there
+    before = _tree(git_repo)
+
+    code, out, err = run(["apply-auto-names", "--root", str(git_repo)])
+
+    assert (code, out, err) == (0, "[]\n", "")
+    assert _tree(git_repo) == before
+
+
+def test_apply_auto_names_reports_a_refused_commit_as_one_line_and_changes_nothing(git_repo, git, make_pdf):
+    from tests.test_lecture_rename import _tree
+
+    _flagged_library(git_repo, git, make_pdf)
+    _refuse_every_commit(git_repo)
+    before = _tree(git_repo)
+
+    code, out, err = run(["apply-auto-names", "--root", str(git_repo)])
+
+    assert (code, out) == (1, "")
+    assert len(err.strip().splitlines()) == 1 and "the hook says no" in err
+    assert _tree(git_repo) == before
+
+
+def test_apply_auto_names_needs_its_root(tmp_path):
+    code, out, err = run(["apply-auto-names"])
+
+    assert (code, out) == (2, "")
+    assert "--root" in err
+
+
+def test_split_source_prints_the_move_as_one_json_line(git_repo, git, make_pdf):
+    from tests.test_lecture_rename import _lecture_library
+
+    _lecture_library(git_repo, git, make_pdf)
+
+    code, out, err = run(["split-source", "--root", str(git_repo), "--course", "Bio", "--path", "Bio/lec.pdf"])
+
+    assert (code, err) == (0, "")
+    assert out == '{"from": "Bio/lec.pdf", "to": "Bio/lec-2.pdf"}\n'
+    assert (git_repo / "Bio" / "lec-2.pdf").is_file() and not (git_repo / "Bio" / "lec.pdf").exists()
+    assert git(git_repo)("status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("path", ["Bio/other.pdf", "Bio/../lec.pdf", "/etc/hostname", "Chem/lec.pdf"])
+def test_split_source_refuses_a_path_that_is_not_a_source_in_one_line_and_changes_nothing(
+    git_repo, git, make_pdf, path
+):
+    from tests.test_lecture_rename import _lecture_library, _tree
+
+    _lecture_library(git_repo, git, make_pdf)
+    before = _tree(git_repo)
+
+    code, out, err = run(["split-source", "--root", str(git_repo), "--course", "Bio", "--path", path])
+
+    assert (code, out, err) == (1, "", "Invalid path\n")
+    assert _tree(git_repo) == before
+
+
+def test_split_source_reports_a_refused_commit_as_one_line_and_changes_nothing(git_repo, git, make_pdf):
+    from tests.test_lecture_rename import _lecture_library, _tree
+
+    _lecture_library(git_repo, git, make_pdf)
+    _refuse_every_commit(git_repo)
+    before = _tree(git_repo)
+
+    code, out, err = run(["split-source", "--root", str(git_repo), "--course", "Bio", "--path", "Bio/lec.pdf"])
+
+    assert (code, out) == (1, "")
+    assert len(err.strip().splitlines()) == 1 and "the hook says no" in err
+    # Every file of the library is as it was, bar the machine-local flags file the undo leaves
+    # empty (and its lock file, which the flags protocol never deletes).
+    assert {p: b for p, b in _tree(git_repo).items() if not p.startswith(".arbor/")} == before
+    assert git(git_repo)("status", "--porcelain") == ""
+
+
+def test_split_source_needs_its_three_arguments(tmp_path):
+    code, out, err = run(["split-source", "--root", str(tmp_path), "--course", "Bio"])
+
+    assert (code, out) == (2, "")
+    assert "--path" in err
+
+
+def test_rename_lecture_reports_a_course_manifest_of_the_wrong_shape_in_one_line(git_repo, git, make_pdf):
+    from tests.test_lecture_rename import _lecture_library, _tree
+
+    _lecture_library(git_repo, git, make_pdf)
+    (git_repo / "Bio" / "arbor-course.json").write_text("[]")
+    before = _tree(git_repo)
+
+    code, out, err = run(
+        ["rename-lecture", "--root", str(git_repo), "--course", "Bio",
+         "--digest", "digests/2026-08-12.md", "--title", "Cardiac cycle"]
+    )
+
+    assert (code, out) == (1, "")
+    assert err == "Couldn't read Bio/arbor-course.json: it isn't a course manifest.\n"
+    assert _tree(git_repo) == before
+
+
+def test_rename_lecture_reports_a_locked_flags_file_in_one_line_and_changes_nothing(
+    git_repo, git, make_pdf, monkeypatch
+):
+    from arbor_worker import source_flags
+    from tests.test_lecture_rename import _lecture_library, _tree
+    from tests.test_source_flags import held_lock
+
+    _lecture_library(git_repo, git, make_pdf)
+    source_flags.set_flag(git_repo, "Bio/lec.pdf", "rebuild")
+    real_lock = source_flags._flags_lock
+    # Every take of the flags lock gives up fast (the journal's too, which comes first).
+    monkeypatch.setattr(source_flags, "_flags_lock", lambda path, _timeout: real_lock(path, 0.1))
+    before = _tree(git_repo)
+
+    with held_lock(git_repo):
+        code, out, err = run(
+            ["rename-lecture", "--root", str(git_repo), "--course", "Bio",
+             "--digest", "digests/2026-08-12.md", "--title", "Cardiac cycle"]
+        )
+
+    assert (code, out) == (1, "")
+    assert err == "Couldn't update the library's flags. Try again.\n"
+    assert _tree(git_repo) == before
+
+
+def test_apply_auto_names_prints_what_it_named_and_reports_each_source_it_could_not(git_repo, git, make_pdf):
+    from tests.test_lecture_rename import _tree, _two_flagged_sources
+
+    _two_flagged_sources(git_repo, git, make_pdf)  # Bio/a.pdf (Cell Respiration), Bio/b.pdf (Krebs Cycle)
+    hook = git_repo / ".git" / "hooks" / "commit-msg"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('#!/bin/sh\ngrep -q "Cell Respiration" "$1" && { echo "the hook says no" >&2; exit 1; }\nexit 0\n')
+    hook.chmod(0o755)
+    before = _tree(git_repo)
+
+    code, out, err = run(["apply-auto-names", "--root", str(git_repo)])
+
+    # The source after the failing one is named, and the answer says so on stdout ...
+    assert code == 1
+    assert out == '[{"from": "Bio/b.pdf", "to": "Bio/Krebs Cycle.pdf"}]\n'
+    assert (git_repo / "Bio" / "Krebs Cycle.pdf").is_file()
+    # ... while the failing one is named on stderr, one line each, and is exactly as it was.
+    lines = err.strip().splitlines()
+    assert len(lines) == 1 and lines[0].startswith("Couldn't name Bio/a.pdf after its title:")
+    assert "the hook says no" in lines[0]
+    assert (git_repo / "Bio" / "a.pdf").read_bytes() == before["Bio/a.pdf"]
+    assert git(git_repo)("status", "--porcelain") == ""
