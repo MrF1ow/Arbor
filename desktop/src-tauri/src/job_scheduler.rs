@@ -17,6 +17,12 @@
 //! - A sync owed in a library that has gone idle (its only queued job was cancelled, or
 //!   Sync now was pressed during another sync) is begun by `release_ready`.
 //! - A sync conflict keeps the library held until `conflict_resolved`.
+//! - A library-wide worker command (`JobScope::Command`: Replace, New lecture, the auto-names)
+//!   starts at once when nothing runs or waits in its library and the library is not held (a
+//!   sync running, or a sync conflict), and is `Refused` otherwise: it never queues. While it
+//!   runs, every job of its library waits behind it, so no job starts between the check and the
+//!   command. It takes no slot of the jobs-at-once cap and writes no jobs-running marker (see
+//!   `running_roots`).
 
 // The Tauri commands start using this in the next phase; until then only tests do.
 
@@ -40,13 +46,24 @@ pub enum JobScope {
     Class { root: String, course: String },
     /// A whole library. Remote (SSH) library jobs, which run one at a time.
     Library { root: String },
+    /// One library-wide worker command that commits to the library: Replace, New lecture or
+    /// the auto-names (RFC I5, I8, I9). It conflicts with everything in its library, like
+    /// `Library`, but it is not a queued job: see `JobScheduler::submit`.
+    Command { root: String },
 }
 
 impl JobScope {
     pub fn root(&self) -> &str {
         match self {
-            JobScope::Class { root, .. } | JobScope::Library { root } => root,
+            JobScope::Class { root, .. }
+            | JobScope::Library { root }
+            | JobScope::Command { root } => root,
         }
+    }
+
+    /// True for a library-wide worker command (`JobScope::Command`), which has no job row.
+    pub fn is_command(&self) -> bool {
+        matches!(self, JobScope::Command { .. })
     }
 
     /// Two scopes conflict when they share a root and either covers the whole library
@@ -83,6 +100,10 @@ pub enum Admit {
     Started,
     /// Waiting. `ahead` is its position in the queue: 0 is first in line.
     Queued { ahead: usize },
+    /// A library-wide command found its library busy: a job runs or waits in it, another command
+    /// runs, or it is held (a sync running, or a sync conflict). It is not in the queue and has
+    /// nothing to finish.
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +213,30 @@ impl LaunchSpec {
     }
 }
 
+/// The ticket and launch payload of a library-wide worker command (`JobScope::Command`), in the
+/// form `JobHub::submit` takes. The payload is a placeholder the scheduler drops at once: the
+/// caller runs the command itself and ends it with `JobHub::finish`. The ticket's `kind` and
+/// `trigger` are the ones every ticket needs; nothing reads them for a command.
+pub fn library_command(id: String, root: &str, selected_at: u128) -> (JobTicket, LaunchSpec) {
+    let ticket = JobTicket {
+        id,
+        scope: JobScope::Command { root: root.to_string() },
+        selected_at,
+        kind: JobKind::Update,
+        trigger: JobTrigger::Manual,
+    };
+    let placeholder = LaunchSpec::Update {
+        root: root.to_string(),
+        model: String::new(),
+        provider: String::new(),
+        selections: Vec::new(),
+        courses: Vec::new(),
+        trigger: JobTrigger::Manual,
+        transport: WorkerTransport::Local,
+    };
+    (ticket, placeholder)
+}
+
 impl JobKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -234,7 +279,25 @@ impl JobScheduler {
     /// It never starts ahead of an earlier ticket that could start itself (a cancel freed
     /// it and `release_ready` has not run yet): it queues behind it, so first in, first
     /// out holds even when the caller forgets `release_ready`.
+    ///
+    /// A `JobScope::Command` ticket never queues: it starts when no job runs or waits in its
+    /// library and the library is not held (`is_held`: a sync running, or a sync conflict), and
+    /// is `Refused` otherwise. A hold is busy like a job is. A sync conflict: Replace and the
+    /// auto-names rewrite `arbor-course.json`, the file a conflict usually names, and Continue
+    /// would write back the bytes it captured before the command ran. A sync that is only
+    /// running: it holds no repo lock until its worker reaches it, so a command admitted in
+    /// that window finds the lock free, runs and commits first, and the sync's conflict then
+    /// holds a library the command already changed. It has no launch payload, so the one the
+    /// caller stored for it is dropped either way. End it with `finish`.
     pub fn submit(&mut self, t: JobTicket) -> Admit {
+        if t.scope.is_command() {
+            self.specs.remove(&t.id);
+            if self.is_active_for(t.scope.root(), None) || self.is_held(t.scope.root()) {
+                return Admit::Refused;
+            }
+            self.running.push(t);
+            return Admit::Started;
+        }
         let position = self.queue.partition_point(|q| q.selected_at <= t.selected_at);
         let ahead = &self.queue[..position];
         let overtakes = ahead
@@ -430,9 +493,29 @@ impl JobScheduler {
             .any(|t| t.scope.conflicts_with(&probe))
     }
 
-    /// Ids of running jobs, in the order they started.
+    /// How many library-wide commands run now, in any library. They are not jobs, so
+    /// `running_ids` leaves them out; whatever must not interrupt one (the in-app updater's
+    /// restart) asks this.
+    pub fn commands_running(&self) -> usize {
+        self.running.iter().filter(|t| t.scope.is_command()).count()
+    }
+
+    /// True when a library-wide command (Replace, New lecture, the auto-names) runs in `root`.
+    /// Every job of that library waits for it, whatever its class.
+    pub fn command_running_in(&self, root: &str) -> bool {
+        self.running
+            .iter()
+            .any(|t| t.scope.is_command() && t.scope.root() == root)
+    }
+
+    /// Ids of running jobs, in the order they started. A library-wide command is not a job:
+    /// it has no row to reconcile and nothing to cancel.
     pub fn running_ids(&self) -> Vec<String> {
-        self.running.iter().map(|t| t.id.clone()).collect()
+        self.running
+            .iter()
+            .filter(|t| !t.scope.is_command())
+            .map(|t| t.id.clone())
+            .collect()
     }
 
     /// Every library the scheduler has something to say about: a job running or waiting, a
@@ -452,11 +535,15 @@ impl JobScheduler {
         roots
     }
 
-    /// Libraries that have at least one running job, each once, in root order.
+    /// Libraries that have at least one running job, each once, in root order. A library-wide
+    /// command is not a job here: this list decides where the jobs-running marker is written,
+    /// and the worker's own `apply-auto-names` and `rename-lecture` read that marker as "a job
+    /// runs" and do nothing. The command serialises with a sync by the repo lock instead.
     pub fn running_roots(&self) -> Vec<String> {
         let mut roots: Vec<String> = self
             .running
             .iter()
+            .filter(|t| !t.scope.is_command())
             .map(|t| t.scope.root().to_string())
             .collect();
         roots.sort();
@@ -496,7 +583,7 @@ impl JobScheduler {
             Some(course) => Some(course),
             None => match &t.scope {
                 JobScope::Class { course, .. } => Some(course.as_str()),
-                JobScope::Library { .. } => None,
+                JobScope::Library { .. } | JobScope::Command { .. } => None,
             },
         }
     }
@@ -558,7 +645,8 @@ impl JobScheduler {
 
     /// `earlier_waiting` are the queued tickets ahead of `t`.
     fn can_start(&self, t: &JobTicket, earlier_waiting: &[JobTicket]) -> bool {
-        self.running.len() < self.cap
+        // A running library-wide command takes no slot: it is not one of the jobs the cap limits.
+        self.running.iter().filter(|r| !r.scope.is_command()).count() < self.cap
             && !self.is_held(t.scope.root())
             && !self.running.iter().any(|r| r.scope.conflicts_with(&t.scope))
             && !earlier_waiting
@@ -1598,5 +1686,195 @@ mod tests {
     fn job_scheduler_can_live_in_managed_state() {
         fn assert_send<T: Send + 'static>() {}
         assert_send::<JobScheduler>();
+    }
+
+    // ---- library-wide worker commands (Replace, New lecture, the auto-names) ----------------
+
+    fn command(id: &str, root: &str) -> JobTicket {
+        tk(id, JobScope::Command { root: root.into() }, 1)
+    }
+
+    #[test]
+    fn job_scheduler_command_starts_in_an_idle_library_and_holds_it_until_it_finishes() {
+        let mut s = JobScheduler::new(3);
+        assert_eq!(s.submit(command("cmd", "/k")), Admit::Started);
+        assert!(s.is_active_for("/k", None), "the library reads as busy while it runs");
+        assert_eq!(s.running_in_library("/k"), 1, "the jobs-running marker follows this count");
+        assert!(!s.is_active_for("/other", None));
+
+        // A digest job of any class waits behind it: none starts between the check and the command.
+        assert_eq!(s.submit(tk("digest", cls("/k", "Bio"), 2)), Admit::Queued { ahead: 0 });
+        assert_eq!(s.submit(tk("other", cls("/other", "Bio"), 3)), Admit::Started);
+
+        let out = s.finish("cmd");
+        assert_eq!(ids(&out.release), vec!["digest"], "it starts the moment the command ends");
+        assert_eq!(s.running_in_library("/k"), 1);
+    }
+
+    #[test]
+    fn job_scheduler_command_is_refused_while_a_job_runs_or_waits_and_never_queues() {
+        let mut s = JobScheduler::new(1);
+        s.put_spec("cmd", study_spec("/k", "A", None));
+        assert_eq!(s.submit(tk("run", cls("/k", "A"), 1)), Admit::Started);
+        assert_eq!(s.submit(tk("wait", cls("/k", "B"), 2)), Admit::Queued { ahead: 0 });
+
+        assert_eq!(s.submit(command("cmd", "/k")), Admit::Refused, "a job runs in the library");
+        assert_eq!(queued_ids(&s), vec!["wait"], "the command is not in the queue");
+        assert_eq!(s.running_ids(), vec!["run"]);
+        assert!(s.take_spec("cmd").is_none(), "the payload stored for it is dropped");
+
+        // A queued job alone is enough to refuse it, in any class of the library.
+        let out = s.finish("run");
+        assert_eq!(ids(&out.release), vec!["wait"]);
+        assert_eq!(s.submit(command("cmd2", "/k")), Admit::Refused);
+        s.finish("wait");
+        assert_eq!(s.submit(command("cmd3", "/k")), Admit::Started);
+    }
+
+    #[test]
+    fn job_scheduler_command_is_refused_while_another_command_runs_in_the_library() {
+        let mut s = JobScheduler::new(3);
+        assert_eq!(s.submit(command("a", "/k")), Admit::Started);
+        assert_eq!(s.submit(command("b", "/k")), Admit::Refused);
+        assert_eq!(s.submit(command("c", "/other")), Admit::Started, "another library is free");
+    }
+
+    #[test]
+    fn job_scheduler_command_takes_no_slot_of_the_cap_and_starts_with_the_cap_full() {
+        let mut s = JobScheduler::new(1);
+        assert_eq!(s.submit(tk("run", cls("/other", "A"), 1)), Admit::Started, "the one slot is taken");
+        assert_eq!(s.submit(command("cmd", "/k")), Admit::Started, "a command needs no slot");
+
+        // The command does not use up the cap: freeing the one real job lets a waiting one in.
+        assert_eq!(s.submit(tk("next", cls("/third", "A"), 2)), Admit::Queued { ahead: 0 });
+        assert_eq!(ids(&s.finish("run").release), vec!["next"]);
+        assert_eq!(s.running_in_library("/k"), 1, "the command is still running");
+    }
+
+    #[test]
+    fn job_scheduler_command_is_not_a_job_to_cancel_or_reconcile() {
+        let mut s = JobScheduler::new(3);
+        assert_eq!(s.submit(tk("job", cls("/k", "A"), 1)), Admit::Started);
+        assert_eq!(s.submit(command("cmd", "/other")), Admit::Started);
+        assert_eq!(s.running_ids(), vec!["job"], "no row, no cancel file for the command");
+        assert!(s.running_ticket("cmd").is_some(), "but it can still be finished by id");
+        assert_eq!(
+            s.running_roots(),
+            vec!["/k".to_string()],
+            "the jobs-running marker is for jobs: the worker reads it as 'a job runs' and does nothing"
+        );
+    }
+
+    #[test]
+    fn job_scheduler_command_is_refused_while_the_library_is_held_for_a_sync_conflict() {
+        let mut s = JobScheduler::new(3);
+        s.hold_for_conflict("/k");
+
+        assert_eq!(s.submit(command("cmd", "/k")), Admit::Refused, "a held library is busy");
+        assert_eq!(s.running_in_library("/k"), 0, "nothing was registered");
+        assert!(queued_ids(&s).is_empty(), "and nothing waits");
+        assert_eq!(s.submit(command("other", "/other")), Admit::Started, "another library is free");
+
+        s.conflict_resolved("/k");
+        assert_eq!(s.submit(command("again", "/k")), Admit::Started, "the hold is lifted");
+    }
+
+    #[test]
+    fn job_scheduler_command_is_refused_while_a_sync_is_running_in_the_library() {
+        // A sync the scheduler began holds nothing until its worker reaches the repo lock, so a
+        // command admitted beside it could run first and commit into the library the sync's
+        // conflict then holds. Any hold refuses, a running sync as a conflict does.
+        let mut s = JobScheduler::new(3);
+        assert!(s.begin_sync("/k", SyncKind::Manual));
+
+        assert_eq!(s.submit(command("cmd", "/k")), Admit::Refused, "a running sync holds the library");
+        assert_eq!(s.running_in_library("/k"), 0, "nothing was registered");
+        assert!(queued_ids(&s).is_empty(), "and nothing waits");
+        assert_eq!(s.submit(command("other", "/other")), Admit::Started, "another library is free");
+
+        s.sync_done("/k", SyncOutcome::Ok);
+        assert_eq!(s.submit(command("again", "/k")), Admit::Started, "the sync ended: the library is free");
+    }
+
+    #[test]
+    fn job_scheduler_command_is_refused_while_an_owed_sync_has_begun_after_a_job_ended() {
+        // The same hold by the other way in: the sync owed by a job's commit begins when the job's
+        // last ticket ends, before its worker has the repo lock.
+        let mut s = JobScheduler::new(3);
+        assert_eq!(s.submit(tk("job", cls("/k", "A"), 1)), Admit::Started);
+        s.note_commit("/k");
+        let out = s.finish("job");
+        assert!(out.sync_now.is_some(), "the owed sync began at once");
+        assert!(s.is_held("/k"));
+
+        assert_eq!(s.submit(command("cmd", "/k")), Admit::Refused);
+    }
+
+    #[test]
+    fn job_scheduler_command_is_only_ever_started_or_refused_never_queued() {
+        // Every state a library can be in when a command asks: the caller finishes a ticket it
+        // started and has nothing to finish for a refused one, so a queued command would be an
+        // orphan nobody ends.
+        type Setup = fn(&mut JobScheduler);
+        let states: Vec<(&str, Setup)> = vec![
+            ("idle", |_| {}),
+            ("a job runs in the library", |s| {
+                s.submit(tk("run", cls("/k", "A"), 1));
+            }),
+            ("a job waits in the library", |s| {
+                s.submit(tk("fill", cls("/other", "A"), 1));
+                s.submit(tk("wait", cls("/k", "A"), 2));
+            }),
+            ("the cap is full elsewhere", |s| {
+                s.submit(tk("fill", cls("/other", "A"), 1));
+            }),
+            ("a command runs", |s| {
+                s.submit(command("first", "/k"));
+            }),
+            ("a sync runs", |s| {
+                s.begin_sync("/k", SyncKind::Manual);
+            }),
+            ("a sync is owed", |s| {
+                s.note_commit("/k");
+            }),
+            ("a conflict holds it", |s| s.hold_for_conflict("/k")),
+        ];
+        for (name, setup) in states {
+            let mut s = JobScheduler::new(1);
+            setup(&mut s);
+            let admit = s.submit(command("cmd", "/k"));
+            assert!(
+                matches!(admit, Admit::Started | Admit::Refused),
+                "{name}: a command was {admit:?}"
+            );
+            assert!(
+                !queued_ids(&s).contains(&"cmd".to_string()),
+                "{name}: a command never sits in the queue"
+            );
+        }
+    }
+
+    #[test]
+    fn job_scheduler_commands_running_counts_commands_but_not_jobs() {
+        let mut s = JobScheduler::new(3);
+        assert_eq!(s.commands_running(), 0);
+        assert_eq!(s.submit(tk("job", cls("/k", "A"), 1)), Admit::Started);
+        assert_eq!(s.commands_running(), 0, "a job is not a command");
+        assert_eq!(s.submit(command("cmd", "/other")), Admit::Started);
+        assert_eq!(s.commands_running(), 1);
+        assert_eq!(s.submit(command("refused", "/k")), Admit::Refused);
+        assert_eq!(s.commands_running(), 1, "a refused command never ran");
+        assert_eq!(s.running_ids(), vec!["job"], "running_ids still leaves the command out");
+        s.finish("cmd");
+        assert_eq!(s.commands_running(), 0);
+    }
+
+    #[test]
+    fn job_scheduler_a_manual_sync_waits_for_a_running_command() {
+        let mut s = JobScheduler::new(3);
+        assert_eq!(s.submit(command("cmd", "/k")), Admit::Started);
+        assert!(!s.begin_sync("/k", SyncKind::Manual), "the sync is owed, not started");
+        let out = s.finish("cmd");
+        assert_eq!(out.sync_now, Some(("/k".to_string(), SyncKind::Manual)));
     }
 }

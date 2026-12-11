@@ -3,6 +3,7 @@ use crate::db;
 use crate::usage_cache;
 use crate::job_scheduler::{Admit, JobKind, JobScope, JobTicket, LaunchSpec, RemoveOnDrop};
 use crate::jobs::{self, JobHub, JobTrigger, ManualSync};
+use crate::reading_state;
 use crate::search::{self, SearchHit};
 use crate::secrets::{self, OsSecretStore};
 use crate::remote_job::RemoteOps;
@@ -2336,11 +2337,11 @@ pub(crate) mod source_flags {
     }
 }
 
-/// What `classify_import` says with an SSH worker (D23).
-pub(crate) const CLASSIFY_REMOTE_MESSAGE: &str = "Not available with a remote worker yet";
+/// What `classify_import` and every lecture command say with an SSH worker (D23, Q80).
+pub(crate) const REMOTE_UNAVAILABLE_MESSAGE: &str = "Not available with a remote worker yet";
 
 fn classify_import_blocked(remote: bool) -> Option<String> {
-    remote.then(|| CLASSIFY_REMOTE_MESSAGE.to_string())
+    remote.then(|| REMOTE_UNAVAILABLE_MESSAGE.to_string())
 }
 
 fn build_classify_import_argv(
@@ -2409,6 +2410,672 @@ pub async fn classify_import(
         run_worker_json_app(&app, &refs)
     })
     .await
+}
+
+// ---- lecture commands: Replace, New lecture, Keep progress, the auto-names (RFC I5, I8, I9) ----
+//
+// Replace, New lecture and the auto-names run a worker command that commits to the library and
+// moves or removes files, so no digest job may run beside them. Each one registers with the job
+// scheduler as a library-wide job (`JobScope::Command`) for as long as it runs: the check "no job
+// runs or waits, and the library is not held" and the start of the command are one
+// step under the scheduler's lock, a digest job submitted meanwhile waits behind it (Q71, Q94).
+// A library held in any way is as busy as one with a job: a sync running, or a sync conflict. The
+// command is refused with the same words. A sync the scheduler has begun holds no repo lock until
+// its worker reaches `repo_lock`, so a command admitted beside it would find the lock free, run
+// and commit first, and the sync's conflict would then hold a library the command already
+// changed. The hold is looked at twice: when the command registers, and again once it has the
+// repo lock (`LibraryCommand::run_after`), because a sync the app did not start (a committer's
+// own sync after its commit) may have ended in a conflict while the command waited. The hub
+// writes no jobs-running marker for a command: the worker's own `apply-auto-names` reads that
+// marker as "a job runs" and does nothing, so the command serialises with such a sync by the
+// repo lock instead. Before the worker starts, the command waits for it, as a job's launch does
+// (`jobs::wait_for_repo_lock_unless`). Keep progress only edits this machine's flags file, so
+// it needs no job check.
+
+const LIBRARY_BUSY_REPLACE: &str = "A job is running in this library. Replace the lecture when it finishes.";
+const LIBRARY_BUSY_NEW_LECTURE: &str = "A job is running in this library. Try again when it finishes.";
+
+/// How long a worker command may run: Replace and New lecture commit once (and Replace
+/// reindexes the class); the auto-names commit once per file.
+const REPLACE_LECTURE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+const SPLIT_SOURCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+const APPLY_AUTO_NAMES_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// What `replace_lecture` returns (RFC I5): the lecture that was reset and what was removed from
+/// it. The TS side reads `digest_file` (`digests/<stem>.md`) and the four counts of `removed`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplaceLectureResult {
+    pub digest_file: String,
+    pub removed: ReplaceRemoved,
+}
+
+/// What a Replace removed, as counts: the lecture's cards, its quiz questions, the concept-map
+/// nodes that lost their last lecture, and the confirming user's progress entries.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplaceRemoved {
+    pub cards: u64,
+    pub questions: u64,
+    pub nodes: u64,
+    pub progress: u64,
+}
+
+/// One source moved to a new name, both paths relative to the library root (RFC I8, I9).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SourceMove {
+    pub from: String,
+    pub to: String,
+}
+
+/// What `apply_auto_names` returns (RFC I9): the sources it renamed, and one line for each
+/// source it could not name. Both can be set: the moves made stay made, and the failed sources
+/// keep their flag, so the next idle tries them again. `moves` is empty while a job runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AutoNamesResult {
+    pub moves: Vec<SourceMove>,
+    pub failures: Vec<String>,
+}
+
+/// What a worker process printed and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerOutput {
+    stdout: String,
+    stderr: String,
+    /// `None` when a signal ended the process.
+    code: Option<i32>,
+}
+
+/// How long `run_worker_capture` lets a reader finish after the worker has exited. Everything the
+/// worker wrote is already in its pipes by then, so this only covers a reader thread that has not
+/// yet drained them.
+const CAPTURE_READER_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// One of a worker's pipes, read on its own thread into a buffer the caller can take at any
+/// time: a pipe that never reaches its end (a grandchild holds it open) must not take what was
+/// already read with it.
+struct PipeReader {
+    read: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl PipeReader {
+    fn start(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+        let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = std::sync::Arc::clone(&read);
+        let thread = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => kept.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        PipeReader { read, thread }
+    }
+
+    /// What has been read so far, decoded as the worker's output is everywhere else.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.read.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    }
+}
+
+/// Wait until both readers have reached the end of their pipes, or `until`. True when they did.
+fn readers_finished_by(readers: [&PipeReader; 2], until: Instant) -> bool {
+    loop {
+        if readers.iter().all(|reader| reader.thread.is_finished()) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Run a worker command to its end and keep all three of its results. `run_worker_json` keeps
+/// only the JSON line, which loses the failure lines of an `apply-auto-names` that renamed some
+/// files and failed on others. The process leads its own group, so a deadline also stops what
+/// it started.
+///
+/// After the worker has exited the call waits only `CAPTURE_READER_GRACE` for the readers: a
+/// grandchild that inherited the pipes (a git or ssh helper that outlives the worker) keeps them
+/// open, and waiting for their end would keep the command, and the library registered for it,
+/// for as long as that grandchild lives, though nothing more can come out of the worker. What was
+/// read is returned and the readers are left to end on their own.
+///
+/// Nothing is signalled once the worker has been reaped. Its pid is free then, and a process
+/// group that has taken the number since would be killed by `kill(-pid)`; the group is stopped
+/// only on the deadline path, where the unreaped leader still holds the number. (Detecting the
+/// exit without reaping, `waitid(WNOWAIT)`, would keep the group addressable, but its `siginfo`
+/// is read differently on Linux and macOS and a leftover helper is not worth that.)
+fn run_worker_capture(
+    app_dir: &Path,
+    sub_args: &[&str],
+    extra_env: &[(&str, &str)],
+    deadline: std::time::Duration,
+) -> Result<WorkerOutput, String> {
+    let sidecar = if std::env::var("ARBOR_WORKER_NO_SIDECAR").as_deref() == Ok("1") {
+        None
+    } else {
+        worker::packaged_sidecar()
+    };
+    let argv = worker::resolve_worker_argv(
+        &|key| std::env::var(key).ok(),
+        &worker::default_python_dir(app_dir),
+        sub_args,
+        sidecar.as_deref(),
+    );
+    if let Some(error) = worker::uv_project_missing_error(&argv) {
+        return Err(error);
+    }
+    let mut command = worker::worker_command(&argv[0]);
+    command
+        .args(&argv[1..])
+        .env("PATH", worker::process_path_for_spawn())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    secrets::apply_env_pairs(&mut command, extra_env);
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("failed to launch worker: {e}"))?;
+    let stdout = child.stdout.take().ok_or("worker stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("worker stderr unavailable")?;
+    let read_stdout = PipeReader::start(stdout);
+    let read_stderr = PipeReader::start(stderr);
+    let deadline_at = Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline_at => {
+                worker::kill_worker_tree(&mut child);
+                let _ = child.wait();
+                // The readers end on EOF by themselves; a surviving grandchild could hold the
+                // pipes open, so they are not joined.
+                let sub0 = sub_args.first().copied().unwrap_or("");
+                return Err(format!("worker timed out after {}s: {sub0}", deadline.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => return Err(format!("failed waiting on worker: {error}")),
+        }
+    };
+    // The worker is gone and reaped. A pipe someone else still holds is not waited for, and no
+    // signal goes to a group whose leader's pid is free (see the doc above).
+    readers_finished_by([&read_stdout, &read_stderr], Instant::now() + CAPTURE_READER_GRACE);
+    Ok(WorkerOutput {
+        stdout: read_stdout.text(),
+        stderr: read_stderr.text(),
+        code: status.code(),
+    })
+}
+
+/// The non-empty lines the worker wrote to stderr.
+fn stderr_lines(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// What a lecture command says when its worker did not succeed. A refusal is exit 1 with one
+/// line on stderr and that line is the message; any other end names the exit code.
+fn worker_failure_message(output: &WorkerOutput) -> String {
+    let lines = stderr_lines(&output.stderr);
+    match (output.code, lines.last()) {
+        (Some(1), Some(line)) => line.clone(),
+        (Some(code), Some(line)) => format!("worker failed (exit {code}): {line}"),
+        (None, Some(line)) => format!("worker was stopped: {line}"),
+        (Some(code), None) => format!("worker failed (exit {code})"),
+        (None, None) => "worker was stopped".to_string(),
+    }
+}
+
+/// The JSON a worker command printed, or what it refused with.
+fn lecture_command_json(output: &WorkerOutput) -> Result<serde_json::Value, String> {
+    if output.code != Some(0) {
+        return Err(worker_failure_message(output));
+    }
+    worker::parse_worker_json_output(&output.stdout, &output.stderr, output.code)
+}
+
+/// What every per-source failure line of `apply-auto-names` starts with (`lecture_rename.py`:
+/// "Couldn't name <path> after its title: ..." and "Couldn't finish an earlier change to <path>:
+/// ..."). Its stderr holds other lines too, which are no failure of a source: `uv run` reports a
+/// rebuilt environment there.
+const AUTO_NAME_FAILURE_PREFIX: &str = "Couldn't ";
+
+/// The per-source failure lines of an `apply-auto-names` that ended in an error.
+fn auto_name_failure_lines(stderr: &str) -> Vec<String> {
+    let mut lines = stderr_lines(stderr);
+    lines.retain(|line| line.starts_with(AUTO_NAME_FAILURE_PREFIX));
+    lines
+}
+
+/// `apply-auto-names`, read: a clean run, a run that named some sources and failed on others
+/// (exit 1, the moves still on stdout, one failure line each on stderr: a partial success), or a
+/// failure with nothing named. Only the worker's failure lines (`AUTO_NAME_FAILURE_PREFIX`) are
+/// failures of sources. An error that is none of them (the library can't be written, an unknown
+/// end) is the worker's last line, so a failure is never reported as nothing.
+fn auto_names_result(output: &WorkerOutput) -> Result<AutoNamesResult, String> {
+    let moves = worker::parse_worker_json_output(&output.stdout, "", Some(0))
+        .ok()
+        .and_then(|value| serde_json::from_value::<Vec<SourceMove>>(value).ok());
+    match (output.code, moves) {
+        (Some(0), Some(moves)) => Ok(AutoNamesResult { moves, failures: Vec::new() }),
+        (Some(0), None) => Err("The worker's answer to apply-auto-names was not a list of moves.".into()),
+        (_, Some(moves)) => {
+            let mut failures = auto_name_failure_lines(&output.stderr);
+            if failures.is_empty() {
+                failures.push(worker_failure_message(output));
+            }
+            Ok(AutoNamesResult { moves, failures })
+        }
+        (_, None) => {
+            let lines = auto_name_failure_lines(&output.stderr);
+            if output.code == Some(1) && !lines.is_empty() {
+                Err(lines.join("\n"))
+            } else {
+                Err(worker_failure_message(output))
+            }
+        }
+    }
+}
+
+/// Everything a lecture command needs from the app, so a test can stand in for each part (the
+/// app's own are built by `with_lecture_env`).
+struct LectureEnv<'a> {
+    /// The saved worker runs over SSH (D23): every lecture command refuses.
+    remote: bool,
+    hub: &'a JobHub,
+    sink: &'a dyn jobs::EventSink,
+    /// What to launch or sync now that a command ended and freed the library's waiting jobs.
+    advance: &'a dyn Fn(jobs::Next),
+    /// Run one worker command to its end.
+    run_worker: &'a dyn Fn(&[&str], std::time::Duration) -> Result<WorkerOutput, String>,
+    /// How long to wait for the repo lock, and for the flags lock.
+    repo_lock_timeout: std::time::Duration,
+    flags_lock_timeout: std::time::Duration,
+}
+
+/// A library-wide command registered with the scheduler. It ends, and the scheduler's waiting
+/// jobs and owed sync are let go, when this drops, so an early return or a panic never leaves
+/// the library blocked.
+struct LibraryCommand<'a> {
+    env: &'a LectureEnv<'a>,
+    id: String,
+    root: String,
+}
+
+impl<'a> LibraryCommand<'a> {
+    /// Register the command, or `None` when the library is busy: a job runs or waits in it,
+    /// another command runs, or the library is held (a sync running, or a sync conflict). The
+    /// check and the start are one step, so no job or sync can start between them.
+    fn begin(env: &'a LectureEnv<'a>, root: &str) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = format!(
+            "lecture-command-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let (ticket, placeholder) =
+            crate::job_scheduler::library_command(id.clone(), root, jobs::now_nanos());
+        match env.hub.submit(ticket, placeholder, env.sink) {
+            Admit::Started => Some(LibraryCommand { env, id, root: root.to_string() }),
+            Admit::Refused => None,
+            Admit::Queued { .. } => {
+                // `JobScheduler::submit` never queues a command (a scheduler test pins that), so
+                // this arm cannot run. If a change to the scheduler ever got here, the ticket
+                // must not stay behind: nobody holds a registration to finish it with.
+                debug_assert!(false, "the scheduler queued a library-wide command");
+                withdraw_queued_command(env, &id);
+                None
+            }
+        }
+    }
+
+    /// Run a worker command under the registration: wait for the repo lock first, then run
+    /// `before_worker` (a change the command makes itself, so it happens only once the command
+    /// will really run: a lock that stays held fails it with nothing changed), then the worker.
+    ///
+    /// `Ok(None)` means the library came to be held while the command waited for the lock (a sync
+    /// the app did not start, a committer's, ended in a conflict): `begin` admitted it, the hold
+    /// is newer. Nothing ran and nothing changed, `before_worker` included; the caller refuses
+    /// as it does for a hold that `begin` saw.
+    fn run_after(
+        &self,
+        before_worker: impl FnOnce() -> Result<(), String>,
+        sub_args: &[&str],
+        deadline: std::time::Duration,
+    ) -> Result<Option<WorkerOutput>, String> {
+        let started = Instant::now();
+        let timeout = self.env.repo_lock_timeout;
+        if !jobs::wait_for_repo_lock_unless(Path::new(&self.root), || started.elapsed() >= timeout) {
+            return Err("The library is busy. Try again in a moment.".into());
+        }
+        if self.library_is_held() {
+            return Ok(None);
+        }
+        before_worker()?;
+        (self.env.run_worker)(sub_args, deadline).map(Some)
+    }
+
+    /// `run_after` with nothing to do between the lock wait and the worker.
+    fn run(
+        &self,
+        sub_args: &[&str],
+        deadline: std::time::Duration,
+    ) -> Result<Option<WorkerOutput>, String> {
+        self.run_after(|| Ok(()), sub_args, deadline)
+    }
+
+    /// Whether the library is held now: a sync runs in it or a sync conflict holds it. The
+    /// conflict has two signs, because either can come first: the sync writes its session file
+    /// (`.arbor/sync-conflict.json`) and lets go of the repo lock, and only then does the hub
+    /// hear the sync's outcome (the session file is the hold signal, Q39); a hub that already
+    /// holds the library has heard it. Any one is a hold.
+    fn library_is_held(&self) -> bool {
+        sync_conflict_session_exists(&self.root) || self.env.hub.read(|sched| sched.is_held(&self.root))
+    }
+
+    /// Tell the hub what a finished command printed, so a sync conflict it caused holds the library.
+    fn note_result(&self, result: &Result<serde_json::Value, String>) {
+        self.env.hub.note_worker_result(&self.root, result, self.env.sink);
+    }
+}
+
+impl Drop for LibraryCommand<'_> {
+    fn drop(&mut self) {
+        let next = self.env.hub.finish(&self.id, self.env.sink);
+        (self.env.advance)(next);
+    }
+}
+
+/// Whether `root` has an open sync conflict session. The same file `jobs::conflict_session_exists`
+/// reads for the hub (that one is private to `jobs.rs`, outside this change's write scope).
+fn sync_conflict_session_exists(root: &str) -> bool {
+    Path::new(root).join(".arbor").join("sync-conflict.json").is_file()
+}
+
+/// Take a command ticket the scheduler left waiting out of the queue again, and start what its
+/// leaving frees. No job row exists for it, so the queue is all there is to clean.
+fn withdraw_queued_command(env: &LectureEnv, id: &str) {
+    let (_outcome, next) = env.hub.cancel(id, env.sink);
+    (env.advance)(next);
+}
+
+/// A digest key as the worker takes it, `digests/<stem>.md`, from either form the UI has: that,
+/// or the library-wide ID `<class>/digests/<stem>.md`.
+fn lecture_digest_key(course: &str, digest: &str) -> Result<String, String> {
+    let parts: Vec<&str> = digest.split('/').collect();
+    let key = match parts.as_slice() {
+        ["digests", file] => format!("digests/{file}"),
+        [owner, "digests", file] if *owner == course => format!("digests/{file}"),
+        _ => return Err("Invalid digest path".into()),
+    };
+    let file = parts[parts.len() - 1];
+    validate_path_component(file, "digest file")?;
+    if !file.ends_with(".md") {
+        return Err("Invalid digest path".into());
+    }
+    Ok(key)
+}
+
+/// A source's path relative to the library root, inside the class: `<class>/.../<file>`.
+fn validate_lecture_source_path(course: &str, path: &str) -> Result<(), String> {
+    let relative = Path::new(path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || !path.starts_with(&format!("{course}/"))
+        || path.len() <= course.len() + 1
+    {
+        return Err("Invalid path".into());
+    }
+    Ok(())
+}
+
+fn refuse_remote(env: &LectureEnv) -> Result<(), String> {
+    if env.remote {
+        return Err(REMOTE_UNAVAILABLE_MESSAGE.into());
+    }
+    Ok(())
+}
+
+/// Replace a lecture (RFC I5, D18): clear its reading state, then run `replace-lecture`, which
+/// removes its cards, questions, progress and title, flags the source `rebuild`, and commits.
+/// Safe to run twice. Refused while any job runs or waits in the library, or it is held (a sync
+/// running, or a sync conflict).
+fn replace_lecture_in(
+    env: &LectureEnv,
+    root: &str,
+    course: &str,
+    digest: &str,
+) -> Result<ReplaceLectureResult, String> {
+    refuse_remote(env)?;
+    validate_path_component(course, "course name")?;
+    let key = lecture_digest_key(course, digest)?;
+    let lecture_id = format!("{course}/{key}");
+    let Some(command) = LibraryCommand::begin(env, root) else {
+        return Err(LIBRARY_BUSY_REPLACE.into());
+    };
+    // The reading-state entry goes before the worker (Q30): the worker's part can run again, this
+    // one only finds nothing to remove. It goes once the repo lock is won, not before the wait,
+    // so a lock that stays held fails the Replace with the lecture still read.
+    let args = ["replace-lecture", "--root", root, "--course", course, "--digest", &key];
+    let ran = command.run_after(
+        || reading_state::remove_reading_entry_sync(root, &lecture_id).map(|_| ()),
+        &args,
+        REPLACE_LECTURE_DEADLINE,
+    );
+    let result = match ran {
+        Ok(Some(output)) => lecture_command_json(&output),
+        // The library came to be held while the command waited for the repo lock: nothing ran.
+        Ok(None) => return Err(LIBRARY_BUSY_REPLACE.into()),
+        Err(message) => Err(message),
+    };
+    command.note_result(&result);
+    serde_json::from_value(result?).map_err(|e| format!("invalid worker answer: {e}"))
+}
+
+/// New lecture (RFC I8): move a source to `<name>-2.<ext>`, flagged for its auto-name, so the next
+/// update digests it as a new file. Refused while any job runs or waits in the library, or it is
+/// held (a sync running, or a sync conflict).
+fn split_source_in(
+    env: &LectureEnv,
+    root: &str,
+    course: &str,
+    path: &str,
+) -> Result<SourceMove, String> {
+    refuse_remote(env)?;
+    validate_path_component(course, "course name")?;
+    validate_lecture_source_path(course, path)?;
+    let Some(command) = LibraryCommand::begin(env, root) else {
+        return Err(LIBRARY_BUSY_NEW_LECTURE.into());
+    };
+    let args = ["split-source", "--root", root, "--course", course, "--path", path];
+    let result = match command.run(&args, SPLIT_SOURCE_DEADLINE) {
+        Ok(Some(output)) => lecture_command_json(&output),
+        // The library came to be held while the command waited for the repo lock: nothing ran.
+        Ok(None) => return Err(LIBRARY_BUSY_NEW_LECTURE.into()),
+        Err(message) => Err(message),
+    };
+    command.note_result(&result);
+    serde_json::from_value(result?).map_err(|e| format!("invalid worker answer: {e}"))
+}
+
+/// Keep progress (RFC I8, Q67): a "Replace not finished" source keeps the lecture's progress and
+/// is rebuilt: its `replace_pending` flag becomes `rebuild`. It edits only this machine's flags
+/// file, so it asks the worker for nothing and works whatever state the lecture's digest is in.
+/// Like the import's flag writes it takes the repo lock before the flags lock, never the other
+/// way round, and a flags lock that stays held fails it with nothing changed. A source that is
+/// not `replace_pending` is left as it is.
+fn keep_progress_in(env: &LectureEnv, root: &str, course: &str, path: &str) -> Result<(), String> {
+    refuse_remote(env)?;
+    validate_path_component(course, "course name")?;
+    validate_lecture_source_path(course, path)?;
+    let _repo_lock = hold_repo_lock(Path::new(root), env.repo_lock_timeout)?;
+    source_flags::update_flags_within(
+        root,
+        path,
+        |flags| {
+            if flags.replace_pending {
+                flags.replace_pending = false;
+                flags.rebuild = true;
+            }
+        },
+        env.flags_lock_timeout,
+    )?;
+    Ok(())
+}
+
+/// Name flagged sources after their lectures (RFC I9, D19). Does nothing while a job runs or
+/// waits in the library or it is held (a sync running, or a sync conflict), whoever asked: that
+/// returns the same empty result as a run with nothing to name. Names some and fails on
+/// others: the moves are returned with one line per failure, which is a partial success; nothing
+/// named and something failed is an error carrying those lines.
+fn apply_auto_names_in(env: &LectureEnv, root: &str) -> Result<AutoNamesResult, String> {
+    refuse_remote(env)?;
+    let Some(command) = LibraryCommand::begin(env, root) else {
+        return Ok(AutoNamesResult::default());
+    };
+    let Some(output) = command.run(&["apply-auto-names", "--root", root], APPLY_AUTO_NAMES_DEADLINE)? else {
+        // The library came to be held while the command waited for the repo lock: nothing ran.
+        return Ok(AutoNamesResult::default());
+    };
+    let result = auto_names_result(&output);
+    command.note_result(&match &result {
+        Ok(done) => Ok(serde_json::to_value(&done.moves).unwrap_or_default()),
+        Err(message) => Err(message.clone()),
+    });
+    result
+}
+
+/// Build the app's `LectureEnv` for one library and run `f` with it.
+fn with_lecture_env<T>(
+    app: &tauri::AppHandle,
+    root: &str,
+    f: impl FnOnce(&LectureEnv) -> Result<T, String>,
+) -> Result<T, String> {
+    let hub = app.state::<JobHub>();
+    let run_worker = |sub_args: &[&str], deadline: std::time::Duration| {
+        let pairs = worker_env_pairs(app, sub_args);
+        let refs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        run_worker_capture(&repo_dir(app), sub_args, &refs, deadline)
+    };
+    let advance = |next: jobs::Next| worker::advance(app, next);
+    let env = LectureEnv {
+        remote: root_is_remote(app, root),
+        hub: &hub,
+        sink: app,
+        advance: &advance,
+        run_worker: &run_worker,
+        repo_lock_timeout: REPO_LOCK_WAIT,
+        flags_lock_timeout: source_flags::LOCK_TIMEOUT,
+    };
+    f(&env)
+}
+
+/// Replace a lecture: its reading state, cards, quiz questions, the confirming user's progress
+/// and its title are removed, and its source is flagged for a full rebuild (RFC D18). `digest`
+/// is `digests/<stem>.md` or `<class>/digests/<stem>.md`. Returns `{digest_file, removed:
+/// {cards, questions, nodes, progress}}`. Rejects with the worker's one-line refusal (the source
+/// file is missing, the file has more than one lecture, ...), with "A job is running in this
+/// library. Replace the lecture when it finishes." while any job runs or waits in the library, a
+/// sync runs in it or a sync conflict holds it (nothing is changed), with "The library is busy.
+/// Try again in a moment." when a sync keeps the repo lock past the wait (the lecture's reading
+/// state is kept),
+/// and with "Not available with a remote worker yet" on an SSH worker.
+#[tauri::command]
+pub async fn replace_lecture(
+    app: tauri::AppHandle,
+    root: String,
+    course: String,
+    digest: String,
+) -> Result<ReplaceLectureResult, String> {
+    spawn_blocking_cmd(move || {
+        with_lecture_env(&app, &root, |env| replace_lecture_in(env, &root, &course, &digest))
+    })
+    .await
+}
+
+/// New lecture: move a source of the class to `<name>-2.<ext>` so the next update digests it as
+/// a new file; the old lecture stays as a lecture whose source is gone. `path` is the source's
+/// path from the library root. Returns `{from, to}`, both from the library root. Rejects with
+/// the worker's one-line refusal ("Invalid path", ...), with "A job is running in this library.
+/// Try again when it finishes." while any job runs or waits in the library, a sync runs in it or
+/// a sync conflict holds it, and with "Not available with a remote worker yet" on an SSH worker.
+/// The caller suppresses the folder watcher and refreshes the library queries; no toast.
+#[tauri::command]
+pub async fn split_source(
+    app: tauri::AppHandle,
+    root: String,
+    course: String,
+    path: String,
+) -> Result<SourceMove, String> {
+    spawn_blocking_cmd(move || {
+        with_lecture_env(&app, &root, |env| split_source_in(env, &root, &course, &path))
+    })
+    .await
+}
+
+/// Keep progress on a "Replace not finished" source: the flag `replace_pending` becomes
+/// `rebuild`, and the source is digested again into its lecture, which keeps its progress.
+/// Returns nothing. Rejects, changing nothing, with "Couldn't update the library's flags. Try
+/// again." when the flags file stays locked, with "The library is busy. Try again in a moment."
+/// when a sync or another writer holds the repo lock past the wait, with "The library's flags
+/// file <path> is damaged, …" when that file can't be read, and with "Not available with a
+/// remote worker yet" on an SSH worker. Works when the lecture's digest file is gone.
+#[tauri::command]
+pub async fn keep_progress(
+    app: tauri::AppHandle,
+    root: String,
+    course: String,
+    path: String,
+) -> Result<(), String> {
+    spawn_blocking_cmd_unit(move || {
+        with_lecture_env(&app, &root, |env| keep_progress_in(env, &root, &course, &path))
+    })
+    .await
+}
+
+/// Name every flagged source after its lecture's title (RFC I9). The caller runs it at start and
+/// each time the library has gone from busy to idle, with the folder watcher suppressed, and
+/// refreshes the library queries when `moves` is not empty. "Idle" means the library's
+/// `arbor://sync-state` is idle with 0 running, that is, after the job's own sync: a call at
+/// `arbor://job-finished` comes while that sync has begun, so it is skipped. This call itself
+/// registers as a library-wide command, so it makes the library emit `{idle, running: 1}` and
+/// then `{idle, running: 0}`, the same edge a job that ends without a commit makes: the caller
+/// must not take its own call's edge as a new busy-to-idle (ignore the library's sync-state
+/// edges while its own call is in flight; the command emits its `{idle, running: 0}` before
+/// it returns), or every call asks for the next one without end. Returns
+/// `{moves: [{from, to}], failures: [line]}`: `moves` is empty while a job runs or waits, a sync
+/// runs or a sync conflict holds the library (nothing was done, and the result does not say so:
+/// an empty result may mean the call was skipped, so ask again at the next idle) and when no
+/// source needed a name; `failures` has a line for each source that could not be named while
+/// others were (those keep their flag and are tried again at the next idle). Rejects with the
+/// failure lines when nothing could be named, and with "Not available with a remote worker yet"
+/// on an SSH worker, where the caller never asks.
+#[tauri::command]
+pub async fn apply_auto_names(
+    app: tauri::AppHandle,
+    root: String,
+) -> Result<AutoNamesResult, String> {
+    spawn_blocking_cmd(move || with_lecture_env(&app, &root, |env| apply_auto_names_in(env, &root)))
+        .await
 }
 
 #[tauri::command]
@@ -6775,6 +7442,1796 @@ mod tests {
         rust_update(&root, "Biology/a.pdf", |f| f.auto_name = true).unwrap();
         assert_eq!(flags_of(&root, "Biology/a.pdf"), only(|f| f.auto_name = true));
     }
+
+    // ---- lecture commands (RFC I5, I8, I9, D23, Q71, Q80, Q94, Q149, Q150, Q167, Q218) ---------
+
+    #[derive(Default)]
+    struct EventLog(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+
+    impl jobs::EventSink for EventLog {
+        fn send(&self, event: &str, payload: serde_json::Value) {
+            self.0.lock().unwrap().push((event.to_string(), payload));
+        }
+    }
+
+    impl EventLog {
+        fn names(&self) -> Vec<String> {
+            self.0.lock().unwrap().iter().map(|(name, _)| name.clone()).collect()
+        }
+    }
+
+    type FakeWorker<'a> = &'a (dyn Fn(&[&str], Duration) -> Result<WorkerOutput, String> + Sync);
+
+    /// The scheduler a command registers with, an event log, and what ending a command let go.
+    struct LectureHarness {
+        hub: JobHub,
+        events: EventLog,
+        advanced: std::sync::Mutex<Vec<jobs::Next>>,
+        repo_lock_timeout: Duration,
+    }
+
+    impl LectureHarness {
+        fn new() -> Self {
+            Self::with_cap(3)
+        }
+
+        fn with_cap(cap: usize) -> Self {
+            LectureHarness {
+                hub: JobHub::new(cap),
+                events: EventLog::default(),
+                advanced: std::sync::Mutex::new(Vec::new()),
+                repo_lock_timeout: Duration::from_secs(2),
+            }
+        }
+
+        fn run<T>(&self, remote: bool, worker: FakeWorker, f: impl FnOnce(&LectureEnv) -> T) -> T {
+            let advance = |next: jobs::Next| self.advanced.lock().unwrap().push(next);
+            let env = LectureEnv {
+                remote,
+                hub: &self.hub,
+                sink: &self.events,
+                advance: &advance,
+                run_worker: &worker,
+                repo_lock_timeout: self.repo_lock_timeout,
+                flags_lock_timeout: Duration::from_millis(200),
+            };
+            f(&env)
+        }
+
+        /// The ticket of a digest job of `course` in `root`.
+        fn job_ticket(id: &str, root: &str, course: &str) -> JobTicket {
+            JobTicket {
+                id: id.into(),
+                scope: JobScope::Class { root: root.into(), course: course.into() },
+                selected_at: jobs::now_nanos(),
+                kind: JobKind::Update,
+                trigger: JobTrigger::Manual,
+            }
+        }
+
+        /// A digest job of `course` in `root`, handed to the scheduler as `start_update` does.
+        fn submit_job(&self, id: &str, root: &str, course: &str) -> Admit {
+            let ticket = Self::job_ticket(id, root, course);
+            let spec = LaunchSpec::Update {
+                root: root.into(),
+                model: "m".into(),
+                provider: "fake".into(),
+                selections: vec![],
+                courses: vec![course.into()],
+                trigger: JobTrigger::Manual,
+                transport: WorkerTransport::Local,
+            };
+            self.hub.submit(ticket, spec, &self.events)
+        }
+
+        fn busy(&self, root: &str) -> bool {
+            self.hub.read(|s| s.is_active_for(root, None))
+        }
+
+        fn launched(&self) -> Vec<String> {
+            self.advanced
+                .lock()
+                .unwrap()
+                .iter()
+                .flat_map(|next| next.launch.iter().map(|t| t.id.clone()))
+                .collect()
+        }
+    }
+
+    fn worker_ok(json: &str) -> WorkerOutput {
+        WorkerOutput { stdout: format!("{json}\n"), stderr: String::new(), code: Some(0) }
+    }
+
+    fn worker_refused(line: &str) -> WorkerOutput {
+        WorkerOutput { stdout: String::new(), stderr: format!("{line}\n"), code: Some(1) }
+    }
+
+    /// A class with a digested `lecture.pdf`, in a library with a `.git` directory (the repo
+    /// lock and the jobs-running marker live in it).
+    fn lecture_library(label: &str) -> (PathBuf, String) {
+        let root = digested_library(label);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let root_s = root.to_str().unwrap().to_string();
+        (root, root_s)
+    }
+
+    const REPLACE_ANSWER: &str =
+        r#"{"digest_file":"digests/d.md","removed":{"cards":2,"questions":1,"nodes":1,"progress":3}}"#;
+    const REMOTE_MESSAGE: &str = "Not available with a remote worker yet";
+    const REPLACE_BUSY: &str = "A job is running in this library. Replace the lecture when it finishes.";
+
+    fn unreachable_worker(_: &[&str], _: Duration) -> Result<WorkerOutput, String> {
+        panic!("the worker must not run");
+    }
+
+    fn reading_entries(root_s: &str) -> Vec<String> {
+        let state = reading_state::read_reading_state_sync(root_s).unwrap();
+        let mut keys: Vec<String> = state.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn replace_lecture_removes_the_reading_state_entry_then_runs_the_worker_command() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (_root, root_s) = lecture_library("replace-order");
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/d.md".into(), 0.95).unwrap();
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/e.md".into(), 0.5).unwrap();
+        let h = LectureHarness::new();
+        let calls = std::sync::Mutex::new(Vec::<Vec<String>>::new());
+        let entries_when_it_ran = std::sync::Mutex::new(Vec::<String>::new());
+        let worker = |args: &[&str], _: Duration| {
+            calls.lock().unwrap().push(args.iter().map(|a| a.to_string()).collect());
+            *entries_when_it_ran.lock().unwrap() = reading_entries(&root_s);
+            Ok(worker_ok(REPLACE_ANSWER))
+        };
+
+        // The library-wide ID the digest list carries is as good as the class-relative key.
+        let result = h
+            .run(false, &worker, |env| replace_lecture_in(env, &root_s, "Biology", "Biology/digests/d.md"))
+            .unwrap();
+
+        assert_eq!(
+            result,
+            ReplaceLectureResult {
+                digest_file: "digests/d.md".into(),
+                removed: ReplaceRemoved { cards: 2, questions: 1, nodes: 1, progress: 3 },
+            }
+        );
+        let expected: Vec<String> =
+            ["replace-lecture", "--root", &root_s, "--course", "Biology", "--digest", "digests/d.md"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+        assert_eq!(*calls.lock().unwrap(), vec![expected]);
+        assert_eq!(
+            *entries_when_it_ran.lock().unwrap(),
+            vec!["Biology/digests/e.md".to_string()],
+            "the entry was already gone when the worker ran, and another lecture's is kept"
+        );
+        assert_eq!(reading_entries(&root_s), vec!["Biology/digests/e.md".to_string()]);
+    }
+
+    #[test]
+    fn replace_lecture_accepts_the_class_relative_digest_key_and_refuses_other_paths() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (_root, root_s) = lecture_library("replace-keys");
+        let h = LectureHarness::new();
+        let worker = |args: &[&str], _: Duration| {
+            assert_eq!(args.last().copied(), Some("digests/d.md"));
+            Ok(worker_ok(REPLACE_ANSWER))
+        };
+        h.run(false, &worker, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md")).unwrap();
+        for bad in [
+            "../d.md", "/abs/d.md", "Chemistry/digests/d.md", "digests/d.txt", "digests/../d.md",
+            "d.md", "",
+        ] {
+            let err = h
+                .run(false, &unreachable_worker, |env| replace_lecture_in(env, &root_s, "Biology", bad))
+                .unwrap_err();
+            assert!(err.starts_with("Invalid"), "{bad}: {err}");
+        }
+        assert!(h
+            .run(false, &unreachable_worker, |env| replace_lecture_in(env, &root_s, "../x", "digests/d.md"))
+            .is_err());
+        assert!(!h.busy(&root_s), "a refused call registers nothing");
+    }
+
+    #[test]
+    fn replace_lecture_is_refused_while_any_job_runs_or_waits_in_the_library() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (_root, root_s) = lecture_library("replace-busy");
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/d.md".into(), 0.95).unwrap();
+        let h = LectureHarness::new();
+        let ask = |h: &LectureHarness| {
+            h.run(false, &unreachable_worker, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md"))
+        };
+
+        // A job running in another class of the same library is enough: the rule is library-wide.
+        assert_eq!(h.submit_job("running", &root_s, "Chemistry"), Admit::Started);
+        assert_eq!(ask(&h).unwrap_err(), REPLACE_BUSY);
+        assert_eq!(
+            reading_entries(&root_s),
+            vec!["Biology/digests/d.md".to_string()],
+            "a refused Replace clears nothing"
+        );
+        // A refused command is not queued and announces nothing.
+        assert!(!h.events.names().iter().any(|n| n == "arbor://job-queued"), "{:?}", h.events.names());
+        assert_eq!(h.hub.queued_tickets().len(), 0);
+
+        // A job that only waits refuses it too (the cap is full with a job of another library).
+        let h = LectureHarness::with_cap(1);
+        let other = temp_root("replace-busy-other");
+        assert_eq!(h.submit_job("elsewhere", other.to_str().unwrap(), "Bio"), Admit::Started);
+        assert!(matches!(h.submit_job("waiting", &root_s, "Chemistry"), Admit::Queued { .. }));
+        assert_eq!(ask(&h).unwrap_err(), REPLACE_BUSY);
+        assert_eq!(h.hub.queued_tickets().len(), 1, "the waiting job is still the only one waiting");
+    }
+
+    #[test]
+    fn a_job_queued_behind_a_library_command_logs_that_it_waits_for_the_library_change() {
+        // A digest job whose class is free still waits for a Replace, New lecture or auto-names
+        // run: its log must not say it waits for its own class.
+        let root = temp_root("queued-line");
+        let root_s = root.to_str().unwrap();
+        let h = LectureHarness::new();
+        let (command, placeholder) = crate::job_scheduler::library_command("cmd".into(), root_s, jobs::now_nanos());
+        assert_eq!(h.hub.submit(command, placeholder, &h.events), Admit::Started);
+        assert!(matches!(h.submit_job("waiting", root_s, "Bio"), Admit::Queued { .. }));
+        let waiting = LectureHarness::job_ticket("waiting", root_s, "Bio");
+        assert_eq!(
+            h.hub.read(|s| queued_log_line(s, &waiting, "Bio")),
+            "Queued: starts when the library change in progress finishes."
+        );
+
+        // The control: behind another job of its own class it still names that class.
+        let h = LectureHarness::new();
+        assert_eq!(h.submit_job("first", root_s, "Bio"), Admit::Started);
+        assert!(matches!(h.submit_job("second", root_s, "Bio"), Admit::Queued { .. }));
+        let second = LectureHarness::job_ticket("second", root_s, "Bio");
+        assert_eq!(h.hub.read(|s| queued_log_line(s, &second, "Bio")), "Queued: starts when Bio finishes.");
+    }
+
+    #[test]
+    fn replace_lecture_registers_a_library_wide_job_while_the_worker_runs() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (_root, root_s) = lecture_library("replace-registers");
+        let h = LectureHarness::new();
+        let seen = std::sync::Mutex::new(None::<(bool, bool, bool, Admit)>);
+        let worker = |_: &[&str], _: Duration| {
+            let marker = jobs::jobs_running_marker_path(Path::new(&root_s)).unwrap();
+            *seen.lock().unwrap() = Some((
+                h.hub.read(|s| s.is_active_for(&root_s, None)),
+                h.hub.read(|s| s.is_active_for(&root_s, Some("Chemistry"))),
+                marker.is_file(),
+                // A digest job asked for between the check and the end of the command waits.
+                h.submit_job("digest", &root_s, "Chemistry"),
+            ));
+            Ok(worker_ok(REPLACE_ANSWER))
+        };
+
+        h.run(false, &worker, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md")).unwrap();
+
+        let (active, active_for_other_class, marker, digest) = seen.lock().unwrap().take().unwrap();
+        assert!(active && active_for_other_class, "the command holds the whole library");
+        assert!(
+            !marker,
+            "no jobs-running marker: the worker would read it as a job and rename nothing"
+        );
+        assert_eq!(digest, Admit::Queued { ahead: 0 });
+        assert_eq!(
+            h.launched(),
+            vec!["digest".to_string()],
+            "ending the command starts the job that waited"
+        );
+    }
+
+    #[test]
+    fn a_lecture_command_ends_its_registration_when_the_worker_refuses_or_fails() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (_root, root_s) = lecture_library("replace-refused");
+        let h = LectureHarness::new();
+        let refuse = |_: &[&str], _: Duration| {
+            Ok(worker_refused("This file has more than one lecture. Delete the extra lecture's file first"))
+        };
+        let err = h
+            .run(false, &refuse, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md"))
+            .unwrap_err();
+        assert_eq!(
+            err, "This file has more than one lecture. Delete the extra lecture's file first",
+            "a refusal is the worker's one line, with no prefix"
+        );
+        assert!(!h.busy(&root_s), "the library is free again");
+
+        let crash = |_: &[&str], _: Duration| Err("worker timed out after 120s: replace-lecture".to_string());
+        let err = h
+            .run(false, &crash, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md"))
+            .unwrap_err();
+        assert_eq!(err, "worker timed out after 120s: replace-lecture");
+        assert!(!h.busy(&root_s));
+        let ok = |_: &[&str], _: Duration| Ok(worker_ok(REPLACE_ANSWER));
+        h.run(false, &ok, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md")).unwrap();
+    }
+
+    #[test]
+    fn a_lecture_command_waits_for_the_repo_lock_before_the_worker_runs() {
+        let (_root, root_s) = lecture_library("command-repo-lock");
+        let h = LectureHarness::new();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let worker = |_: &[&str], _: Duration| {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(worker_ok("[]"))
+        };
+        // A sync that began before the command holds the repo lock.
+        let sync = hold_repo_lock(Path::new(&root_s), Duration::from_secs(1)).unwrap();
+        std::thread::scope(|scope| {
+            let command = scope.spawn(|| h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)));
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "it waits for the sync");
+            assert!(h.busy(&root_s), "and it is registered while it waits, so no job starts");
+            drop(sync);
+            assert_eq!(command.join().unwrap().unwrap(), AutoNamesResult::default());
+        });
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // A sync that stays running past the wait fails the command and runs nothing.
+        let mut h = LectureHarness::new();
+        h.repo_lock_timeout = Duration::from_millis(200);
+        ran.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _stuck = hold_repo_lock(Path::new(&root_s), Duration::from_secs(1)).unwrap();
+        let err = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap_err();
+        assert_eq!(err, "The library is busy. Try again in a moment.");
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!h.busy(&root_s));
+    }
+
+    #[test]
+    fn replace_lecture_keeps_the_reading_state_when_the_repo_lock_wait_times_out() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (_root, root_s) = lecture_library("replace-lock-timeout");
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/d.md".into(), 0.95).unwrap();
+        let mut h = LectureHarness::new();
+        h.repo_lock_timeout = Duration::from_millis(200);
+
+        // A sync that stays running past the wait: nothing was replaced, so nothing is cleared.
+        let stuck = hold_repo_lock(Path::new(&root_s), Duration::from_secs(1)).unwrap();
+        let err = h
+            .run(false, &unreachable_worker, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md"))
+            .unwrap_err();
+
+        assert_eq!(err, "The library is busy. Try again in a moment.");
+        assert_eq!(
+            reading_entries(&root_s),
+            vec!["Biology/digests/d.md".to_string()],
+            "the lecture is still marked read"
+        );
+        assert!(!h.busy(&root_s));
+        drop(stuck);
+    }
+
+    #[test]
+    fn replace_lecture_clears_the_reading_state_only_once_the_repo_lock_is_won() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (_root, root_s) = lecture_library("replace-lock-wait");
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/d.md".into(), 0.95).unwrap();
+        let h = LectureHarness::new();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let worker = |_: &[&str], _: Duration| {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(worker_ok(REPLACE_ANSWER))
+        };
+        let sync = hold_repo_lock(Path::new(&root_s), Duration::from_secs(1)).unwrap();
+        std::thread::scope(|scope| {
+            let command = scope.spawn(|| {
+                h.run(false, &worker, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md"))
+            });
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "it waits for the sync");
+            assert_eq!(
+                reading_entries(&root_s),
+                vec!["Biology/digests/d.md".to_string()],
+                "and clears nothing while it waits"
+            );
+            drop(sync);
+            command.join().unwrap().unwrap();
+        });
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(reading_entries(&root_s).is_empty(), "the entry went before the worker, as I5 orders");
+    }
+
+    #[test]
+    fn a_command_ticket_that_somehow_queued_is_taken_out_again() {
+        // `JobScheduler::submit` never queues a command (pinned by a scheduler test), so
+        // `LibraryCommand::begin` cannot see `Admit::Queued` today. If it ever did, the ticket
+        // must leave the queue: the caller has no registration to finish it with.
+        let (_root, root_s) = lecture_library("command-queued");
+        let h = LectureHarness::with_cap(1);
+        let other = temp_root("command-queued-other");
+        assert_eq!(h.submit_job("elsewhere", other.to_str().unwrap(), "Bio"), Admit::Started);
+        assert!(matches!(h.submit_job("orphan", &root_s, "Chemistry"), Admit::Queued { .. }));
+
+        h.run(false, &unreachable_worker, |env| withdraw_queued_command(env, "orphan"));
+
+        assert_eq!(h.hub.queued_tickets().len(), 0, "the hub holds no orphan");
+        assert!(h.hub.read(|s| s.running_ticket("elsewhere").is_some()), "other jobs are left alone");
+    }
+
+    #[test]
+    fn split_source_runs_the_worker_command_and_returns_the_move() {
+        let (_root, root_s) = lecture_library("split-args");
+        let h = LectureHarness::new();
+        let calls = std::sync::Mutex::new(Vec::<Vec<String>>::new());
+        let worker = |args: &[&str], _: Duration| {
+            calls.lock().unwrap().push(args.iter().map(|a| a.to_string()).collect());
+            Ok(worker_ok(r#"{"from":"Biology/lecture.pdf","to":"Biology/lecture-2.pdf"}"#))
+        };
+
+        let result = h
+            .run(false, &worker, |env| split_source_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap();
+
+        assert_eq!(
+            result,
+            SourceMove { from: "Biology/lecture.pdf".into(), to: "Biology/lecture-2.pdf".into() }
+        );
+        let expected: Vec<String> =
+            ["split-source", "--root", &root_s, "--course", "Biology", "--path", "Biology/lecture.pdf"]
+                .iter()
+                .map(|a| a.to_string())
+                .collect();
+        assert_eq!(*calls.lock().unwrap(), vec![expected]);
+        assert!(!h.busy(&root_s));
+    }
+
+    #[test]
+    fn split_source_is_refused_while_a_job_runs_and_for_paths_outside_the_class() {
+        let (_root, root_s) = lecture_library("split-refused");
+        let h = LectureHarness::new();
+        let ask = |h: &LectureHarness, path: &str| {
+            h.run(false, &unreachable_worker, |env| split_source_in(env, &root_s, "Biology", path))
+        };
+        for bad in ["", "Biology", "Biology/", "/etc/passwd", "Biology/../x.pdf", "Chemistry/x.pdf", "x.pdf"] {
+            assert_eq!(ask(&h, bad).unwrap_err(), "Invalid path", "{bad:?}");
+        }
+        assert_eq!(h.submit_job("running", &root_s, "Biology"), Admit::Started);
+        assert_eq!(
+            ask(&h, "Biology/lecture.pdf").unwrap_err(),
+            "A job is running in this library. Try again when it finishes."
+        );
+    }
+
+    #[test]
+    fn split_source_passes_on_the_workers_one_line_refusal() {
+        let (_root, root_s) = lecture_library("split-line");
+        let h = LectureHarness::new();
+        let worker = |_: &[&str], _: Duration| Ok(worker_refused("Invalid path: nope.pdf"));
+        let err = h
+            .run(false, &worker, |env| split_source_in(env, &root_s, "Biology", "Biology/nope.pdf"))
+            .unwrap_err();
+        assert_eq!(err, "Invalid path: nope.pdf");
+    }
+
+    #[test]
+    fn apply_auto_names_does_nothing_while_a_job_runs() {
+        let (_root, root_s) = lecture_library("auto-busy");
+        let h = LectureHarness::new();
+        assert_eq!(h.submit_job("running", &root_s, "Chemistry"), Admit::Started);
+        let result = h.run(false, &unreachable_worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+        assert_eq!(result, AutoNamesResult::default());
+        assert_eq!(h.hub.queued_tickets().len(), 0, "it did not queue behind the job");
+        assert!(h.hub.read(|s| s.running_ticket("running").is_some()), "the job runs on");
+    }
+
+    /// The library has an open sync-conflict session (`.arbor/sync-conflict.json`), which the hub
+    /// reads, when a command registers, as a hold on the whole library.
+    fn write_sync_conflict_marker(root: &Path) {
+        fs::create_dir_all(root.join(".arbor")).unwrap();
+        fs::write(root.join(".arbor/sync-conflict.json"), "{\"files\":[\"Biology/arbor-course.json\"]}")
+            .unwrap();
+    }
+
+    /// After a command was refused for the hold: the hold is what the hub saw, and the command
+    /// registered nothing and left nothing waiting.
+    fn assert_held_and_unregistered(h: &LectureHarness, root_s: &str) {
+        assert!(h.hub.read(|s| s.is_conflicted(root_s)), "the hub holds the library for the conflict");
+        assert_eq!(h.hub.read(|s| s.running_in_library(root_s)), 0, "no command is registered");
+        assert_eq!(h.hub.queued_tickets().len(), 0);
+        assert!(h.launched().is_empty());
+    }
+
+    #[test]
+    fn replace_lecture_is_refused_while_the_library_is_held_for_a_sync_conflict() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library("replace-conflict");
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/d.md".into(), 0.95).unwrap();
+        write_sync_conflict_marker(&root);
+        let h = LectureHarness::new();
+
+        let err = h
+            .run(false, &unreachable_worker, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md"))
+            .unwrap_err();
+
+        assert_eq!(err, REPLACE_BUSY, "a held library is busy, with the busy refusal's own words");
+        assert_eq!(
+            reading_entries(&root_s),
+            vec!["Biology/digests/d.md".to_string()],
+            "a refused Replace clears nothing and runs no worker"
+        );
+        assert_held_and_unregistered(&h, &root_s);
+    }
+
+    #[test]
+    fn split_source_is_refused_while_the_library_is_held_for_a_sync_conflict() {
+        let (root, root_s) = lecture_library("split-conflict");
+        write_sync_conflict_marker(&root);
+        let h = LectureHarness::new();
+
+        let err = h
+            .run(false, &unreachable_worker, |env| split_source_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap_err();
+
+        assert_eq!(err, "A job is running in this library. Try again when it finishes.");
+        assert_held_and_unregistered(&h, &root_s);
+    }
+
+    #[test]
+    fn apply_auto_names_does_nothing_while_the_library_is_held_for_a_sync_conflict() {
+        let (root, root_s) = lecture_library("auto-conflict");
+        write_sync_conflict_marker(&root);
+        let h = LectureHarness::new();
+
+        let result = h.run(false, &unreachable_worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+
+        assert_eq!(result, AutoNamesResult::default(), "the same empty result as while a job runs");
+        assert_held_and_unregistered(&h, &root_s);
+    }
+
+    #[test]
+    fn keep_progress_is_not_stopped_by_a_sync_conflict_hold() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library("keep-conflict");
+        rust_update(&root, "Biology/lecture.pdf", |f| f.replace_pending = true).unwrap();
+        write_sync_conflict_marker(&root);
+        let h = LectureHarness::new();
+        // keep_progress registers nothing and calls no worker: the hold does not concern it.
+        h.hub.hold_for_conflict(&root_s, &h.events);
+        assert!(h.hub.read(|s| s.is_conflicted(&root_s)));
+
+        h.run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap();
+
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), only(|f| f.rebuild = true));
+    }
+
+    #[test]
+    fn a_lecture_command_runs_again_once_the_sync_conflict_is_resolved() {
+        let (root, root_s) = lecture_library("auto-conflict-resolved");
+        write_sync_conflict_marker(&root);
+        let h = LectureHarness::new();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let worker = |_: &[&str], _: Duration| {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(worker_ok("[]"))
+        };
+        assert_eq!(
+            h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap(),
+            AutoNamesResult::default()
+        );
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "held: no worker");
+
+        fs::remove_file(root.join(".arbor/sync-conflict.json")).unwrap();
+        let _next = h.hub.conflict_resolved(&root_s, &h.events);
+        h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "the hold is gone: the worker runs");
+    }
+
+    /// What the command can see of a sync that ended in a conflict while it waited for the lock.
+    #[derive(Clone, Copy, Debug)]
+    enum ConflictSigns {
+        /// The sync wrote `.arbor/sync-conflict.json` and let go of the repo lock; the hub has
+        /// not heard of it and reads the file when the command ends.
+        SessionFileOnly,
+        /// The hub was told of the conflict, and no session file is there to read.
+        HubOnly,
+        /// The session file is written and the hub was told, then the lock goes.
+        Both,
+    }
+
+    const EVERY_CONFLICT_SIGN: [(&str, ConflictSigns); 3] = [
+        ("session-file-only", ConflictSigns::SessionFileOnly),
+        ("hub-only", ConflictSigns::HubOnly),
+        ("both", ConflictSigns::Both),
+    ];
+
+    /// A committer's own sync (the Python `sync_after_commit` of a UI commit, one the scheduler
+    /// does not track) holds the repo lock when `command` is admitted, so the command waits for
+    /// it. The sync then ends in a conflict, showing `signs` of it, and lets go of the lock.
+    fn run_while_a_committers_sync_ends_in_a_conflict<T: Send>(
+        h: &LectureHarness,
+        root: &Path,
+        signs: ConflictSigns,
+        command: impl FnOnce() -> T + Send,
+    ) -> T {
+        let root_s = root.to_str().unwrap();
+        let sync_lock = hold_repo_lock(root, Duration::from_secs(1)).unwrap();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(command);
+            std::thread::sleep(Duration::from_millis(400));
+            if matches!(signs, ConflictSigns::SessionFileOnly | ConflictSigns::Both) {
+                write_sync_conflict_marker(root);
+            }
+            if matches!(signs, ConflictSigns::HubOnly | ConflictSigns::Both) {
+                h.hub.hold_for_conflict(root_s, &h.events);
+            }
+            drop(sync_lock);
+            running.join().unwrap()
+        })
+    }
+
+    /// Replace was admitted (nothing held the library), waited for the repo lock a committer's
+    /// sync held, and that sync ended in a conflict. It is refused as a Replace is under a
+    /// conflict hold: with the busy words, the reading state kept and no worker run.
+    fn replace_is_refused_when_the_sync_it_waited_for_conflicts(label: &str, signs: ConflictSigns) {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library(label);
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/d.md".into(), 0.95).unwrap();
+        let mut h = LectureHarness::new();
+        h.repo_lock_timeout = Duration::from_secs(5);
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let worker = |_: &[&str], _: Duration| {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(worker_ok(REPLACE_ANSWER))
+        };
+
+        let result = run_while_a_committers_sync_ends_in_a_conflict(&h, &root, signs, || {
+            h.run(false, &worker, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md"))
+        });
+
+        assert_eq!(result.unwrap_err(), REPLACE_BUSY);
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "a held library runs no worker");
+        assert_eq!(
+            reading_entries(&root_s),
+            vec!["Biology/digests/d.md".to_string()],
+            "a refused Replace clears nothing"
+        );
+        assert_held_and_unregistered(&h, &root_s);
+    }
+
+    #[test]
+    fn replace_lecture_is_refused_when_a_sync_it_waited_for_ends_in_a_conflict_the_hub_has_not_heard_of_yet() {
+        replace_is_refused_when_the_sync_it_waited_for_conflicts(
+            "replace-race-session-only",
+            ConflictSigns::SessionFileOnly,
+        );
+    }
+
+    #[test]
+    fn replace_lecture_is_refused_when_a_sync_it_waited_for_ends_in_a_conflict_the_hub_already_holds() {
+        replace_is_refused_when_the_sync_it_waited_for_conflicts("replace-race-both", ConflictSigns::Both);
+    }
+
+    #[test]
+    fn replace_lecture_is_refused_when_only_the_hub_knows_of_the_conflict_its_sync_ended_in() {
+        replace_is_refused_when_the_sync_it_waited_for_conflicts("replace-race-hub-only", ConflictSigns::HubOnly);
+    }
+
+    #[test]
+    fn split_source_is_refused_when_a_sync_it_waited_for_ends_in_a_conflict() {
+        for (name, signs) in EVERY_CONFLICT_SIGN {
+            let label = format!("split-race-{name}");
+            let (root, root_s) = lecture_library(&label);
+            let mut h = LectureHarness::new();
+            h.repo_lock_timeout = Duration::from_secs(5);
+            let ran = std::sync::atomic::AtomicBool::new(false);
+            let worker = |_: &[&str], _: Duration| {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(worker_ok(r#"{"from":"Biology/lecture.pdf","to":"Biology/lecture-2.pdf"}"#))
+            };
+
+            let result = run_while_a_committers_sync_ends_in_a_conflict(&h, &root, signs, || {
+                h.run(false, &worker, |env| split_source_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            });
+
+            assert_eq!(
+                result.unwrap_err(),
+                "A job is running in this library. Try again when it finishes.",
+                "{label}"
+            );
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "{label}: a held library runs no worker");
+            assert_held_and_unregistered(&h, &root_s);
+        }
+    }
+
+    #[test]
+    fn apply_auto_names_does_nothing_when_a_sync_it_waited_for_ends_in_a_conflict() {
+        for (name, signs) in EVERY_CONFLICT_SIGN {
+            let label = format!("auto-race-{name}");
+            let (root, root_s) = lecture_library(&label);
+            let mut h = LectureHarness::new();
+            h.repo_lock_timeout = Duration::from_secs(5);
+            let ran = std::sync::atomic::AtomicBool::new(false);
+            let worker = |_: &[&str], _: Duration| {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(worker_ok(r#"[{"from":"Biology/lecture-2.pdf","to":"Biology/Cells.pdf"}]"#))
+            };
+
+            let result = run_while_a_committers_sync_ends_in_a_conflict(&h, &root, signs, || {
+                h.run(false, &worker, |env| apply_auto_names_in(env, &root_s))
+            });
+
+            assert_eq!(result.unwrap(), AutoNamesResult::default(), "{label}: the same empty result as under a hold");
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "{label}: a held library runs no worker");
+            assert_held_and_unregistered(&h, &root_s);
+        }
+    }
+
+    #[test]
+    fn a_lecture_command_still_runs_when_the_sync_it_waited_for_ends_clean() {
+        // The control for the three above: the same wait, and a sync that ends without a conflict.
+        let (root, root_s) = lecture_library("auto-race-clean");
+        let mut h = LectureHarness::new();
+        h.repo_lock_timeout = Duration::from_secs(5);
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let worker = |_: &[&str], _: Duration| {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(worker_ok("[]"))
+        };
+        let sync_lock = hold_repo_lock(&root, Duration::from_secs(1)).unwrap();
+
+        let result = std::thread::scope(|scope| {
+            let command = scope.spawn(|| h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)));
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "it waits for the sync");
+            drop(sync_lock);
+            command.join().unwrap()
+        });
+
+        assert_eq!(result.unwrap(), AutoNamesResult::default());
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "no conflict: the worker runs");
+    }
+
+    // A sync the scheduler began (Sync now, an owed sync at a job's end or at app start) holds the
+    // library from `begin_manual_sync` on, but nothing holds the repo lock until its worker
+    // reaches it. A command admitted in that window runs, commits, and the sync's conflict then
+    // holds a library the command changed. So the library is held by a running sync as it is by a
+    // conflict: the command is refused, with the same words, and changes nothing.
+
+    /// After a command was refused for a sync that still runs: the hub still holds the library
+    /// for the sync (no conflict), and the command registered nothing and left nothing waiting.
+    fn assert_syncing_and_unregistered(h: &LectureHarness, root_s: &str) {
+        assert!(h.hub.read(|s| s.is_held(root_s)), "the sync still holds the library");
+        assert!(h.hub.read(|s| !s.is_conflicted(root_s)), "and it has not ended in a conflict");
+        assert_eq!(h.hub.read(|s| s.running_in_library(root_s)), 0, "no command is registered");
+        assert_eq!(h.hub.queued_tickets().len(), 0);
+        assert!(h.launched().is_empty());
+    }
+
+    #[test]
+    fn replace_lecture_is_refused_while_a_sync_runs_in_the_library() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library("replace-syncing");
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/d.md".into(), 0.95).unwrap();
+        rust_update(&root, "Biology/lecture.pdf", |f| f.replace_pending = true).unwrap();
+        let h = LectureHarness::new();
+        assert!(matches!(h.hub.begin_manual_sync(&root_s, &h.events), ManualSync::Begun));
+
+        let err = h
+            .run(false, &unreachable_worker, |env| replace_lecture_in(env, &root_s, "Biology", "digests/d.md"))
+            .unwrap_err();
+
+        assert_eq!(err, REPLACE_BUSY, "a running sync is as busy as a conflict, with the same words");
+        assert_eq!(
+            reading_entries(&root_s),
+            vec!["Biology/digests/d.md".to_string()],
+            "a refused Replace clears nothing and runs no worker"
+        );
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), only(|f| f.replace_pending = true));
+        assert_syncing_and_unregistered(&h, &root_s);
+    }
+
+    #[test]
+    fn split_source_is_refused_while_a_sync_runs_in_the_library() {
+        let (_root, root_s) = lecture_library("split-syncing");
+        let h = LectureHarness::new();
+        assert!(matches!(h.hub.begin_manual_sync(&root_s, &h.events), ManualSync::Begun));
+
+        let err = h
+            .run(false, &unreachable_worker, |env| split_source_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap_err();
+
+        assert_eq!(err, "A job is running in this library. Try again when it finishes.");
+        assert_syncing_and_unregistered(&h, &root_s);
+    }
+
+    #[test]
+    fn apply_auto_names_does_nothing_while_a_sync_runs_in_the_library() {
+        let (_root, root_s) = lecture_library("auto-syncing");
+        let h = LectureHarness::new();
+        assert!(matches!(h.hub.begin_manual_sync(&root_s, &h.events), ManualSync::Begun));
+
+        let result = h.run(false, &unreachable_worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+
+        assert_eq!(result, AutoNamesResult::default(), "the same empty result as while a job runs");
+        assert_syncing_and_unregistered(&h, &root_s);
+    }
+
+    #[test]
+    fn a_lecture_command_runs_again_once_the_sync_that_refused_it_ended_clean() {
+        let (_root, root_s) = lecture_library("auto-syncing-ended");
+        let h = LectureHarness::new();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let worker = |_: &[&str], _: Duration| {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(worker_ok("[]"))
+        };
+        assert!(matches!(h.hub.begin_manual_sync(&root_s, &h.events), ManualSync::Begun));
+        h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "held by the sync: no worker");
+
+        h.hub.sync_done(&root_s, crate::job_scheduler::SyncOutcome::Ok, &h.events);
+        h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "the sync ended: the worker runs");
+    }
+
+    #[test]
+    fn apply_auto_names_asked_at_job_finished_is_skipped_and_runs_once_the_jobs_sync_ended() {
+        // The order the app ends a committing job in: `finish` (its owed sync begins) and only
+        // then `arbor://job-finished`. A call made there is skipped, with the empty result a run
+        // with nothing to name also returns; the call that works comes after the sync (the
+        // library's `arbor://sync-state` idle with 0 running), as `apply_auto_names` documents.
+        let (_root, root_s) = lecture_library("auto-job-finished");
+        let h = LectureHarness::new();
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let worker = |_: &[&str], _: Duration| {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(worker_ok(r#"[{"from":"Biology/lecture.pdf","to":"Biology/Cells.pdf"}]"#))
+        };
+        assert_eq!(h.submit_job("digest", &root_s, "Biology"), Admit::Started);
+        h.hub.note_commit(&root_s);
+        let next = h.hub.finish("digest", &h.events);
+        assert_eq!(next.syncs.len(), 1, "the committing job's own sync begins at its end: {next:?}");
+
+        let at_job_finished = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+        assert_eq!(at_job_finished, AutoNamesResult::default());
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "skipped: the worker did not run");
+
+        h.hub.sync_done(&root_s, crate::job_scheduler::SyncOutcome::Ok, &h.events);
+        let after_the_sync = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+        assert_eq!(
+            after_the_sync.moves,
+            vec![SourceMove { from: "Biology/lecture.pdf".into(), to: "Biology/Cells.pdf".into() }]
+        );
+        assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "after the sync the worker runs");
+    }
+
+    #[test]
+    fn apply_auto_names_returns_the_moves() {
+        let (_root, root_s) = lecture_library("auto-moves");
+        let h = LectureHarness::new();
+        let calls = std::sync::Mutex::new(Vec::<Vec<String>>::new());
+        let worker = |args: &[&str], _: Duration| {
+            calls.lock().unwrap().push(args.iter().map(|a| a.to_string()).collect());
+            Ok(worker_ok(r#"[{"from":"Biology/lecture-2.pdf","to":"Biology/Cells.pdf"}]"#))
+        };
+        let result = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+        assert_eq!(
+            result,
+            AutoNamesResult {
+                moves: vec![SourceMove { from: "Biology/lecture-2.pdf".into(), to: "Biology/Cells.pdf".into() }],
+                failures: vec![],
+            }
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![vec!["apply-auto-names".to_string(), "--root".to_string(), root_s.clone()]]
+        );
+        let empty = |_: &[&str], _: Duration| Ok(worker_ok("[]"));
+        assert_eq!(
+            h.run(false, &empty, |env| apply_auto_names_in(env, &root_s)).unwrap(),
+            AutoNamesResult::default()
+        );
+    }
+
+    #[test]
+    fn apply_auto_names_with_some_sources_failing_is_a_partial_success() {
+        let (_root, root_s) = lecture_library("auto-partial");
+        let h = LectureHarness::new();
+        // Exit 1, the moves it made still on stdout, one line on stderr for each source it could not name.
+        let worker = |_: &[&str], _: Duration| {
+            Ok(WorkerOutput {
+                stdout: "[{\"from\":\"Biology/a-2.pdf\",\"to\":\"Biology/Cells.pdf\"}]\n".into(),
+                stderr: "Couldn't name Biology/b-2.pdf: the file is gone.\nCouldn't name Biology/c-2.pdf: the commit failed.\n"
+                    .into(),
+                code: Some(1),
+            })
+        };
+        let result = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+        assert_eq!(
+            result,
+            AutoNamesResult {
+                moves: vec![SourceMove { from: "Biology/a-2.pdf".into(), to: "Biology/Cells.pdf".into() }],
+                failures: vec![
+                    "Couldn't name Biology/b-2.pdf: the file is gone.".into(),
+                    "Couldn't name Biology/c-2.pdf: the commit failed.".into(),
+                ],
+            }
+        );
+        assert!(!h.busy(&root_s));
+    }
+
+    #[test]
+    fn apply_auto_names_with_nothing_named_and_failures_is_an_error_with_their_lines() {
+        let (_root, root_s) = lecture_library("auto-failed");
+        let h = LectureHarness::new();
+        let worker = |_: &[&str], _: Duration| {
+            Ok(WorkerOutput {
+                stdout: String::new(),
+                stderr: "Couldn't name Biology/b-2.pdf: the file is gone.\nCouldn't name Biology/c-2.pdf: no title.\n"
+                    .into(),
+                code: Some(1),
+            })
+        };
+        let err = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap_err();
+        assert_eq!(
+            err,
+            "Couldn't name Biology/b-2.pdf: the file is gone.\nCouldn't name Biology/c-2.pdf: no title."
+        );
+        assert!(!h.busy(&root_s));
+    }
+
+    // What a failing `apply-auto-names` writes to stderr is not only its failure lines: `uv run`
+    // reports a rebuilt environment there, and a library's own tooling can add warnings. The
+    // worker's failure lines are the ones that begin "Couldn't " (`lecture_rename.py`: "Couldn't
+    // name <path> after its title: ..." and "Couldn't finish an earlier change to <path>: ...").
+    const UV_CHATTER: &str = "Building arbor-worker @ file:///app/python\nBuilt arbor-worker @ file:///app/python\nUninstalled 1 package in 0.59ms\nInstalled 1 package in 1ms\n";
+
+    #[test]
+    fn apply_auto_names_partial_success_lists_only_the_workers_failure_lines() {
+        let (_root, root_s) = lecture_library("auto-partial-chatter");
+        let h = LectureHarness::new();
+        let worker = |_: &[&str], _: Duration| {
+            Ok(WorkerOutput {
+                stdout: "[{\"from\":\"Biology/a-2.pdf\",\"to\":\"Biology/Cells.pdf\"}]\n".into(),
+                stderr: format!(
+                    "{UV_CHATTER}Couldn't name Biology/b-2.pdf after its title: the file is gone.\nCouldn't finish an earlier change to Biology/c.pdf: not UTF-8.\n"
+                ),
+                code: Some(1),
+            })
+        };
+
+        let result = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+
+        assert_eq!(
+            result,
+            AutoNamesResult {
+                moves: vec![SourceMove { from: "Biology/a-2.pdf".into(), to: "Biology/Cells.pdf".into() }],
+                failures: vec![
+                    "Couldn't name Biology/b-2.pdf after its title: the file is gone.".into(),
+                    "Couldn't finish an earlier change to Biology/c.pdf: not UTF-8.".into(),
+                ],
+            },
+            "the build lines are not failed sources"
+        );
+    }
+
+    #[test]
+    fn apply_auto_names_with_nothing_named_reports_only_the_workers_failure_lines() {
+        let (_root, root_s) = lecture_library("auto-failed-chatter");
+        let h = LectureHarness::new();
+        let worker = |_: &[&str], _: Duration| {
+            Ok(WorkerOutput {
+                stdout: String::new(),
+                stderr: format!("{UV_CHATTER}Couldn't name Biology/b-2.pdf after its title: no title.\n"),
+                code: Some(1),
+            })
+        };
+
+        let err = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap_err();
+
+        assert_eq!(err, "Couldn't name Biology/b-2.pdf after its title: no title.");
+    }
+
+    #[test]
+    fn apply_auto_names_refused_whole_says_the_workers_own_line_not_the_build_lines() {
+        // A refusal of the whole command (the library can't be written) is one line that is not a
+        // per-source failure; the build lines before it are no part of the message.
+        let (_root, root_s) = lecture_library("auto-refused-chatter");
+        let h = LectureHarness::new();
+        let worker = |_: &[&str], _: Duration| {
+            Ok(WorkerOutput {
+                stdout: String::new(),
+                stderr: format!("{UV_CHATTER}A sync is half done in this library. Finish it first.\n"),
+                code: Some(1),
+            })
+        };
+
+        let err = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap_err();
+
+        assert_eq!(err, "A sync is half done in this library. Finish it first.");
+    }
+
+    #[test]
+    fn apply_auto_names_partial_success_without_a_recognised_failure_line_still_says_why() {
+        // The worker ended in an error with some moves done, and none of its lines is a per-source
+        // failure: the failure is not dropped, the worker's last line stands for it.
+        let (_root, root_s) = lecture_library("auto-partial-unknown");
+        let h = LectureHarness::new();
+        let worker = |_: &[&str], _: Duration| {
+            Ok(WorkerOutput {
+                stdout: "[{\"from\":\"Biology/a-2.pdf\",\"to\":\"Biology/Cells.pdf\"}]\n".into(),
+                stderr: format!("{UV_CHATTER}Something else went wrong.\n"),
+                code: Some(1),
+            })
+        };
+
+        let result = h.run(false, &worker, |env| apply_auto_names_in(env, &root_s)).unwrap();
+
+        assert_eq!(result.moves.len(), 1);
+        assert_eq!(result.failures, vec!["Something else went wrong.".to_string()]);
+    }
+
+    #[test]
+    fn every_lecture_command_refuses_with_an_ssh_worker_and_changes_nothing() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (_root, root_s) = lecture_library("remote");
+        reading_state::write_reading_state_sync(&root_s, "Biology/digests/d.md".into(), 0.95).unwrap();
+        rust_update(Path::new(&root_s), "Biology/lecture.pdf", |f| f.replace_pending = true).unwrap();
+        let flags_file = source_flags::flags_path(&root_s).unwrap();
+        let flags_before = fs::read(&flags_file).unwrap();
+        let h = LectureHarness::new();
+
+        let replaced = h.run(true, &unreachable_worker, |env| {
+            replace_lecture_in(env, &root_s, "Biology", "digests/d.md")
+        });
+        let split = h.run(true, &unreachable_worker, |env| {
+            split_source_in(env, &root_s, "Biology", "Biology/lecture.pdf")
+        });
+        let kept = h.run(true, &unreachable_worker, |env| {
+            keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf")
+        });
+        let named = h.run(true, &unreachable_worker, |env| apply_auto_names_in(env, &root_s));
+
+        assert_eq!(replaced.unwrap_err(), REMOTE_MESSAGE);
+        assert_eq!(split.unwrap_err(), REMOTE_MESSAGE);
+        assert_eq!(kept.unwrap_err(), REMOTE_MESSAGE);
+        assert_eq!(named.unwrap_err(), REMOTE_MESSAGE);
+        assert_eq!(reading_entries(&root_s), vec!["Biology/digests/d.md".to_string()]);
+        assert_eq!(fs::read(&flags_file).unwrap(), flags_before, "keep_progress changed no flag");
+        assert!(!h.busy(&root_s), "nothing was registered");
+    }
+
+    #[test]
+    fn keep_progress_swaps_replace_pending_for_rebuild_and_keeps_the_other_flags() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library("keep-swap");
+        rust_update(&root, "Biology/lecture.pdf", |f| {
+            f.replace_pending = true;
+            f.auto_name = true;
+        })
+        .unwrap();
+        rust_update(&root, "Biology/other.pdf", |f| f.rebuild = true).unwrap();
+        let h = LectureHarness::new();
+
+        h.run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap();
+
+        assert_eq!(
+            flags_of(&root, "Biology/lecture.pdf"),
+            source_flags::SourceFlags { auto_name: true, rebuild: true, replace_pending: false }
+        );
+        assert_eq!(flags_of(&root, "Biology/other.pdf"), only(|f| f.rebuild = true));
+        // Run again, as a second click would: nothing changes.
+        h.run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap();
+        assert_eq!(
+            flags_of(&root, "Biology/lecture.pdf"),
+            source_flags::SourceFlags { auto_name: true, rebuild: true, replace_pending: false }
+        );
+    }
+
+    #[test]
+    fn keep_progress_leaves_a_source_that_is_not_replace_pending_alone() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library("keep-noop");
+        let h = LectureHarness::new();
+        h.run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap();
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), no_flags(), "no rebuild is invented");
+        assert!(
+            !source_flags::flags_path(&root_s).unwrap().exists(),
+            "and no flags file is written for it"
+        );
+    }
+
+    #[test]
+    fn keep_progress_with_the_flags_lock_held_fails_and_changes_nothing() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library("keep-locked");
+        rust_update(&root, "Biology/lecture.pdf", |f| f.replace_pending = true).unwrap();
+        let path = source_flags::flags_path(&root_s).unwrap();
+        let before = fs::read(&path).unwrap();
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path.with_file_name("source-flags.lock"))
+            .unwrap();
+        held.lock().unwrap();
+        let h = LectureHarness::new();
+
+        let started = Instant::now();
+        let err = h
+            .run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap_err();
+
+        assert_eq!(err, FLAGS_FAILED);
+        assert!(started.elapsed() >= Duration::from_millis(200), "it waited out the flags lock");
+        assert_eq!(fs::read(&path).unwrap(), before, "the flags file is byte for byte as it was");
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), only(|f| f.replace_pending = true));
+        drop(held);
+        h.run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap();
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), only(|f| f.rebuild = true));
+    }
+
+    #[test]
+    fn keep_progress_works_when_the_lectures_digest_file_is_gone() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library("keep-gone");
+        fs::remove_file(root.join("Biology").join("digests").join("d.md")).unwrap();
+        rust_update(&root, "Biology/lecture.pdf", |f| f.replace_pending = true).unwrap();
+        let h = LectureHarness::new();
+        h.run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap();
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), only(|f| f.rebuild = true));
+    }
+
+    #[test]
+    fn keep_progress_takes_the_repo_lock_before_the_flags_lock_and_never_writes_the_moves_journal() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = lecture_library("keep-lock-order");
+        rust_update(&root, "Biology/lecture.pdf", |f| f.replace_pending = true).unwrap();
+        let path = source_flags::flags_path(&root_s).unwrap();
+        let journal = path.with_file_name("source-moves.json");
+        let journal_bytes = br#"{"moves":[{"from":"Biology/a.pdf","to":"Biology/b.pdf"}]}"#;
+        fs::write(&journal, journal_bytes).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut h = LectureHarness::new();
+        h.repo_lock_timeout = Duration::from_millis(200);
+
+        // A worker move holds the repo lock for its whole run: keep_progress waits for it, and
+        // gives up without touching the flags when it stays held.
+        let moving = hold_repo_lock(Path::new(&root_s), Duration::from_secs(1)).unwrap();
+        let err = h
+            .run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap_err();
+        assert_eq!(err, "The library is busy. Try again in a moment.");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(moving);
+
+        h.run(false, &unreachable_worker, |env| keep_progress_in(env, &root_s, "Biology", "Biology/lecture.pdf"))
+            .unwrap();
+        assert_eq!(flags_of(&root, "Biology/lecture.pdf"), only(|f| f.rebuild = true));
+        assert_eq!(fs::read(&journal).unwrap(), journal_bytes, "the journal is the worker's alone");
+        let beside: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            beside.iter().all(|n| n == "source-flags.json" || n == "source-flags.lock" || n == "source-moves.json"),
+            "no temp file is left beside the flags: {beside:?}"
+        );
+    }
+
+    #[test]
+    fn a_worker_failure_is_the_one_stderr_line_of_a_refusal_and_names_the_exit_otherwise() {
+        let out = |stderr: &str, code: Option<i32>| WorkerOutput {
+            stdout: String::new(),
+            stderr: stderr.into(),
+            code,
+        };
+        assert_eq!(worker_failure_message(&out("Invalid path\n", Some(1))), "Invalid path");
+        assert_eq!(
+            worker_failure_message(&out("warning: noise\nInvalid path\n", Some(1))),
+            "Invalid path",
+            "the refusal is the last line"
+        );
+        assert_eq!(
+            worker_failure_message(&out("Traceback\nValueError: x\n", Some(2))),
+            "worker failed (exit 2): ValueError: x"
+        );
+        assert_eq!(worker_failure_message(&out("", Some(1))), "worker failed (exit 1)");
+        assert_eq!(worker_failure_message(&out("killed\n", None)), "worker was stopped: killed");
+        // A worker that exits 0 with no JSON is an error too, not an empty result.
+        assert!(lecture_command_json(&worker_ok("")).is_err());
+        let moves = out("", Some(0));
+        assert!(auto_names_result(&moves).is_err());
+    }
+
+    #[cfg(unix)]
+    fn fake_script(label: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_root(label);
+        let path = dir.join("fake-worker.sh");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_worker_capture_keeps_stdout_stderr_and_the_exit_code_of_a_failing_worker() {
+        let _guard = crate::worker::WORKER_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let script = fake_script(
+            "capture",
+            "echo '[{\"from\":\"a\",\"to\":\"b\"}]'\necho \"line one\" >&2\necho \"Couldn't name a2: line two\" >&2\nexit 1",
+        );
+        unsafe {
+            std::env::set_var("ARBOR_WORKER_CMD", script.to_string_lossy().as_ref());
+            std::env::set_var("ARBOR_WORKER_NO_SIDECAR", "1");
+        }
+        let out = run_worker_capture(Path::new("/tmp"), &["apply-auto-names"], &[], Duration::from_secs(10));
+        unsafe {
+            std::env::remove_var("ARBOR_WORKER_CMD");
+            std::env::remove_var("ARBOR_WORKER_NO_SIDECAR");
+        }
+        let out = out.unwrap();
+        assert_eq!(out.code, Some(1));
+        assert_eq!(out.stdout.trim(), r#"[{"from":"a","to":"b"}]"#);
+        assert_eq!(out.stderr, "line one\nCouldn't name a2: line two\n");
+        let partial = auto_names_result(&out).unwrap();
+        assert_eq!(partial.moves, vec![SourceMove { from: "a".into(), to: "b".into() }]);
+        assert_eq!(partial.failures, vec!["Couldn't name a2: line two".to_string()], "the other line is not a failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_worker_capture_stops_a_worker_that_outlives_its_deadline() {
+        let _guard = crate::worker::WORKER_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let script = fake_script("capture-slow", "sleep 30 &\nwait");
+        unsafe {
+            std::env::set_var("ARBOR_WORKER_CMD", script.to_string_lossy().as_ref());
+            std::env::set_var("ARBOR_WORKER_NO_SIDECAR", "1");
+        }
+        let started = Instant::now();
+        let err = run_worker_capture(Path::new("/tmp"), &["probe"], &[], Duration::from_secs(1)).unwrap_err();
+        unsafe {
+            std::env::remove_var("ARBOR_WORKER_CMD");
+            std::env::remove_var("ARBOR_WORKER_NO_SIDECAR");
+        }
+        assert_eq!(err, "worker timed out after 1s: probe");
+        assert!(started.elapsed() < Duration::from_secs(5), "its grandchild did not hold the call");
+    }
+
+    /// Whether process `pid` is gone (or a zombie nobody has reaped yet, which runs nothing).
+    #[cfg(unix)]
+    fn process_is_gone(pid: &str) -> bool {
+        let out = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        stat.trim().is_empty() || stat.trim().starts_with('Z')
+    }
+
+    /// A worker that prints its answer and exits at once, but leaves a background child that
+    /// inherited its stdout and stderr (an ssh ControlPersist master or a credential helper does
+    /// this): the pipes stay open after the worker is gone. Returns the child's pid file.
+    #[cfg(unix)]
+    fn worker_that_leaves_a_pipe_holder(label: &str, answer: &str) -> (PathBuf, PathBuf) {
+        let pid_file = temp_root(&format!("{label}-pid")).join("holder.pid");
+        let script = fake_script(
+            label,
+            &format!("sleep 8 &\necho $! > '{}'\necho '{answer}'\nexit 0", pid_file.display()),
+        );
+        (script, pid_file)
+    }
+
+    /// Stop the pipe holder a fake worker left (the pid it wrote), which this test's worker started.
+    #[cfg(unix)]
+    fn stop_pipe_holder(pid_file: &Path) {
+        if let Ok(text) = fs::read_to_string(pid_file) {
+            if let Ok(pid) = text.trim().parse::<libc::pid_t>() {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_worker_capture_returns_a_moment_after_the_worker_exits_not_at_its_deadline_when_a_grandchild_holds_the_pipes() {
+        let _guard = crate::worker::WORKER_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (script, pid_file) = worker_that_leaves_a_pipe_holder("capture-holder", "[]");
+        unsafe {
+            std::env::set_var("ARBOR_WORKER_CMD", script.to_string_lossy().as_ref());
+            std::env::set_var("ARBOR_WORKER_NO_SIDECAR", "1");
+        }
+        let started = Instant::now();
+        // The real deadline of Replace and New lecture: two minutes.
+        let out = run_worker_capture(Path::new("/tmp"), &["probe"], &[], REPLACE_LECTURE_DEADLINE);
+        let took = started.elapsed();
+        unsafe {
+            std::env::remove_var("ARBOR_WORKER_CMD");
+            std::env::remove_var("ARBOR_WORKER_NO_SIDECAR");
+        }
+        let holder_gone = process_is_gone(fs::read_to_string(&pid_file).unwrap().trim());
+        stop_pipe_holder(&pid_file);
+
+        assert!(took < Duration::from_secs(2), "the worker was gone at once and the call took {took:?}");
+        let out = out.unwrap();
+        assert_eq!(out.code, Some(0), "the worker itself ended well");
+        assert_eq!(out.stdout.trim(), "[]", "what it printed is kept");
+        assert!(!holder_gone, "setup: the holder still ran when the call returned, so it still held the pipes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_worker_capture_returns_at_once_when_a_clean_worker_leaves_no_pipe_holder() {
+        // The control: a worker that exits cleanly with no pipe holder returns at once, not at its deadline.
+        let _guard = crate::worker::WORKER_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let script = fake_script("capture-clean", "echo '[]'\necho warn >&2\nexit 0");
+        unsafe {
+            std::env::set_var("ARBOR_WORKER_CMD", script.to_string_lossy().as_ref());
+            std::env::set_var("ARBOR_WORKER_NO_SIDECAR", "1");
+        }
+        let started = Instant::now();
+        let out = run_worker_capture(Path::new("/tmp"), &["probe"], &[], Duration::from_secs(30)).unwrap();
+        let took = started.elapsed();
+        unsafe {
+            std::env::remove_var("ARBOR_WORKER_CMD");
+            std::env::remove_var("ARBOR_WORKER_NO_SIDECAR");
+        }
+        assert!(took < Duration::from_secs(5), "returned after {took:?}, not at its deadline");
+        assert_eq!((out.stdout.trim(), out.stderr.trim(), out.code), ("[]", "warn", Some(0)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn split_source_frees_the_library_soon_after_a_worker_that_left_a_pipe_holder() {
+        let _guard = crate::worker::WORKER_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (script, pid_file) = worker_that_leaves_a_pipe_holder(
+            "split-holder",
+            r#"{"from":"Biology/a.pdf","to":"Biology/a-2.pdf"}"#,
+        );
+        unsafe {
+            std::env::set_var("ARBOR_WORKER_CMD", script.to_string_lossy().as_ref());
+            std::env::set_var("ARBOR_WORKER_NO_SIDECAR", "1");
+        }
+        let (_root, root_s) = lecture_library("split-holder");
+        let h = LectureHarness::new();
+        // The command's own deadline (`SPLIT_SOURCE_DEADLINE`, two minutes) goes to the capture.
+        let worker = |args: &[&str], deadline: Duration| run_worker_capture(Path::new("/tmp"), args, &[], deadline);
+        let started = Instant::now();
+
+        let result = h.run(false, &worker, |env| split_source_in(env, &root_s, "Biology", "Biology/a.pdf"));
+        let took = started.elapsed();
+        let digest = h.submit_job("digest", &root_s, "Biology");
+        unsafe {
+            std::env::remove_var("ARBOR_WORKER_CMD");
+            std::env::remove_var("ARBOR_WORKER_NO_SIDECAR");
+        }
+        stop_pipe_holder(&pid_file);
+
+        assert_eq!(result.unwrap(), SourceMove { from: "Biology/a.pdf".into(), to: "Biology/a-2.pdf".into() });
+        assert!(took < Duration::from_secs(2), "the command held the library for {took:?}");
+        assert_eq!(h.hub.read(|s| s.commands_running()), 0, "and no command is registered");
+        assert_eq!(digest, Admit::Started, "a digest job submitted after the worker exited starts at once");
+    }
+
+    /// C136, C138: the worker, which leads its own process group, has exited and been reaped
+    /// while a process that left the group (`setsid`, as an ssh ControlPersist master does) still
+    /// holds its pipes. Once the leader's pid is free, an unrelated process group takes the
+    /// number. Nothing `run_worker_capture` does afterwards may signal that group.
+    ///
+    /// Handing a pid to someone else needs a pid namespace (`ns_last_pid`), so this runs only
+    /// inside `unshare -Urpf --mount-proc`; the test below starts it there. By hand:
+    /// `unshare -Urpf --mount-proc <test binary> pid_reuse_victim --include-ignored --nocapture --test-threads=1`
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn pid_reuse_victim_of_the_capture_after_its_worker_exited() {
+        let _guard = crate::worker::WORKER_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pids = temp_root("pid-reuse-pids");
+        let (leader_file, holder_file) = (pids.join("leader.pid"), pids.join("holder.pid"));
+        let script = fake_script(
+            "pid-reuse",
+            &format!(
+                "echo $$ > '{}'\nsetsid sleep 8 &\necho $! > '{}'\necho '[]'\nexit 0",
+                leader_file.display(),
+                holder_file.display()
+            ),
+        );
+        unsafe {
+            std::env::set_var("ARBOR_WORKER_CMD", script.to_string_lossy().as_ref());
+            std::env::set_var("ARBOR_WORKER_NO_SIDECAR", "1");
+        }
+        // A short deadline: a capture that still signals at its deadline does it inside this test.
+        let capture = std::thread::spawn(|| {
+            run_worker_capture(Path::new("/tmp"), &["probe"], &[], Duration::from_secs(3))
+        });
+        let leader: libc::pid_t = loop {
+            if let Some(pid) = fs::read_to_string(&leader_file).ok().and_then(|t| t.trim().parse().ok()) {
+                break pid;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // Gone from /proc: exited and reaped, so the number is free.
+        while Path::new(&format!("/proc/{leader}")).exists() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The next pid handed out is the leader's old one, and it leads a group of its own.
+        fs::write("/proc/sys/kernel/ns_last_pid", format!("{}", leader - 1)).unwrap();
+        let mut victim = {
+            use std::os::unix::process::CommandExt;
+            Command::new("sleep").arg("30").process_group(0).spawn().unwrap()
+        };
+        let victim_pid = victim.id() as libc::pid_t;
+        let out = capture.join().unwrap();
+        // Past the capture's reader grace and well inside its deadline: a late signal lands here.
+        std::thread::sleep(Duration::from_millis(400));
+        let victim_status = victim.try_wait().unwrap();
+        unsafe {
+            std::env::remove_var("ARBOR_WORKER_CMD");
+            std::env::remove_var("ARBOR_WORKER_NO_SIDECAR");
+        }
+        stop_pipe_holder(&holder_file);
+        if victim_status.is_none() {
+            let _ = victim.kill();
+            let _ = victim.wait();
+        }
+
+        assert_eq!(victim_pid, leader, "setup: the victim did not get the leader's old pid");
+        assert_eq!(out.unwrap().stdout.trim(), "[]", "the capture still returned the worker's answer");
+        assert_eq!(victim_status, None, "run_worker_capture signalled a group that is not its worker's");
+    }
+
+    /// Runs the test above in a pid namespace of its own. Skipped (and says so) where `unshare`
+    /// or unprivileged user namespaces are not available.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_worker_capture_never_signals_a_group_that_took_the_exited_workers_pid() {
+        let unshare = |args: &[&str]| {
+            Command::new("unshare").args(["-Urpf", "--mount-proc"]).args(args).output()
+        };
+        match unshare(&["true"]) {
+            Ok(out) if out.status.success() => {}
+            other => {
+                eprintln!("skipped: cannot start a user and pid namespace here ({other:?})");
+                return;
+            }
+        }
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        let out = unshare(&[
+            exe,
+            "pid_reuse_victim",
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "in the namespace:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // ---- the real Python worker behind the lecture commands -------------------------------------
+    //
+    // They need `uv`, `git` and the worker's Python environment, so they run only on request:
+    // `cargo test --manifest-path desktop/src-tauri/Cargo.toml real_worker -- --ignored --nocapture`
+
+    #[cfg(unix)]
+    fn git_in(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A committed library with class `Bio`, whose lecture `digests/2026-08-12.md` ("Cell
+    /// Respiration") came from `Bio/lec.pdf`, in the shape the worker's own Update leaves.
+    #[cfg(unix)]
+    fn committed_lecture_library(label: &str) -> (PathBuf, String) {
+        let root = temp_root(label);
+        let root_s = root.to_str().unwrap().to_string();
+        git_in(&root, &["init", "-q"]);
+        git_in(&root, &["config", "user.email", "test@arbor.local"]);
+        git_in(&root, &["config", "user.name", "Arbor Test"]);
+        let course = root.join("Bio");
+        fs::create_dir_all(course.join("digests")).unwrap();
+        fs::write(root.join(".gitignore"), "_arbor_cache/\n.arbor/arbor.db*\n").unwrap();
+        fs::write(course.join("lec.pdf"), b"%PDF-1.4 a source").unwrap();
+        fs::write(
+            course.join("digests").join("2026-08-12.md"),
+            "<!-- arbor-pages:1-2 -->\n# Cell Respiration\n\n## Overview\nNotes.\n",
+        )
+        .unwrap();
+        write_course_manifest(
+            &root,
+            "Bio",
+            serde_json::json!({
+                "version": 2,
+                "records": [{
+                    "source_path": "Bio/lec.pdf", "source_hash": "h", "page_count": 2,
+                    "start_page": 1, "end_page": 2, "digest_file": "digests/2026-08-12.md",
+                    "model_id": "m", "processing_path": "pdf_images", "generate_mode": "single",
+                    "chunk_count": null, "digested_at": "2026-08-12T00:00:00+00:00",
+                }],
+                "sources": {},
+            }),
+        );
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "digest"]);
+        (root, root_s)
+    }
+
+    /// Run `f` with `ARBOR_WORKER_CMD` set to the real worker, its memory capped as every
+    /// Python run of this project is.
+    #[cfg(unix)]
+    fn with_real_worker<T>(f: impl FnOnce(FakeWorker) -> T) -> T {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::worker::WORKER_ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").canonicalize().unwrap();
+        let wrapper = temp_root("real-worker").join("worker.sh");
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nulimit -v 4000000\nexec uv run --project {} arbor-worker \"$@\"\n",
+                app_dir.join("python").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        unsafe {
+            std::env::set_var("ARBOR_WORKER_CMD", wrapper.to_string_lossy().as_ref());
+            std::env::set_var("ARBOR_WORKER_NO_SIDECAR", "1");
+        }
+        let run = move |args: &[&str], deadline: Duration| run_worker_capture(&app_dir, args, &[], deadline);
+        let result = f(&run);
+        unsafe {
+            std::env::remove_var("ARBOR_WORKER_CMD");
+            std::env::remove_var("ARBOR_WORKER_NO_SIDECAR");
+        }
+        result
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs uv, git and the Python worker; run with --ignored"]
+    fn real_worker_split_source_moves_the_file() {
+        let (root, root_s) = committed_lecture_library("real-split");
+        let h = LectureHarness::new();
+
+        let moved = with_real_worker(|worker| {
+            h.run(false, worker, |env| split_source_in(env, &root_s, "Bio", "Bio/lec.pdf"))
+        })
+        .unwrap();
+
+        assert_eq!(moved, SourceMove { from: "Bio/lec.pdf".into(), to: "Bio/lec-2.pdf".into() });
+        assert!(!root.join("Bio/lec.pdf").exists());
+        assert_eq!(fs::read(root.join("Bio/lec-2.pdf")).unwrap(), b"%PDF-1.4 a source");
+        assert_eq!(flags_of(&root, "Bio/lec-2.pdf"), only(|f| f.auto_name = true));
+        assert_eq!(git_in(&root, &["log", "-1", "--format=%s"]), "lecture: keep Bio/lec-2.pdf as a new file");
+        assert_eq!(git_in(&root, &["status", "--porcelain"]), "", "the move is committed");
+        assert!(!h.busy(&root_s));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs uv, git and the Python worker; run with --ignored"]
+    fn real_worker_replace_lecture_clears_the_reading_state_and_flags_the_source_for_a_rebuild() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = committed_lecture_library("real-replace");
+        // The repo's own identity decides the user directory, as it does for the worker.
+        reading_state::write_reading_state_sync(&root_s, "Bio/digests/2026-08-12.md".into(), 0.95).unwrap();
+        rust_update(&root, "Bio/lec.pdf", |f| f.replace_pending = true).unwrap();
+        let h = LectureHarness::new();
+
+        let replaced = with_real_worker(|worker| {
+            h.run(false, worker, |env| replace_lecture_in(env, &root_s, "Bio", "Bio/digests/2026-08-12.md"))
+        })
+        .unwrap();
+
+        assert_eq!(
+            replaced,
+            ReplaceLectureResult {
+                digest_file: "digests/2026-08-12.md".into(),
+                removed: ReplaceRemoved { cards: 0, questions: 0, nodes: 0, progress: 0 },
+            }
+        );
+        assert_eq!(reading_entries(&root_s), Vec::<String>::new(), "the lecture reads as unread");
+        assert_eq!(
+            flags_of(&root, "Bio/lec.pdf"),
+            only(|f| f.rebuild = true),
+            "replace_pending became rebuild"
+        );
+        assert!(!h.busy(&root_s));
+
+        // A source whose file is gone is refused with the worker's line, and the library is free.
+        fs::remove_file(root.join("Bio/lec.pdf")).unwrap();
+        let refused = with_real_worker(|worker| {
+            h.run(false, worker, |env| replace_lecture_in(env, &root_s, "Bio", "digests/2026-08-12.md"))
+        })
+        .unwrap_err();
+        assert!(!refused.is_empty() && !refused.contains("worker failed"), "{refused}");
+        assert!(!h.busy(&root_s));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs uv, git and the Python worker; run with --ignored"]
+    fn real_worker_apply_auto_names_renames_a_flagged_source_after_its_title() {
+        let (root, root_s) = committed_lecture_library("real-auto-names");
+        rust_update(&root, "Bio/lec.pdf", |f| f.auto_name = true).unwrap();
+        let h = LectureHarness::new();
+
+        let named =
+            with_real_worker(|worker| h.run(false, worker, |env| apply_auto_names_in(env, &root_s))).unwrap();
+
+        assert_eq!(
+            named,
+            AutoNamesResult {
+                moves: vec![SourceMove { from: "Bio/lec.pdf".into(), to: "Bio/Cell Respiration.pdf".into() }],
+                failures: vec![],
+            }
+        );
+        assert!(root.join("Bio/Cell Respiration.pdf").is_file() && !root.join("Bio/lec.pdf").exists());
+        assert_eq!(flags_of(&root, "Bio/Cell Respiration.pdf"), no_flags(), "the flag is cleared");
+        assert_eq!(git_in(&root, &["status", "--porcelain", "-uall"]), "");
+
+        // While a job runs the same call renames nothing and says so.
+        rust_update(&root, "Bio/Cell Respiration.pdf", |f| f.auto_name = true).unwrap();
+        assert_eq!(h.submit_job("running", &root_s, "Bio"), Admit::Started);
+        let idle = with_real_worker(|worker| h.run(false, worker, |env| apply_auto_names_in(env, &root_s))).unwrap();
+        assert_eq!(idle, AutoNamesResult::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs uv, git and the Python worker; run with --ignored"]
+    fn real_worker_apply_auto_names_partial_run_reports_only_the_failed_source() {
+        // Class `Bio` can be named; class `Chem` is flagged and its manifest is unreadable.
+        let (root, root_s) = committed_lecture_library("real-auto-partial");
+        fs::create_dir_all(root.join("Chem")).unwrap();
+        fs::write(root.join("Chem/x.pdf"), b"%PDF-1.4 x").unwrap();
+        fs::write(root.join("Chem/arbor-course.json"), b"not json").unwrap();
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "chem"]);
+        rust_update(&root, "Bio/lec.pdf", |f| f.auto_name = true).unwrap();
+        rust_update(&root, "Chem/x.pdf", |f| f.auto_name = true).unwrap();
+        let h = LectureHarness::new();
+
+        let result =
+            with_real_worker(|worker| h.run(false, worker, |env| apply_auto_names_in(env, &root_s))).unwrap();
+
+        assert_eq!(
+            result.moves,
+            vec![SourceMove { from: "Bio/lec.pdf".into(), to: "Bio/Cell Respiration.pdf".into() }]
+        );
+        assert_eq!(result.failures.len(), 1, "one failed source, one line: {:?}", result.failures);
+        assert!(
+            result.failures[0].starts_with("Couldn't name Chem/x.pdf after its title:"),
+            "{:?}",
+            result.failures
+        );
+        assert_eq!(flags_of(&root, "Chem/x.pdf"), only(|f| f.auto_name = true), "the failed source keeps its flag");
+        assert!(!h.busy(&root_s));
+    }
+
+    // ---- a lecture command against a sync the app began (council P10 round 1) ------------------
+
+    /// `root` has a remote the sync pulls from and a peer that edited `Bio/course.md`, and this
+    /// copy edited the same line without pushing: the next sync ends in a conflict. The remote
+    /// takes a second to answer a fetch, as a real one does, so the sync is still running when a
+    /// command is tried beside it.
+    #[cfg(unix)]
+    fn set_up_conflicting_remote(root: &Path) {
+        let base = root.parent().unwrap().join(format!("{}-remote", root.file_name().unwrap().to_string_lossy()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let (remote, peer) = (base.join("remote.git"), base.join("peer"));
+        git_in(&base, &["init", "--bare", "-q", "-b", "main", remote.to_str().unwrap()]);
+        git_in(root, &["branch", "-M", "main"]);
+        fs::write(root.join("Bio/course.md"), "# Bio v1\n").unwrap();
+        git_in(root, &["add", "-A"]);
+        git_in(root, &["commit", "-q", "-m", "course"]);
+        git_in(root, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git_in(root, &["push", "-q", "-u", "origin", "main"]);
+        git_in(root, &["remote", "add", "arbor", remote.to_str().unwrap()]);
+        git_in(&base, &["clone", "-q", remote.to_str().unwrap(), peer.to_str().unwrap()]);
+        git_in(&peer, &["config", "user.name", "Peer"]);
+        git_in(&peer, &["config", "user.email", "peer@x.invalid"]);
+        fs::write(peer.join("Bio/course.md"), "# Bio v2 from peer\n").unwrap();
+        git_in(&peer, &["commit", "-qam", "peer edit"]);
+        git_in(&peer, &["push", "-q", "origin", "main"]);
+        fs::write(root.join("Bio/course.md"), "# Bio v2 from me\n").unwrap();
+        git_in(root, &["commit", "-qam", "my edit"]);
+        let slow = base.join("slow-upload-pack.sh");
+        fs::write(&slow, "#!/bin/sh\nsleep 1\nexec git-upload-pack \"$@\"\n").unwrap();
+        let chmod = Command::new("chmod").args(["+x", slow.to_str().unwrap()]).status().unwrap();
+        assert!(chmod.success());
+        git_in(root, &["config", "remote.origin.uploadpack", slow.to_str().unwrap()]);
+    }
+
+    /// The app's order: Sync now (or an owed sync at a job's end, or at app start) holds the
+    /// library for the sync and spawns its worker on a thread; nothing holds git.lock until that
+    /// worker's `repo_lock`. A lecture command the user starts meanwhile must be refused, not
+    /// admitted: it would find the lock free, see no conflict yet and run, and the sync, taking
+    /// the lock first, ends in a conflict. Returns what the command answered, and how the sync
+    /// ended (exit code, whether a conflict session was written, the newest commit's subject).
+    #[cfg(unix)]
+    fn command_beside_a_real_sync_that_conflicts<T: Send>(
+        root: &Path,
+        h: &LectureHarness,
+        command: impl FnOnce(FakeWorker) -> T + Send,
+    ) -> (T, Option<i32>, bool, String) {
+        let root_s = root.to_str().unwrap().to_string();
+        let app_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").canonicalize().unwrap();
+        let (result, sync) = with_real_worker(|worker| {
+            assert!(matches!(h.hub.begin_manual_sync(&root_s, &h.events), ManualSync::Begun));
+            let sync = std::thread::spawn({
+                let (root_s, app_dir) = (root_s.clone(), app_dir.clone());
+                move || run_worker_capture(&app_dir, &["sync", "--root", &root_s], &[], Duration::from_secs(60))
+            });
+            // The sync's worker is still starting: it holds no repo lock yet.
+            std::thread::sleep(Duration::from_millis(30));
+            let result = command(worker);
+            (result, sync.join().unwrap().unwrap())
+        });
+        let session = root.join(".arbor/sync-conflict.json").is_file();
+        let newest = git_in(root, &["log", "-1", "--format=%s"]);
+        (result, sync.code, session, newest)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs uv, git and the Python worker; run with --ignored"]
+    fn real_worker_replace_is_refused_beside_a_sync_that_ends_in_a_conflict() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = committed_lecture_library("real-race-replace");
+        set_up_conflicting_remote(&root);
+        rust_update(&root, "Bio/lec.pdf", |f| f.replace_pending = true).unwrap();
+        reading_state::write_reading_state_sync(&root_s, "Bio/digests/2026-08-12.md".into(), 0.95).unwrap();
+        let h = LectureHarness::new();
+
+        let (result, sync_exit, session, newest) = command_beside_a_real_sync_that_conflicts(&root, &h, |worker| {
+            h.run(false, worker, |env| replace_lecture_in(env, &root_s, "Bio", "Bio/digests/2026-08-12.md"))
+        });
+
+        assert_eq!(result.unwrap_err(), REPLACE_BUSY, "the sync holds the library: Replace is refused");
+        assert_eq!(sync_exit, Some(2), "the sync still ended in its conflict");
+        assert!(session, "and its session is the library's hold");
+        assert!(!newest.starts_with("lecture:"), "nothing was committed beside the sync: {newest}");
+        assert_eq!(
+            reading_entries(&root_s),
+            vec!["Bio/digests/2026-08-12.md".to_string()],
+            "the lecture is still read"
+        );
+        assert_eq!(flags_of(&root, "Bio/lec.pdf"), only(|f| f.replace_pending = true), "the flag is untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs uv, git and the Python worker; run with --ignored"]
+    fn real_worker_apply_auto_names_does_nothing_beside_a_sync_that_ends_in_a_conflict() {
+        let _id = IsolatedGitIdentityGuard::with_global_email();
+        let (root, root_s) = committed_lecture_library("real-race-auto");
+        set_up_conflicting_remote(&root);
+        rust_update(&root, "Bio/lec.pdf", |f| f.auto_name = true).unwrap();
+        let h = LectureHarness::new();
+
+        let (result, sync_exit, session, newest) = command_beside_a_real_sync_that_conflicts(&root, &h, |worker| {
+            h.run(false, worker, |env| apply_auto_names_in(env, &root_s))
+        });
+
+        assert_eq!(result.unwrap(), AutoNamesResult::default(), "the sync holds the library: nothing is named");
+        assert_eq!(sync_exit, Some(2), "the sync still ended in its conflict");
+        assert!(session, "and its session is the library's hold");
+        assert!(!newest.starts_with("lecture:"), "nothing was committed beside the sync: {newest}");
+        assert!(root.join("Bio/lec.pdf").is_file(), "the source keeps its name");
+        assert_eq!(flags_of(&root, "Bio/lec.pdf"), only(|f| f.auto_name = true), "and its flag");
+    }
 }
 
 #[tauri::command]
@@ -6911,15 +9368,28 @@ fn log_library_line(app: &tauri::AppHandle, root: &str, line: &str) {
     let _ = app.emit("arbor://progress", jobs::progress_payload(line, None, root));
 }
 
+/// What the log of a job that waits says it waits for. `label` is the job's own class (or the
+/// library, on an SSH worker); a job that waits for a library-wide worker command (Replace, New
+/// lecture, the auto-names) does not wait for its class, so the line names the library change.
+fn queued_log_line(scheduler: &crate::job_scheduler::JobScheduler, ticket: &JobTicket, label: &str) -> String {
+    match jobs::queue_reason(scheduler, ticket) {
+        jobs::QueueReason::Scope if scheduler.command_running_in(ticket.scope.root()) => {
+            jobs::queued_line(jobs::QueueReason::Scope, "the library change in progress")
+        }
+        reason => jobs::queued_line(reason, label),
+    }
+}
+
 /// Hand a created job to the scheduler: it starts at once, or waits and says why in its log.
 fn submit_and_launch(app: &tauri::AppHandle, ticket: JobTicket, spec: LaunchSpec, label: &str) {
     use tauri::Emitter;
     let hub = app.state::<JobHub>();
     match hub.submit(ticket.clone(), spec, app) {
         Admit::Started => worker::launch_ticket(app.clone(), ticket),
+        // Only a library-wide command is refused; a job waits in the queue instead.
+        Admit::Refused => {}
         Admit::Queued { .. } => {
-            let reason = hub.read(|scheduler| jobs::queue_reason(scheduler, &ticket));
-            let line = jobs::queued_line(reason, label);
+            let line = hub.read(|scheduler| queued_log_line(scheduler, &ticket, label));
             let root = ticket.scope.root();
             let _ = jobs::append_event(Path::new(root), &ticket.id, &line);
             let _ = app.emit(

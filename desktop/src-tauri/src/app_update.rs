@@ -81,6 +81,9 @@ pub fn busy_reason(sched: &JobScheduler) -> Option<String> {
             if jobs == 1 { " is" } else { "s are" }
         ));
     }
+    if sched.commands_running() > 0 {
+        return Some("A library change is in progress. Restart when it finishes.".into());
+    }
     let syncing = sched
         .known_roots()
         .iter()
@@ -216,6 +219,29 @@ mod tests {
         });
         let reason = busy_reason(&sched).expect("busy");
         assert!(reason.starts_with("1 job is still running"), "{reason}");
+    }
+
+    #[test]
+    fn a_library_wide_command_blocks_the_restart() {
+        use crate::job_scheduler::{Admit, JobScope, JobTicket};
+        use crate::jobs::JobTrigger;
+        // Replace, New lecture and the auto-names are not jobs (`running_ids` leaves them out),
+        // but restarting mid-command would stop the worker between its file move and its commit.
+        let mut sched = JobScheduler::new(2);
+        let admit = sched.submit(JobTicket {
+            id: "cmd".into(),
+            scope: JobScope::Command { root: "/k".into() },
+            selected_at: 1,
+            kind: crate::job_scheduler::JobKind::Update,
+            trigger: JobTrigger::Manual,
+        });
+        assert_eq!(admit, Admit::Started);
+        assert_eq!(
+            busy_reason(&sched).as_deref(),
+            Some("A library change is in progress. Restart when it finishes.")
+        );
+        sched.finish("cmd");
+        assert_eq!(busy_reason(&sched), None, "free again once the command ends");
     }
 
     #[test]

@@ -15,7 +15,7 @@ checks:
   - "cd desktop && timeout 600 npm test"
   - "cd desktop && timeout 600 npm run lint"
   - "cd desktop && timeout 900 npm run build"
-  - "cd python && timeout 900 uv run pytest"
+  - "cd python && timeout 1800 uv run pytest"
   - "mkdir -p desktop/dist && timeout 1800 cargo test --manifest-path desktop/src-tauri/Cargo.toml"
 rules:                     # repo rules every delegate brief carries
   - "Live runs use the Claude Code provider (the claude CLI, on the user's Claude plan); copy only ~/.claude/.credentials.json into the scratch HOME. Codex is tested with fakes only."
@@ -40,3 +40,4 @@ history:
   - "2026-12-08: risk.paths moved into .flow/blueprint.yaml as the risk-paths area at review: council (flow 1.26 ignores profile risk.paths); in-app updater files added to the release area at council"
   - "2026-12-08: test_setup and test_one set for the desktop vitest suite (red check on); deploy_on_merge false (merges ship nothing; only v* tags publish a release)"
   - "2026-12-07: tag gate auto -> ask (owner decision: a v* tag publishes a signed auto-update, so a tag waits for the owner; ask, not never, because tags are how Arbor releases)"
+  - "2026-12-11: python check timeout 900s -> 1800s (run r20261210-a01557, conductor default under hands-off): the suite took ~870s on base, P14 adds ~60 worker tests, and the P14 gate hit exit 124 at 900s twice, once with nothing else running; no test skipped, no package installed"
