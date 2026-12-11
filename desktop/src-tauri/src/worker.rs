@@ -1510,15 +1510,22 @@ fn launch_ticket_now(app: tauri::AppHandle, ticket: crate::job_scheduler::JobTic
 
 /// The plan an Update job's worker reads. A manual job keeps the files the user picked; a
 /// folder-watch job plans its files when it starts, so it takes every pending source of its
-/// class (empty selections with `courses`, Q15).
+/// class (empty selections with `courses`, Q15). A job for an SSH worker also carries a
+/// top-level `"remote": true`, so the worker doesn't hold back a `different` file there; a local
+/// job has no `remote` key (D23, Q188, Q216).
 pub fn update_plan_json(
     selections: &[crate::job_scheduler::Selection],
     courses: &[String],
     plan_at_start: bool,
+    transport: &WorkerTransport,
 ) -> String {
     let selections: &[crate::job_scheduler::Selection] =
         if plan_at_start { &[] } else { selections };
-    serde_json::json!({ "selections": selections, "courses": courses }).to_string()
+    let mut plan = serde_json::json!({ "selections": selections, "courses": courses });
+    if matches!(transport, WorkerTransport::Ssh { .. }) {
+        plan["remote"] = serde_json::Value::Bool(true);
+    }
+    plan.to_string()
 }
 
 #[cfg(feature = "desktop-runtime")]
@@ -1558,6 +1565,7 @@ fn run_update_job(
         &selections,
         &courses,
         trigger == crate::jobs::JobTrigger::Watch && !remote,
+        &transport,
     );
     let cancel = cancel_file_path(&job_id);
     let plan_path = plan_file_path(&job_id);
@@ -3445,6 +3453,17 @@ mod tests {
         assert!(index_at < separator_at, "--index is a flag, not a path");
     }
 
+    fn ssh_worker() -> WorkerTransport {
+        WorkerTransport::Ssh {
+            host: "h".into(),
+            port: 22,
+            user: None,
+            identity_file: None,
+            worker_cmd: "arbor-worker".into(),
+            remote_root: "/r".into(),
+        }
+    }
+
     #[test]
     fn update_plan_json_keeps_picked_files_and_empties_them_for_a_plan_at_start_job() {
         let picked = vec![crate::job_scheduler::Selection {
@@ -3453,14 +3472,81 @@ mod tests {
         }];
         let courses = vec!["Bio".to_string()];
 
-        let manual: serde_json::Value =
-            serde_json::from_str(&update_plan_json(&picked, &courses, false)).unwrap();
+        let manual: serde_json::Value = serde_json::from_str(&update_plan_json(
+            &picked,
+            &courses,
+            false,
+            &WorkerTransport::Local,
+        ))
+        .unwrap();
         assert_eq!(manual["selections"][0]["path"], "Bio/a.pdf");
         assert_eq!(manual["courses"], serde_json::json!(["Bio"]));
 
-        let watch: serde_json::Value =
-            serde_json::from_str(&update_plan_json(&picked, &courses, true)).unwrap();
+        let watch: serde_json::Value = serde_json::from_str(&update_plan_json(
+            &picked,
+            &courses,
+            true,
+            &WorkerTransport::Local,
+        ))
+        .unwrap();
         assert_eq!(watch["selections"], serde_json::json!([]));
         assert_eq!(watch["courses"], serde_json::json!(["Bio"]));
+    }
+
+    #[test]
+    fn update_plan_json_writes_remote_true_as_a_boolean_for_an_ssh_job() {
+        // D23, Q188, Q216: the worker skips the hold-back of a `different` file only for a
+        // top-level boolean `true`, so a string "true" would not do.
+        let picked = vec![crate::job_scheduler::Selection {
+            path: "Bio/a.pdf".to_string(),
+            ranges: None,
+        }];
+        let courses = vec!["Bio".to_string()];
+
+        let plan: serde_json::Value =
+            serde_json::from_str(&update_plan_json(&picked, &courses, false, &ssh_worker()))
+                .unwrap();
+
+        assert_eq!(plan["remote"], serde_json::Value::Bool(true));
+        assert_eq!(plan["selections"][0]["path"], "Bio/a.pdf");
+        assert_eq!(plan["courses"], serde_json::json!(["Bio"]));
+    }
+
+    #[test]
+    fn update_plan_json_leaves_the_remote_key_out_for_a_local_job() {
+        let picked = vec![crate::job_scheduler::Selection {
+            path: "Bio/a.pdf".to_string(),
+            ranges: None,
+        }];
+        let courses = vec!["Bio".to_string()];
+
+        let plan: serde_json::Value = serde_json::from_str(&update_plan_json(
+            &picked,
+            &courses,
+            false,
+            &WorkerTransport::Local,
+        ))
+        .unwrap();
+
+        let mut keys: Vec<&String> = plan.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["courses", "selections"]);
+    }
+
+    #[test]
+    fn update_plan_json_still_empties_the_selections_of_a_plan_at_start_ssh_job() {
+        let picked = vec![crate::job_scheduler::Selection {
+            path: "Bio/a.pdf".to_string(),
+            ranges: None,
+        }];
+        let courses = vec!["Bio".to_string()];
+
+        let plan: serde_json::Value =
+            serde_json::from_str(&update_plan_json(&picked, &courses, true, &ssh_worker()))
+                .unwrap();
+
+        assert_eq!(plan["selections"], serde_json::json!([]));
+        assert_eq!(plan["courses"], serde_json::json!(["Bio"]));
+        assert_eq!(plan["remote"], serde_json::Value::Bool(true));
     }
 }

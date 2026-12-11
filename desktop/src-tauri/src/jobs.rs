@@ -2532,6 +2532,7 @@ mod tests {
                     &selections,
                     &courses,
                     trigger == JobTrigger::Watch && !remote,
+                    &transport,
                 )
             }
             _ => panic!("{id} has no update spec"),
@@ -2544,6 +2545,9 @@ mod tests {
         );
         let wb: serde_json::Value = serde_json::from_str(&plan_of("wb")).unwrap();
         assert_eq!(wb["selections"], serde_json::json!([{"path": "B/new.pdf", "ranges": null}]));
+        // Both are SSH jobs, so each plan says so for the worker (D23, Q188).
+        assert_eq!(wa["remote"], serde_json::json!(true));
+        assert_eq!(wb["remote"], serde_json::json!(true));
         let _ = fs::remove_dir_all(&root);
     }
 
