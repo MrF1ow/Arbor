@@ -209,6 +209,17 @@ def _load_courses(plan_path: str | None) -> list[str] | None:
     return [str(c) for c in courses]
 
 
+def _load_remote(plan_path: str | None) -> bool:
+    """Whether the plan file says the job is for an SSH worker: a top-level `"remote": true`.
+
+    Rust writes it beside `selections` and `courses` (D23, Q216); the worker skips the hold-back of
+    a `different` file when it is set. Absent or anything but `true` is a local job.
+    """
+    if not plan_path:
+        return False
+    return json.loads(Path(plan_path).read_text()).get("remote") is True
+
+
 def _load_selections(plan_path: str | None) -> dict[str, list[PageRange] | None]:
     if not plan_path:
         return {}
@@ -292,6 +303,7 @@ def cmd_update(args) -> int:
             courses=_load_courses(getattr(args, "plan", None)),
             cancel_file=cancel_file,
             commit=not args.no_commit,
+            hold_back_different=not _load_remote(getattr(args, "plan", None)),
         )
     except Exception as e:
         emitter.error(message=str(e), **provider_failure_event_fields(e))

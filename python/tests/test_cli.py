@@ -998,3 +998,108 @@ def test_apply_auto_names_prints_what_it_named_and_reports_each_source_it_could_
     assert "the hook says no" in lines[0]
     assert (git_repo / "Bio" / "a.pdf").read_bytes() == before["Bio/a.pdf"]
     assert git(git_repo)("status", "--porcelain") == ""
+
+
+# --- P14: the plan file's `remote` key and the hold-back of a different file (RFC D8, D23, Q188, Q216) ---
+
+
+def _rewrite_pdf(path, texts):
+    import fitz
+
+    doc = fitz.open()
+    for text in texts:
+        doc.new_page().insert_text((72, 72), text)
+    doc.save(str(path))
+    doc.close()
+
+
+def _digested_then_overwritten_with_an_unrelated_file(tmp_path, monkeypatch):
+    """A digested 3-page `Biology/mega.pdf` that was then overwritten by an unrelated 3-page file."""
+    monkeypatch.setenv("ARBOR_FAKE_MD", _marked_fake_md(1, 3))
+    root = _knowledge_repo_with_pdf(tmp_path, pages=3)
+    code, _, _ = run(["update", "--root", str(root), "--model", "m", "--provider", "fake"])
+    assert code == 0
+    _rewrite_pdf(root / "Biology" / "mega.pdf", ["Alpha", "Beta", "Gamma"])
+    return root
+
+
+def _update_with_plan(root, tmp_path, plan):
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(_json.dumps(plan))
+    code, out, _ = run(
+        [
+            "update", "--root", str(root), "--model", "m", "--provider", "fake",
+            "--plan", str(plan_file), "--no-commit",
+        ]
+    )
+    return code, [_json.loads(line)["type"] for line in out.splitlines() if line.startswith("{")]
+
+
+def _stored_hash(root):
+    manifest = _json.loads((root / "Biology" / "arbor-course.json").read_text())
+    return manifest["sources"]["Biology/mega.pdf"]["source_hash"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"remote": False}],
+    ids=["no-remote-key", "remote-false"],
+)
+def test_an_update_plan_without_remote_leaves_a_different_file_pending(tmp_path, monkeypatch, extra):
+    root = _digested_then_overwritten_with_an_unrelated_file(tmp_path, monkeypatch)
+    before = _stored_hash(root)
+    plan = {"selections": [{"path": "Biology/mega.pdf", "ranges": None}], "courses": ["Biology"], **extra}
+
+    code, types = _update_with_plan(root, tmp_path, plan)
+
+    assert code == 0
+    assert types == ["run_started", "nothing_to_process", "run_done"]
+    assert _stored_hash(root) == before
+    code, out, _ = run(["plan-update", "--root", str(root)])
+    [item] = _json.loads(out)["pending"]
+    assert (item["path"], item["content_status"], item["rebuild"]) == (
+        "Biology/mega.pdf", "different", False,
+    )
+
+
+def test_an_update_plan_with_remote_true_digests_a_different_file(tmp_path, monkeypatch):
+    from arbor_worker.hashing import hash_file
+
+    root = _digested_then_overwritten_with_an_unrelated_file(tmp_path, monkeypatch)
+    # `remote` is a top-level boolean beside `selections` and `courses` (Q216).
+    plan = {
+        "selections": [{"path": "Biology/mega.pdf", "ranges": None}],
+        "courses": ["Biology"],
+        "remote": True,
+    }
+
+    code, types = _update_with_plan(root, tmp_path, plan)
+
+    assert code == 0 and "source_done" in types
+    assert _stored_hash(root) == hash_file(root / "Biology" / "mega.pdf")
+
+
+def test_an_update_plan_with_remote_true_and_no_selections_digests_a_different_file(
+    tmp_path, monkeypatch
+):
+    from arbor_worker.hashing import hash_file
+
+    root = _digested_then_overwritten_with_an_unrelated_file(tmp_path, monkeypatch)
+
+    code, types = _update_with_plan(root, tmp_path, {"selections": [], "remote": True})
+
+    assert code == 0 and "source_done" in types
+    assert _stored_hash(root) == hash_file(root / "Biology" / "mega.pdf")
+
+
+def test_an_update_with_no_plan_file_leaves_a_different_file_pending(tmp_path, monkeypatch):
+    root = _digested_then_overwritten_with_an_unrelated_file(tmp_path, monkeypatch)
+    before = _stored_hash(root)
+
+    code, out, _ = run(["update", "--root", str(root), "--model", "m", "--provider", "fake"])
+
+    assert code == 0
+    assert [_json.loads(l)["type"] for l in out.splitlines() if l.startswith("{")] == [
+        "run_started", "nothing_to_process", "run_done",
+    ]
+    assert _stored_hash(root) == before

@@ -52,10 +52,16 @@ from arbor_worker.planning import (
     build_plan,
     drop_already_digested,
     git_stdout,
+    held_back_paths,
     owed_paths,
     scope_plan,
 )
-from arbor_worker.prepare import prepare_source, PrepareError, PrepareResult
+from arbor_worker.prepare import (
+    PrepareError,
+    PrepareResult,
+    SourceChangedDuringPrepare,
+    prepare_source,
+)
 from arbor_worker.provider.base import CliProvider
 from arbor_worker.provider.errors import ProviderCancelled, provider_failure_event_fields
 from arbor_worker.settings import WorkerSettings
@@ -80,6 +86,50 @@ class RunResult:
     skipped: int
     commit: str | None
     outcomes: list[SourceOutcome] = field(default_factory=list)
+
+
+class _SourceChanged(Exception):
+    """The file is no longer the one the job planned and digests (C126, C135): the source is left
+    as it was, pending, for the next plan to classify what is there now."""
+
+
+def _is_the_planned_file(sel: SelectedSource, file_hash: str) -> bool:
+    """Whether a file with this hash is the one the plan classified (`SelectedSource.source_hash`).
+    A selection built without a hash has nothing to compare."""
+    return not sel.source_hash or file_hash == sel.source_hash
+
+
+def _changed_since_planned(root: Path, sel: SelectedSource) -> bool:
+    """Whether the file is no longer the one the plan classified.
+
+    A file that can't be read is not "changed": digesting it reports that, as it always did.
+    """
+    try:
+        return not _is_the_planned_file(sel, hash_file(root / sel.path))
+    except OSError:
+        return False
+
+
+def _replaced_since_digest(path: Path, digested_hash: str) -> bool:
+    """Whether the file at `path` is no longer the one that was digested (its hash is not the one
+    recorded for the source). A file that is gone or can't be read is not "replaced": the code
+    that deletes or commits it says what that means."""
+    try:
+        return hash_file(path) != digested_hash
+    except OSError:
+        return False
+
+
+def _changed_since_job(root: Path, rel: Path, guards: dict[Path, str | None]) -> bool:
+    """Whether a path the job commits is no longer what the job left there: a source whose hash
+    differs from the one it was digested (or kept) as, or a deleted source that is back. Paths
+    with no guard (lectures, manifests) are the job's own and never count as changed."""
+    if rel not in guards:
+        return False
+    expected = guards[rel]
+    if expected is None:
+        return os.path.lexists(root / rel)
+    return _replaced_since_digest(root / rel, expected)
 
 
 def _cancel_requested(cancel_file: Path | None) -> bool:
@@ -273,6 +323,10 @@ def _digest_one_source(
     course_rel = sel.course
     work = _SourceWork(source_hash=hash_file(abs_source))
     source_hash = work.source_hash
+    # The hash the job digests and records must be the planned one: a file replaced between the
+    # turn's check and this hash is not the file the ranges were chosen for (C135).
+    if not _is_the_planned_file(sel, source_hash):
+        raise _SourceChanged()
 
     rebuilding = sel.rebuild or sel.shifted
     # The lectures the job acts on are counted by digest files on disk (Q161).
@@ -352,10 +406,18 @@ def _digest_one_source(
             settings,
             on_warning=lambda m: emitter.warning(course_dir=course_rel, message=m),
             cancel_check=cancel_check,
+            verify_hash=True,
         )
     except LockCancelled as exc:
         # Cancelled while waiting behind another job on the same file: nothing written.
         raise _Cancelled() from exc
+    except SourceChangedDuringPrepare as exc:
+        # Replaced while its pages were rendered: what was cached of it is already gone (C144).
+        raise _SourceChanged() from exc
+    if hash_file(abs_source) != source_hash:
+        # The pages were rendered from a file that is no longer the one checked: nothing has been
+        # written to a lecture or the manifest yet, and no page has gone to the model (C135).
+        raise _SourceChanged()
 
     @memoize
     def render_slides() -> PrepareResult | PrepareError:
@@ -373,9 +435,12 @@ def _digest_one_source(
                 on_warning=lambda m: emitter.warning(course_dir=course_rel, message=m),
                 force_images=True,
                 cancel_check=cancel_check,
+                verify_hash=True,
             )
             # A block recorded past the end of a shortened deck is cut to the slides left.
             return replace(slides, clamp_window=True)
+        except SourceChangedDuringPrepare as exc:
+            raise _SourceChanged() from exc
         except PrepareError as exc:
             return exc
 
@@ -1099,6 +1164,7 @@ def run_update(
     courses: list[str] | None = None,
     cancel_file: Path | None = None,
     commit: bool = True,
+    hold_back_different: bool = True,
 ) -> RunResult:
     """Digest pending sources.
 
@@ -1107,6 +1173,20 @@ def run_update(
     different classes never touch each other's files. With ``courses`` and no
     ``selections`` every pending source in those classes is digested. Without
     ``courses`` the whole library is in scope, as before.
+
+    A source whose file no longer matches its lecture (``content_status`` ``different``) and that
+    isn't flagged ``rebuild`` is never digested here, whatever ``selections`` name: it stays
+    pending for the user's choice in the update review, with no event and no error (D8, Q185,
+    Q190). ``hold_back_different=False`` is a job for an SSH worker (the plan file's
+    ``"remote": true``), which has no way to flag a rebuild: nothing is held back then (D23, Q188).
+
+    A file replaced after the plan is left alone too, for every source of every job (a ``rebuild``
+    source and ``hold_back_different=False`` included): the plan's classification, ranges and page
+    count are the old file's. The file's hash is checked at the source's turn, as its digest
+    starts, after its pages are prepared, and once more before anything is recorded; a source that
+    fails any of them is undone, left pending with its flags kept, and counted in ``skipped``. The
+    class's commit and the deletion after a digest name only a file that still has the hash
+    that was digested (C126, C133, C135).
     """
     root = Path(root)
     emitter.run_started(root=str(root), model_id=model_id, provider=provider.name)
@@ -1118,6 +1198,11 @@ def run_update(
     remaining, already_digested = drop_already_digested(plan, requested)
     if already_digested:
         emitter.emit("skipped_already_digested", paths=already_digested)
+    # A held-back file named in the selections drops out before its ranges are looked at, so even
+    # a range the file doesn't have is no error. What was asked for stays asked for: a selection
+    # that named only held-back files leaves `remaining` empty, which is "nothing", not "everything".
+    held = held_back_paths(plan) if hold_back_different else frozenset()
+    remaining = {path: ranges for path, ranges in remaining.items() if path not in held}
     try:
         # Every requested file already digested: nothing was asked for that still
         # needs doing, which is not the same as "no selection" (= everything).
@@ -1128,10 +1213,13 @@ def run_update(
         return RunResult(0, 0, 0, None, [])
 
     # A source with no page to digest still runs when it has pages (a shorter file may only drop
-    # parts); one held back by an unfinished Replace is left alone (I1); a file with no pages
-    # at all is skipped, as before.
+    # parts); one held back by an unfinished Replace is left alone (I1), and so is a different
+    # file nobody chose to rebuild (a job with no selections reaches it here); a file with no
+    # pages at all is skipped, as before.
     selected = [
-        sel for sel in selected if not sel.replace_pending and (sel.ranges or sel.page_count >= 1)
+        sel
+        for sel in selected
+        if sel.path not in held and not sel.replace_pending and (sel.ranges or sel.page_count >= 1)
     ]
     if not selected and not plan.synthesis_pending and not plan.commit_owed:
         emitter.nothing_to_process(already_digested=already_digested)
@@ -1141,6 +1229,10 @@ def run_update(
     cache = CacheDir(root, settings.cache_dir_name)
     outcomes: list[SourceOutcome] = []
     commit_paths: list[Path] = []
+    # Every source path the job puts in its commit, with the hash it must still have then (None:
+    # it was deleted and must still be gone). Checked once more right before the commit (C142,
+    # C143): a class or source later in the job can take long enough for the user to replace it.
+    source_guards: dict[Path, str | None] = {}
     # Paths that may be gone from disk and unknown to git by commit time (see _without_unknown_paths).
     maybe_gone: set[Path] = set()
     done_courses: list[str] = []
@@ -1173,12 +1265,13 @@ def run_update(
         _remove_stray_manifest_temps(course_abs)
         new_digests: list[str] = []
         new_parts: list[Path] = []
-        digested_sources: list[Path] = []
+        digested_sources: list[tuple[Path, str]] = []
         left_sources = _delete_left_sources(root, course_rel, manifest, settings, emitter)
         if left_sources:
             # The deletion is committed with the class, also when nothing else is left to do, and
             # with whatever the class still owes: the manifest that goes in names those files.
             commit_paths.extend([Path(course_rel) / CourseManifest.FILENAME, *left_sources])
+            source_guards.update({Path(p): None for p in left_sources})
             maybe_gone.update(left_sources)
             if course_rel not in done_courses:
                 done_courses.append(course_rel)
@@ -1197,6 +1290,15 @@ def run_update(
                 cancelled = True
                 emitter.cancelled(after_sources=len(outcomes))
                 break
+            if _changed_since_planned(root, sel):
+                # The plan was taken at the job's start; the file was replaced since, so what it
+                # classified, and the ranges and page count it chose, are another file's. This is
+                # about the plan being stale, not about the hold-back: a `rebuild` source and an
+                # SSH job's source are left too. Left as it is, with no event, its flags kept: it
+                # stays pending, and the next plan classifies the file that is there now (C126,
+                # C133).
+                skipped += 1
+                continue
             source_index += 1
             undo = _SourceUndo(manifest)
             emitter.source_started(
@@ -1226,6 +1328,7 @@ def run_update(
                     if not settings.delete_sources_after_digest:
                         # Never deleted: nothing of it was digested in this job.
                         commit_paths.append(Path(sel.path))
+                        source_guards[Path(sel.path)] = work.source_hash
                     if course_rel not in done_courses:
                         done_courses.append(course_rel)
                     if sel.rebuild:
@@ -1234,6 +1337,12 @@ def run_update(
                         _clear_rebuild_flag(root, sel.path, emitter, course_rel)
                 elif work.digest_rels:
                     fp = fingerprint_source(root / sel.path, settings)
+                    if _replaced_since_digest(root / sel.path, work.source_hash):
+                        # Replaced while the model worked: the lecture was built from the old pages
+                        # and these fingerprints are the new file's, so the hash recorded below
+                        # would name a file the fingerprints are not of. Undone, as a failed source
+                        # is, and left pending; nothing was saved yet (C135).
+                        raise _SourceChanged()
                     fingerprints = _merge_fingerprints(
                         manifest.get_source(sel.path),
                         fp.fingerprints,
@@ -1272,6 +1381,10 @@ def run_update(
                 cancelled = True
                 emitter.cancelled(after_sources=len(outcomes))
                 break
+            except _SourceChanged:
+                _undo_source(undo, emitter, course_rel)
+                skipped += 1
+                continue
             except Exception as e:
                 # A failed source leaves nothing behind, like a cancelled one:
                 # its files, its manifest records and git all match the failure,
@@ -1320,7 +1433,7 @@ def run_update(
 
             processed += 1
             new_digests.extend(digest_rels)
-            digested_sources.append(root / sel.path)
+            digested_sources.append((root / sel.path, work.source_hash))
             emitter.source_done(
                 course_dir=course_rel, source=sel.path, digest=digest_rels[-1]
             )
@@ -1437,8 +1550,14 @@ def run_update(
         if synthesis_ok:
             emitter.course_synthesis_done(course_dir=course_rel)
 
+        # Last guard on the file: only the file that was digested is deleted or committed. One
+        # replaced since its last check (another source of the class took the time) is the user's
+        # own new file: left exactly as they left it, and its owed deletion dropped (C135).
         if settings.delete_sources_after_digest:
-            for src_abs in digested_sources:
+            for src_abs, digested_hash in digested_sources:
+                if _replaced_since_digest(src_abs, digested_hash):
+                    _forget_source_deletion(manifest, str(src_abs.relative_to(root)))
+                    continue
                 try:
                     src_abs.unlink()
                 except FileNotFoundError:
@@ -1455,16 +1574,21 @@ def run_update(
                 # deletion to stage.
                 commit_paths.append(src_abs.relative_to(root))
                 maybe_gone.add(src_abs.relative_to(root))
+                source_guards[src_abs.relative_to(root)] = None
             # The entries for the sources just deleted go with the commit, not into it.
             manifest.save()
         else:
-            for src_abs in digested_sources:
-                if src_abs.is_file():
+            for src_abs, digested_hash in digested_sources:
+                if src_abs.is_file() and not _replaced_since_digest(src_abs, digested_hash):
                     commit_paths.append(src_abs.relative_to(root))
+                    source_guards[src_abs.relative_to(root)] = digested_hash
 
         emitter.course_done(course_dir=course_rel, digests=len(new_digests))
 
     commit_paths = _without_unknown_paths(root, commit_paths, maybe_gone)
+    # Last look before git sees them (and before the SSH run hands them to Rust): a source the
+    # user replaced, or put back after the job deleted it, is theirs and stays out of the commit.
+    commit_paths = [p for p in commit_paths if not _changed_since_job(root, p, source_guards)]
     commit_rev: str | None = None
     if commit_paths:
         if commit:

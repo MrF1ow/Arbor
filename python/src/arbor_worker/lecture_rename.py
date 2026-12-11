@@ -819,7 +819,8 @@ def apply_auto_names(root: Path, *, runner=subprocess.run) -> list[dict[str, str
 
     The flag is cleared without a move when the file is gone (deleted after its digest), when
     the title makes no usable name (Q81), or when the source already has that name. It stays
-    while the source has no lecture yet. A source with more than one lecture is named after the
+    while the source has no lecture yet, and while the source is held back: a `different` file
+    nobody chose to rebuild is the user's overwrite, left as it is, uncommitted (C134). A source with more than one lecture is named after the
     lecture whose first record comes first in the manifest (Q142; pinned by a test). Returns
     `[{from, to}]`, paths relative to the library root, for the sources moved. Does nothing while
     a job runs.
@@ -852,6 +853,25 @@ def apply_auto_names(root: Path, *, runner=subprocess.run) -> list[dict[str, str
     return moved
 
 
+def _held_back_by_jobs(root: Path, source_rel: str) -> bool:
+    """Whether every job leaves this source alone: its file no longer matches its lecture and the
+    user has not chosen to rebuild it (`planning.is_held_back`, D8, Q185).
+
+    Such a file is the user's own uncommitted overwrite, waiting for their choice in the update
+    review. Moving it would commit it as Arbor's `lecture: name ... after its title`, so it is
+    left where it is, flag kept. A source that cannot be checked (an unreadable file or settings
+    file) is reported as that source's failure, never moved."""
+    from arbor_worker.planning import source_is_held_back
+    from arbor_worker.settings import load_settings
+
+    try:
+        return source_is_held_back(root, source_rel, load_settings(root))
+    except LECTURE_COMMAND_ERRORS:
+        raise
+    except Exception as error:  # a file PyMuPDF or python-pptx cannot open, a damaged settings file
+        raise LectureRenameError(f"its file could not be checked ({_oneline(error)})") from error
+
+
 def _auto_name_source(root: Path, source_rel: str, runner) -> dict[str, str] | None:
     parts = source_rel.split("/")
     if not _is_plain_relative(source_rel) or len(parts) < 2:
@@ -876,6 +896,8 @@ def _auto_name_source(root: Path, source_rel: str, runner) -> dict[str, str] | N
     if not file.is_file():
         source_flags.clear_flag(root, source_rel, "auto_name")  # deleted after its digest
         return None
+    if _held_back_by_jobs(root, source_rel):
+        return None  # the file is not the one the lecture was made from: nothing here is Arbor's
     try:
         title = _digest_title((course_dir / digests[0]).read_text(encoding="utf-8", errors="replace"))
     except OSError:

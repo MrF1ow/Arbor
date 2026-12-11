@@ -47,6 +47,17 @@ def _settings():
     return dataclasses.replace(default_settings(), pdf_render_dpi=72)
 
 
+def run_update_unheld(*args, **kwargs):
+    """`run_update` for a file the worker would hold back: one changed wholesale, or cut to a stub.
+
+    The tests that call this drive the digest pipeline (patch, extend, regenerate, undo, kill
+    repair) with a file whose content check reads `different`, which a job leaves for the user's
+    choice (D8, Q185). That rule is tested in `test_planning.py` and `test_cli.py`; here the
+    job digests the file as one for an SSH worker does (D23, Q188).
+    """
+    return run_update(*args, hold_back_different=False, **kwargs)
+
+
 def _manifest(course_dir: Path) -> dict:
     return json.loads((course_dir / "arbor-course.json").read_text())
 
@@ -460,7 +471,7 @@ def test_overlapping_update_patches_one_digest_with_owning_span_images(git_repo:
     make_pdf(course / "mega.pdf", pages=4, text="Changed")
     prov = PromptMarkedFake(GOOD_MD)
     em, buf = _emitter()
-    res = run_update(
+    res = run_update_unheld(
         git_repo,
         "m",
         prov,
@@ -1420,7 +1431,7 @@ def test_regenerated_digest_keeps_a_renamed_lecture_title(git_repo: Path, make_p
 
     make_pdf(course / "Cell membranes.pdf", pages=2, text="Changed")
     em, buf = _emitter()
-    res = run_update(
+    res = run_update_unheld(
         git_repo,
         "m",
         PromptMarkedFake(OTHER_MD),
@@ -1477,7 +1488,7 @@ def _render_slides_as_pages(monkeypatch, make_pdf, pages: int) -> list[Path]:
 
 def _run_range(git_repo: Path, name: str, page_range: PageRange | None):
     prov = PromptMarkedFake(GOOD_MD)
-    res = run_update(
+    res = run_update_unheld(
         git_repo,
         "m",
         prov,
@@ -1742,7 +1753,7 @@ def test_a_thin_new_slide_without_libreoffice_reads_its_text_and_warns(
     make_pptx(course / "deck.pptx", [_RICH, _RICH, _RICH, "Q&A"])
     prov = PromptMarkedFake(GOOD_MD)
     emitter, buf = _emitter()
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, emitter, _settings(),
         selections={"Biology/deck.pptx": [PageRange(4, 4)]},
     )
@@ -1919,7 +1930,7 @@ def test_a_thin_slide_whose_render_fails_with_libreoffice_installed_reads_its_te
     make_pptx(course / "deck.pptx", [_RICH, _RICH, _RICH, "Q&A"])
     prov = PromptMarkedFake(GOOD_MD)
     emitter, buf = _emitter()
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, emitter, _settings(),
         selections={"Biology/deck.pptx": [PageRange(4, 4)]},
     )
@@ -2325,7 +2336,7 @@ def test_a_regenerated_lecture_keeps_its_title_and_stays_current(git_repo: Path,
     rename_lecture(git_repo, "Biology", f"digests/{digest.name}", "Cell membranes")
     make_pdf(course / "Cell membranes.pdf", pages=2, text="Changed")
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
         selections={"Biology/Cell membranes.pdf": [PageRange(1, 2)]},
     )
@@ -2353,7 +2364,7 @@ def test_a_patched_lecture_has_its_hand_set_title_and_a_part_note_with_the_provi
     make_pdf(course / "a.pdf", pages=4, text="Changed")
     em, buf = _emitter()
 
-    run_update(
+    run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings(),
         selections={"Biology/a.pdf": [PageRange(2, 3)]},
     )
@@ -2384,7 +2395,7 @@ def test_every_digest_writer_stores_its_hash_as_digest_sha(git_repo: Path, make_
 
     make_pdf(course / "a.pdf", pages=4, text="Changed")
     em, buf = _emitter()
-    run_update(
+    run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings(),
         selections={"Biology/a.pdf": [PageRange(2, 3)]},
     )
@@ -2396,7 +2407,7 @@ def test_every_digest_writer_stores_its_hash_as_digest_sha(git_repo: Path, make_
 
     make_pdf(course / "a.pdf", pages=4, text="Again")
     em, buf = _emitter()
-    run_update(
+    run_update_unheld(
         git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
         selections={"Biology/a.pdf": [PageRange(1, 4)]},
     )
@@ -2417,7 +2428,7 @@ def test_a_whole_redigest_leaves_one_set_of_records_for_the_lecture(git_repo: Pa
 
     make_pdf(course / "a.pdf", pages=3, text="Changed")
     em, buf = _emitter()
-    run_update(
+    run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings(),
         selections={"Biology/a.pdf": [PageRange(1, 3)]},
     )
@@ -2533,7 +2544,7 @@ def test_a_failure_after_a_patch_puts_back_the_old_digest_its_parts_and_the_mani
             return super().run(request)
 
     em, buf = _emitter()
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", FailTheCreate(OTHER_MD), em, _settings(),
         selections={"Biology/s.pdf": [PageRange(2, 3), PageRange(5, 7)]},
     )
@@ -2577,7 +2588,7 @@ def test_the_undo_rolls_the_parts_back_before_it_puts_the_old_digest_back(
     monkeypatch.setattr(StagedParts, "rollback", spy)
     _fail_fingerprinting_after_the_commit(monkeypatch)
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
         selections={"Biology/s.pdf": [PageRange(2, 3)]},
     )
@@ -2611,7 +2622,7 @@ def test_a_part_note_that_cannot_be_put_back_leaves_the_new_digest_so_the_lectur
     monkeypatch.setattr(StagedParts, "rollback", broken_rollback)
     _fail_fingerprinting_after_the_commit(monkeypatch)
     out = io.StringIO()
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(out), _settings(),
         selections={"Biology/s.pdf": [PageRange(2, 3)]},
     )
@@ -2734,7 +2745,7 @@ def test_a_stray_part_file_that_is_gone_and_never_tracked_does_not_fail_the_comm
     make_pdf(course / "a.pdf", pages=4, text="Changed")
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings(),
         selections={"Biology/a.pdf": [PageRange(1, 4)]},
     )
@@ -2759,7 +2770,7 @@ def test_a_dropped_part_file_that_git_tracks_is_committed_as_deleted(git_repo: P
     _git_out(git_repo, "commit", "-q", "-m", "an old part")
     make_pdf(course / "a.pdf", pages=4, text="Changed")
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
         selections={"Biology/a.pdf": [PageRange(1, 4)]},
     )
@@ -2833,7 +2844,7 @@ def test_a_patch_of_a_lecture_with_a_block_too_short_to_be_a_part_still_succeeds
     make_pdf(course / "a.pdf", pages=4, text="Changed")
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings(),
         selections={"Biology/a.pdf": [PageRange(4, 4)]},
     )
@@ -3074,12 +3085,12 @@ def test_a_kill_after_a_rebuild_commits_the_part_files_it_dropped_as_deleted(
             return super().run(request)
 
     with pytest.raises(_Killed):
-        run_update(git_repo, "m", KillOnB(OTHER_MD), EventEmitter(io.StringIO()), _settings())
+        run_update_unheld(git_repo, "m", KillOnB(OTHER_MD), EventEmitter(io.StringIO()), _settings())
     # a.pdf's rebuild dropped the old part from disk; git still holds it.
     assert not old_part.exists()
     assert any(line.startswith(" D") and "p20-25.md" in line for line in _status(git_repo))
 
-    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    res = run_update_unheld(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
 
     assert res.processed == 1 and res.commit is not None
     assert _status(git_repo) == []
@@ -3165,7 +3176,7 @@ def test_a_markerless_multi_run_lecture_is_regenerated_over_its_own_runs_never_t
     em, buf = _emitter()
     prov = PromptMarkedFake(GOOD_MD)
 
-    res = run_update(git_repo, "m", prov, em, _settings(), selections={"Biology/x.pdf": selection})
+    res = run_update_unheld(git_repo, "m", prov, em, _settings(), selections={"Biology/x.pdf": selection})
 
     assert res.processed == 1 and res.failed == 0
     assert _generate_actions(buf) == ["regenerate"]  # no create beside the lecture
@@ -3192,7 +3203,7 @@ def test_a_markerless_lecture_whose_entry_is_gone_is_matched_by_all_its_records(
     _git_out(git_repo, "commit", "-qam", "an older manifest")
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(),
         selections={"Biology/x.pdf": [PageRange(1, 3)]},
     )
@@ -3441,7 +3452,7 @@ def test_a_changed_file_under_the_name_of_a_source_left_behind_is_not_deleted(
             raise ProviderError("provider down")
 
     em, buf = _emitter()
-    res = run_update(git_repo, "m", Down(GOOD_MD), em, settings)
+    res = run_update_unheld(git_repo, "m", Down(GOOD_MD), em, settings)
 
     # It is new work, not the digested file: nothing deleted it, and its own digest failed.
     assert res.failed == 1
@@ -3603,7 +3614,7 @@ def test_a_patch_leaves_one_record_for_its_lecture_with_the_new_file_hash(
     for change in ("Second", "Third"):  # two patches on the same page
         make_pdf(course / "a.pdf", pages=10, text=change)
         em, buf = _emitter()
-        run_update(
+        run_update_unheld(
             git_repo, "m", PromptMarkedFake(OTHER_MD), em, _settings(),
             selections={"Biology/a.pdf": [PageRange(2, 2)]},
         )
@@ -3629,7 +3640,7 @@ def test_a_patch_of_one_run_of_a_two_run_lecture_leaves_one_record_per_run(
     assert _records_of(course) == [("Biology/a.pdf", 1, 3), ("Biology/a.pdf", 8, 10)]
 
     make_pdf(course / "a.pdf", pages=10, text="Changed")
-    run_update(
+    run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
         selections={"Biology/a.pdf": [PageRange(9, 9)]},
     )
@@ -3683,7 +3694,7 @@ def _a_part_the_job_dropped_while_its_commit_failed(git_repo: Path, make_pdf) ->
     _git_out(git_repo, "commit", "-q", "-m", "an old part")
     make_pdf(course / "a.pdf", pages=4, text="Changed")
     hook = _fail_every_commit(git_repo)
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
         selections={"Biology/a.pdf": [PageRange(1, 4)]},
     )
@@ -3701,7 +3712,7 @@ def test_a_deletion_a_failed_commit_left_staged_is_committed_by_the_next_job(
 
     em, buf = _emitter()
     provider = PromptMarkedFake(GOOD_MD)
-    res = run_update(git_repo, "m", provider, em, _settings())
+    res = run_update_unheld(git_repo, "m", provider, em, _settings())
 
     assert [e for e in parse_lines(buf.getvalue()) if e["type"] == "error"] == []
     assert res.commit is not None and provider.calls == []
@@ -3719,7 +3730,7 @@ def test_a_deletion_a_failed_commit_left_staged_does_not_stop_another_classs_new
     anatomy.mkdir()
     make_pdf(anatomy / "x.pdf", pages=2)
 
-    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    res = run_update_unheld(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
 
     assert res.processed == 1 and res.commit is not None
     _assert_class_is_whole_in_git(git_repo, "Anatomy")
@@ -3735,7 +3746,7 @@ def test_a_no_commit_job_names_a_staged_deletion_in_a_form_git_add_accepts(
     course, old = _a_part_the_job_dropped_while_its_commit_failed(git_repo, make_pdf)
 
     em, buf = _emitter()
-    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(), commit=False)
+    res = run_update_unheld(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings(), commit=False)
 
     (named,) = [e["paths"] for e in parse_lines(buf.getvalue()) if e["type"] == "commit_paths"]
     rel = old.relative_to(git_repo).as_posix()
@@ -4408,7 +4419,7 @@ def test_an_edit_and_an_append_give_a_patch_and_an_extend(git_repo: Path, make_p
     prov = PromptMarkedFake(OTHER_MD)
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, em, _settings(),
         selections={"Biology/mega.pdf": [PageRange(2, 3), PageRange(5, 7)]},
     )
@@ -4670,7 +4681,7 @@ def test_a_failed_build_after_a_regenerate_leaves_lecture_parts_and_manifest_byt
             return super().run(request)
 
     em, buf = _emitter()
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", FailTheBuild(OTHER_MD), em, _settings(),
         selections={"Biology/a.pdf": [PageRange(1, 3)]},
     )
@@ -4702,7 +4713,7 @@ def test_a_failed_extend_after_a_patch_leaves_lecture_parts_and_manifest_byte_id
             return super().run(request)
 
     em, buf = _emitter()
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", FailTheExtend(OTHER_MD), em, _settings(),
         selections={"Biology/a.pdf": [PageRange(2, 2), PageRange(7, 8)]},
     )
@@ -4736,7 +4747,7 @@ def test_a_plan_that_would_drop_every_part_fails_the_source_and_leaves_the_lectu
     monkeypatch.setattr("arbor_worker.pipeline.classify_digest_actions", lambda *a, **k: [drop_all])
 
     em, buf = _emitter()
-    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings())
+    res = run_update_unheld(git_repo, "m", PromptMarkedFake(GOOD_MD), em, _settings())
 
     assert res.processed == 0 and res.failed == 1
     assert "no page of it can be kept" in res.outcomes[0].message
@@ -4849,7 +4860,7 @@ def test_a_lecture_with_no_entry_is_seeded_before_its_first_patch_is_saved_so_a_
             return super().run(request)
 
     with pytest.raises(_Killed):
-        run_update(
+        run_update_unheld(
             git_repo, "m", KillOnB(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
             selections={"Biology/a.pdf": [PageRange(2, 2)], "Biology/b.pdf": [PageRange(1, 2)]},
         )
@@ -4860,7 +4871,7 @@ def test_a_lecture_with_no_entry_is_seeded_before_its_first_patch_is_saved_so_a_
     assert _part_files(course, digest_file) == ["p1-4.md"]
     assert any(digest_file in line for line in _status(git_repo))
 
-    res = run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    res = run_update_unheld(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
 
     assert res.failed == 0 and res.commit is not None
     assert _status(git_repo) == []
@@ -4920,7 +4931,7 @@ def test_a_patched_docx_is_prompted_with_its_own_block_text_only(git_repo: Path)
     prov = PromptMarkedFake(OTHER_MD)
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, em, _settings(), selections={"Biology/notes.docx": [PageRange(5, 5)]}
     )
 
@@ -4949,7 +4960,7 @@ def test_a_patched_text_deck_is_prompted_with_its_own_block_text_only(
     prov = PromptMarkedFake(OTHER_MD)
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, em, _settings(), selections={"Biology/deck.pptx": [PageRange(4, 4)]}
     )
 
@@ -5263,7 +5274,7 @@ def test_a_patch_and_an_extend_of_a_lecture_that_cannot_be_stored_are_one_regene
     prov = PromptMarkedFake(OTHER_MD)
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, em, _settings(),
         selections={"Biology/a.pdf": [PageRange(2, 2), PageRange(7, 8)]},
     )
@@ -5282,7 +5293,7 @@ def test_a_patch_of_a_lecture_that_cannot_be_stored_rewrites_it_where_it_is(
     prov = PromptMarkedFake(OTHER_MD)
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, em, _settings(), selections={"Biology/a.pdf": [PageRange(2, 2)]}
     )
 
@@ -5697,7 +5708,7 @@ def test_pages_no_lecture_holds_are_one_create_when_every_lecture_is_kept(git_re
     prov = PromptMarkedFake(OTHER_MD)
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, em, lib.settings, selections={lib.source_rel: [PageRange(1, 10)]}
     )
 
@@ -6059,7 +6070,7 @@ def test_a_regenerate_of_a_whole_block_of_a_lecture_that_cannot_be_stored_is_a_p
     prov = PromptMarkedFake(OTHER_MD)
     em, buf = _emitter()
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", prov, em, _settings(), selections={"Biology/a.pdf": [PageRange(1, 4)]}
     )
 
@@ -6187,7 +6198,7 @@ def test_removing_a_gone_lecture_leaves_its_pages_no_digested_pages_for_a_later_
     lib.edit(6)
     lib.commit("the first digest is deleted and page 6 edited")
 
-    res = run_update(
+    res = run_update_unheld(
         git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), lib.settings
     )
 
@@ -6484,11 +6495,11 @@ def test_a_kill_after_the_one_lecture_with_a_page_left_was_cut_is_repaired_with_
     with monkeypatch.context() as patch:
         patch.setattr(StagedParts, "commit", killed_after_the_commit)
         with pytest.raises(_Killed):
-            run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), lib.settings)
+            run_update_unheld(git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), lib.settings)
     second_before = _tree_bytes(lib.course / "digests" / "parts" / Path(second).stem)
 
     em, buf = _emitter()
-    res = run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
+    res = run_update_unheld(git_repo, "m", PromptMarkedFake(OTHER_MD), em, lib.settings)
 
     assert (res.processed, res.failed) == (1, 0)
     assert _generate_actions(buf) == []  # no action: the repair is the job

@@ -681,16 +681,20 @@ def test_a_source_that_was_never_digested_has_no_content_status(git_repo: Path):
     assert p.content_status is None and p.shifted is False
 
 
-def test_a_source_with_no_stored_fingerprints_has_no_content_status(git_repo: Path, make_pdf):
+def test_a_source_with_a_record_and_no_stored_fingerprints_is_different_when_its_file_changed(
+    git_repo: Path, make_pdf
+):
+    # C125: a manifest from before fingerprints names the source in a record only. Nothing can be
+    # compared page by page, so a file with another hash is `different`, as the import check says.
     course = git_repo / "Biology"
     course.mkdir()
     pdf = make_pdf(course / "mega.pdf", pages=2)
-    _record_for(course, "Biology/mega.pdf", hash_file(pdf), 2)  # a manifest from before fingerprints
+    _record_for(course, "Biology/mega.pdf", hash_file(pdf), 2)
     make_pdf(course / "mega.pdf", pages=5)
 
     [p] = build_plan(git_repo, _fast_settings()).pending
 
-    assert p.content_status is None
+    assert p.content_status == "different"
 
 
 def test_a_rebuild_flag_makes_a_current_source_pending_with_the_whole_file(git_repo: Path):
@@ -1494,3 +1498,652 @@ def test_a_change_made_after_a_commit_took_a_moves_paths_is_not_owed_by_its_ling
     (course / "Moved.pdf").unlink()  # the user's own change, later
 
     assert _owed(git_repo, with_sources=True) == []
+
+
+# --- P14: a job never digests a different file the user hasn't chosen to rebuild (D8, Q185, Q188, Q190) ---
+
+import io  # noqa: E402
+
+from multi_lecture_fixture import BODY  # noqa: E402
+from prompt_marked_fake import PromptMarkedFake  # noqa: E402
+
+from arbor_worker.events import EventEmitter, parse_lines  # noqa: E402
+from arbor_worker.page_markers import parse_page_markers  # noqa: E402
+from arbor_worker import pipeline  # noqa: E402
+from arbor_worker.pipeline import run_update  # noqa: E402
+from arbor_worker.source_flags import read_flags  # noqa: E402
+
+NOTHING_HAPPENED = ["run_started", "nothing_to_process", "run_done"]
+
+
+def _job(root: Path, settings: WorkerSettings, provider=None, **kwargs):
+    """One job with a fake provider: (result, provider, the types of the events it emitted)."""
+    result, provider, events = _job_events(root, settings, provider, **kwargs)
+    return result, provider, [e["type"] for e in events]
+
+
+def _job_events(root: Path, settings: WorkerSettings, provider=None, **kwargs):
+    """One job with a fake provider: (result, provider, every event it emitted)."""
+    provider = provider or PromptMarkedFake(BODY)
+    out = io.StringIO()
+    result = run_update(root, "m", provider, EventEmitter(out), settings, **kwargs)
+    return result, provider, parse_lines(out.getvalue())
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    """Every file of the library but git's own and the cache: what a job that did nothing leaves."""
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and ".git" not in p.relative_to(root).parts and "_arbor_cache" not in p.parts
+    }
+
+
+def _blocks_of(path: Path) -> list[tuple[int, int]]:
+    return [(s.page_range.start, s.page_range.end) for s in parse_page_markers(path.read_text()).spans]
+
+
+def _a_different_file_in_place(git_repo: Path, *, lectures=((1, 6),), pages: int = 8):
+    """A digested class whose source was then overwritten, outside Arbor, by an unrelated file."""
+    lib = build_multi_lecture_library(git_repo, list(lectures))
+    _pdf_of(lib.source, [f"Unrelated page {n}" for n in range(pages)])
+    lib.commit("the file was overwritten with an unrelated one")
+    [p] = build_plan(git_repo, lib.settings).pending
+    assert p.content_status == "different" and not p.rebuild
+    return lib
+
+
+def _still_pending_as_different(lib) -> None:
+    [p] = build_plan(lib.root, lib.settings).pending
+    assert (p.path, p.content_status, p.rebuild) == (lib.source_rel, "different", False)
+
+
+def test_a_job_with_no_selection_leaves_a_different_source_pending_and_ends_done(git_repo: Path):
+    # The folder watch plans with no selections (Q176, Q179): nothing is asked, nothing is digested.
+    lib = _a_different_file_in_place(git_repo)
+    before = _tree(git_repo)
+
+    result, provider, types = _job(git_repo, lib.settings)
+
+    assert (result.processed, result.failed) == (0, 0) and provider.calls == []
+    assert types == NOTHING_HAPPENED  # no source event, no error, no warning (Q190)
+    assert _tree(git_repo) == before
+    _still_pending_as_different(lib)
+
+
+@pytest.mark.parametrize(
+    "ranges",
+    [[PageRange(1, 3)], None, [PageRange(1, 99)]],
+    ids=["some-pages", "the-whole-file", "pages-past-the-end"],
+)
+def test_a_job_whose_selection_names_a_different_source_leaves_it_pending_with_no_event_or_error(
+    git_repo: Path, ranges
+):
+    # A review's Confirm sends one selection per pending item (Q185); even a range the file
+    # doesn't have is not an error, since the item is never looked at.
+    lib = _a_different_file_in_place(git_repo)
+    before = _tree(git_repo)
+
+    result, provider, types = _job(
+        git_repo, lib.settings, selections={lib.source_rel: ranges}, courses=["Biology"]
+    )
+
+    assert (result.processed, result.failed) == (0, 0) and provider.calls == []
+    assert types == NOTHING_HAPPENED
+    assert _tree(git_repo) == before
+    _still_pending_as_different(lib)
+
+
+@pytest.mark.parametrize(
+    ("named", "digested"),
+    [("no-one", 1), ("both", 1), ("only-the-different-one", 0)],
+)
+def test_a_job_ends_done_on_the_items_that_are_not_held_back(git_repo: Path, make_pdf, named, digested):
+    lib = _a_different_file_in_place(git_repo)
+    make_pdf(lib.course / "b.pdf", pages=2)  # a new source in the same class
+    lib.commit("a new source")
+    selections = {
+        "no-one": {},
+        "both": {lib.source_rel: None, "Biology/b.pdf": None},
+        # The user asked for the held file alone: nothing else is picked up in its place.
+        "only-the-different-one": {lib.source_rel: None},
+    }[named]
+    old_digest = (lib.course / lib.digest_files[0]).read_bytes()
+
+    result, _, types = _job(git_repo, lib.settings, selections=selections)
+
+    assert (result.processed, result.failed) == (digested, 0)
+    assert "source_failed" not in types and "error" not in types
+    assert (lib.course / lib.digest_files[0]).read_bytes() == old_digest
+    # The held-back file stays pending; the new one is, only if the job didn't take it.
+    still_pending = sorted(p.path for p in build_plan(git_repo, lib.settings).pending)
+    assert still_pending == sorted([lib.source_rel] + ([] if digested else ["Biology/b.pdf"]))
+
+
+@pytest.mark.parametrize("selected", [False, True], ids=["no-selection", "selection-names-it"])
+def test_a_job_digests_a_different_source_flagged_rebuild(git_repo: Path, selected):
+    lib = _a_different_file_in_place(git_repo)
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    selections = {lib.source_rel: None} if selected else None
+
+    result, provider, types = _job(git_repo, lib.settings, selections=selections)
+
+    assert (result.processed, result.failed) == (1, 0) and len(provider.calls) == 1
+    assert _blocks_of(lib.course / lib.digest_files[0]) == [(1, 8)]  # the new file's pages
+    assert build_plan(git_repo, lib.settings).pending == []
+
+
+def test_a_job_digests_a_different_source_when_it_is_not_to_hold_it_back(git_repo: Path):
+    # An SSH worker has no way to set a rebuild flag, so nothing is held back there (Q188).
+    lib = _a_different_file_in_place(git_repo)
+
+    result, _, _ = _job(git_repo, lib.settings, hold_back_different=False)
+
+    assert (result.processed, result.failed) == (1, 0)
+    assert build_plan(git_repo, lib.settings).pending == []
+
+
+def test_a_job_digests_a_pure_cut_that_keeps_at_least_half_the_old_pages(git_repo: Path):
+    # Q195, Q200: lectures on 1-5 and 6-8 cut to 5 pages read `contains_old`, so the job takes
+    # them as an update: the second lecture has no page left and stays as it was (Q97).
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8)])
+    lib.cut(5)
+    lib.commit("the file was cut")
+    [p] = build_plan(git_repo, lib.settings).pending
+    assert p.content_status == "contains_old"
+    second = (lib.course / lib.digest_files[1]).read_bytes()
+
+    result, _, types = _job(git_repo, lib.settings)
+
+    assert (result.processed, result.failed) == (1, 0) and "source_done" in types
+    assert (lib.course / lib.digest_files[1]).read_bytes() == second
+    assert build_plan(git_repo, lib.settings).pending == []
+
+
+def test_a_job_leaves_out_a_one_page_stub_of_a_thirty_page_file(git_repo: Path):
+    # Q200: page 1 is a page the lecture holds, but a stub is under half its length.
+    lib = build_multi_lecture_library(git_repo, [(1, 30)])
+    lib.cut(1)
+    lib.commit("the file was cut to one page")
+    before = _tree(git_repo)
+
+    result, provider, types = _job(git_repo, lib.settings)
+
+    assert (result.processed, result.failed) == (0, 0) and provider.calls == []
+    assert types == NOTHING_HAPPENED
+    assert _tree(git_repo) == before
+    _still_pending_as_different(lib)
+
+
+def test_a_job_leaves_out_a_one_lecture_source_with_no_digested_page_left(git_repo: Path):
+    # Q198: a lecture digested on pages 6-10 of a file cut to its first five. The file is long
+    # enough, but nothing the lecture holds is left in it: `different`, so it waits for the user.
+    lib = build_multi_lecture_library(git_repo, [(6, 10)])
+    lib.cut(5)
+    lib.commit("the file was cut to pages the lecture doesn't hold")
+    before = _tree(git_repo)
+
+    result, provider, types = _job(git_repo, lib.settings)
+
+    assert (result.processed, result.failed) == (0, 0) and provider.calls == []
+    assert types == NOTHING_HAPPENED
+    assert _tree(git_repo) == before
+    _still_pending_as_different(lib)
+
+
+# --- P14 council round 1: C125 (a manifest from before fingerprints), C126 (a file overwritten mid-job) ---
+
+import json  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+from arbor_worker.planning import held_back_paths  # noqa: E402
+
+
+def _a_legacy_library(git_repo: Path):
+    """A digested class as an app before v0.0.2 left it: records and a digest, `version: 1`, no `sources`."""
+    lib = build_multi_lecture_library(git_repo, [(1, 6)], pages=6)
+    path = lib.course / CourseManifest.FILENAME
+    data = json.loads(path.read_text())
+    data.pop("sources")
+    data["version"] = 1
+    path.write_text(json.dumps(data, indent=2))
+    lib.commit("a manifest from before page fingerprints")
+    assert lib.manifest().get_source(lib.source_rel) is None  # the record is all it knows of the file
+    return lib
+
+
+def test_a_job_leaves_a_legacy_lecture_overwritten_in_place_pending(git_repo: Path):
+    # C125: with no page fingerprints to compare, an unrelated file copied over the source is
+    # `different` (the import check says so too), so a local job leaves it for the user's choice.
+    lib = _a_legacy_library(git_repo)
+    _pdf_of(lib.source, [f"Unrelated page {n}" for n in range(6)])
+    lib.commit("overwritten in place")
+    [p] = build_plan(git_repo, lib.settings).pending
+    assert (p.content_status, p.previously_digested, p.rebuild) == ("different", True, False)
+    before = _tree(git_repo)
+
+    result, provider, types = _job(git_repo, lib.settings)
+
+    assert (result.processed, result.failed) == (0, 0) and provider.calls == []
+    assert types == NOTHING_HAPPENED
+    assert _tree(git_repo) == before  # the lecture's digest is as it was
+    _still_pending_as_different(lib)
+
+
+@pytest.mark.parametrize("change", ["unrelated", "appended", "one-page-edited"])
+def test_the_plan_reads_a_legacy_source_as_the_import_check_does(git_repo: Path, tmp_path: Path, change):
+    # C125: both answer from the latest record's hash and page count (C35), so whatever the change,
+    # a file with another hash is `different`; no change reads `contains_old` for such a source.
+    lib = _a_legacy_library(git_repo)
+    changed = tmp_path / "elsewhere" / lib.source_name
+    changed.parent.mkdir()
+    if change == "unrelated":
+        _pdf_of(changed, [f"Unrelated page {n}" for n in range(6)])
+    elif change == "appended":
+        write_pdf(changed, 8)
+    else:
+        write_pdf(changed, 6, edited=[2])
+    [row] = classify_import(git_repo, "Biology", [str(changed)], settings=lib.settings)
+
+    shutil.copy(changed, lib.source)
+    lib.commit("the same change, in place")
+    [p] = build_plan(git_repo, lib.settings).pending
+
+    assert row["status"] == p.content_status == "different"
+    assert held_back_paths(build_plan(git_repo, lib.settings)) == {lib.source_rel}
+
+
+def test_an_unchanged_legacy_source_is_current_and_reads_same_when_it_is_listed(git_repo: Path):
+    # C125: only a file with the record's own hash is `same`. Unchanged, the source isn't pending;
+    # a rebuild flag lists it anyway, and it is not held back.
+    lib = _a_legacy_library(git_repo)
+    plan = build_plan(git_repo, lib.settings)
+    assert plan.pending == [] and plan.current == [lib.source_rel]
+
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    plan = build_plan(git_repo, lib.settings)
+    [p] = plan.pending
+
+    assert (p.content_status, p.rebuild) == ("same", True)
+    assert held_back_paths(plan) == frozenset()
+    result, _, _ = _job(git_repo, lib.settings)
+    assert (result.processed, result.failed) == (1, 0)
+
+
+class _OverwriteOnFirstCall(PromptMarkedFake):
+    """While the job digests its first source, the user copies an unrelated file over `target`."""
+
+    def __init__(self, body: str, target: Path, pages: int):
+        super().__init__(body)
+        self.target, self.pages, self.overwritten = target, pages, False
+
+    def run(self, request):
+        if not self.overwritten:
+            self.overwritten = True
+            _pdf_of(self.target, [f"Unrelated page {n}" for n in range(self.pages)])
+        return super().run(request)
+
+
+def _an_edit_and_a_new_source(git_repo: Path, make_pdf):
+    """`b.pdf` is new and sorts first; `z.pdf` has an edited page 2 (`contains_old`, a patch)."""
+    lib = build_multi_lecture_library(git_repo, [(1, 10)], source="z.pdf")
+    lib.edit(2)
+    make_pdf(lib.course / "b.pdf", pages=2)
+    lib.commit("an edit and a new source")
+    by_path = {p.path: p for p in build_plan(git_repo, lib.settings).pending}
+    assert by_path["Biology/z.pdf"].content_status == "contains_old"
+    assert by_path["Biology/b.pdf"].content_status is None
+    return lib
+
+
+def _committed_paths(root: Path) -> list[str]:
+    shown = subprocess.run(
+        ["git", "-C", str(root), "show", "--name-only", "--format=", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return shown.stdout.split()
+
+
+def test_a_source_overwritten_before_its_turn_is_left_pending_and_untouched(git_repo: Path, make_pdf):
+    # C126: z.pdf was a patch of page 2 when the job planned it; an unrelated file lands on it
+    # while b.pdf is digested. The hold-back was decided from the plan, so it is the job that
+    # sees the file is no longer the one it classified: it leaves it alone, with no event.
+    lib = _an_edit_and_a_new_source(git_repo, make_pdf)
+    old_digest = (lib.course / lib.digest_files[0]).read_bytes()
+    provider = _OverwriteOnFirstCall(BODY, lib.source, pages=10)
+
+    result, _, events = _job_events(git_repo, lib.settings, provider)
+
+    assert provider.overwritten
+    assert (result.processed, result.failed, result.skipped) == (1, 0, 1)
+    assert events[-1]["type"] == "run_done" and events[-1]["processed"] == 1
+    assert not [e for e in events if e["type"] in ("source_failed", "error", "warning")]
+    assert _sources_announced(events) == ["Biology/b.pdf", "Biology/b.pdf"]
+    assert (lib.course / lib.digest_files[0]).read_bytes() == old_digest
+    committed = _committed_paths(git_repo)
+    assert "Biology/z.pdf" not in committed and any(f.startswith("Biology/digests/") for f in committed)
+    [p] = build_plan(git_repo, lib.settings).pending
+    assert (p.path, p.content_status, p.rebuild) == (lib.source_rel, "different", False)
+
+
+def _sources_announced(events: list[dict]) -> list[str]:
+    return [e["source"] for e in events if e["type"] in ("source_started", "source_done")]
+
+
+class _GrowOnFirstCall(PromptMarkedFake):
+    """While the job digests its first source, the user replaces `target` with a longer file whose
+    first pages are the same pages (what a later upload of the same lecture looks like)."""
+
+    def __init__(self, body: str, target: Path, pages: int):
+        super().__init__(body)
+        self.target, self.pages, self.grown = target, pages, False
+
+    def run(self, request):
+        if not self.grown:
+            self.grown = True
+            write_pdf(self.target, self.pages)
+        return super().run(request)
+
+
+class _OverwriteOnSecondCall(PromptMarkedFake):
+    """While the job digests its second call, the user copies an unrelated file over `target`."""
+
+    def __init__(self, body: str, target: Path, pages: int):
+        super().__init__(body)
+        self.target, self.pages, self.overwritten = target, pages, False
+
+    def run(self, request):
+        if self.calls and not self.overwritten:
+            self.overwritten = True
+            _pdf_of(self.target, [f"Unrelated page {n}" for n in range(self.pages)])
+        return super().run(request)
+
+
+def test_a_rebuild_source_replaced_after_the_plan_is_left_pending_with_its_flag_kept(
+    git_repo: Path, make_pdf
+):
+    # C133: a `rebuild` flag chooses to rebuild the file the plan saw, not whatever lands on its
+    # path next. z.pdf (10 pages, one lecture) is replaced by a 20-page file while b.pdf is
+    # digested: the plan's ranges and page count are the old file's, so the job leaves it alone,
+    # with the flag kept, and the next plan offers all 20 pages.
+    lib = build_multi_lecture_library(git_repo, [(1, 10)], source="z.pdf")
+    make_pdf(lib.course / "b.pdf", pages=2)
+    lib.commit("a new source")
+    set_flag(git_repo, lib.source_rel, "rebuild")
+    old_digest = (lib.course / lib.digest_files[0]).read_bytes()
+    stored = lib.manifest().get_source(lib.source_rel)
+    provider = _GrowOnFirstCall(BODY, lib.source, pages=20)
+
+    result, _, events = _job_events(git_repo, lib.settings, provider)
+
+    assert provider.grown
+    assert (result.processed, result.failed, result.skipped) == (1, 0, 1)
+    assert not [e for e in events if e["type"] in ("source_failed", "error", "warning")]
+    assert _sources_announced(events) == ["Biology/b.pdf", "Biology/b.pdf"]  # z.pdf: no event at all
+    assert (lib.course / lib.digest_files[0]).read_bytes() == old_digest
+    assert lib.manifest().get_source(lib.source_rel) == stored
+    assert "Biology/z.pdf" not in _committed_paths(git_repo)
+    assert read_flags(git_repo, lib.source_rel).rebuild
+    plan = build_plan(git_repo, lib.settings)
+    by_path = {p.path: p for p in plan.pending}
+    assert lib.source_rel not in plan.current
+    assert (by_path[lib.source_rel].page_count, by_path[lib.source_rel].rebuild) == (20, True)
+    assert by_path[lib.source_rel].suggested_ranges == [PageRange(1, 20)]
+
+
+def test_a_job_that_holds_nothing_back_still_leaves_a_source_replaced_after_the_plan(
+    git_repo: Path, make_pdf
+):
+    # C133: the changed-since-planned check is about the plan being stale, not about the hold-back,
+    # so an SSH job (`hold_back_different=False`, Q188) leaves such a source too.
+    lib = _an_edit_and_a_new_source(git_repo, make_pdf)
+    old_digest = (lib.course / lib.digest_files[0]).read_bytes()
+    provider = _OverwriteOnFirstCall(BODY, lib.source, pages=10)
+
+    result, _, events = _job_events(git_repo, lib.settings, provider, hold_back_different=False)
+
+    assert provider.overwritten
+    assert (result.processed, result.failed, result.skipped) == (1, 0, 1)
+    assert not [e for e in events if e["type"] in ("source_failed", "error", "warning")]
+    assert _sources_announced(events) == ["Biology/b.pdf", "Biology/b.pdf"]  # z.pdf: no event at all
+    assert (lib.course / lib.digest_files[0]).read_bytes() == old_digest
+    assert "Biology/z.pdf" not in _committed_paths(git_repo)
+    [p] = build_plan(git_repo, lib.settings).pending
+    assert (p.path, p.content_status) == (lib.source_rel, "different")
+
+
+class _OverwriteOnSourceStarted(EventEmitter):
+    """The user copies an unrelated file over `target` the moment the job announces a source."""
+
+    def __init__(self, out, target: Path, pages: int):
+        super().__init__(out)
+        self.target, self.pages, self.overwritten = target, pages, False
+
+    def source_started(self, **fields):
+        if not self.overwritten:
+            self.overwritten = True
+            _pdf_of(self.target, [f"Unrelated page {n}" for n in range(self.pages)])
+        super().source_started(**fields)
+
+
+def _a_patch_of_page_two(git_repo: Path):
+    lib = build_multi_lecture_library(git_repo, [(1, 10)], source="z.pdf")
+    lib.edit(2)
+    lib.commit("an edit")
+    [p] = build_plan(git_repo, lib.settings).pending
+    assert p.content_status == "contains_old"
+    return lib
+
+
+def _left_as_it_was(git_repo: Path, lib, old_digest: bytes, head: str, stored) -> None:
+    assert (lib.course / lib.digest_files[0]).read_bytes() == old_digest
+    assert lib.manifest().get_source(lib.source_rel) == stored
+    assert _git(git_repo, "rev-parse", "HEAD").strip() == head
+    [p] = build_plan(git_repo, lib.settings).pending
+    assert (p.path, p.content_status, p.rebuild) == (lib.source_rel, "different", False)
+
+
+def test_a_source_overwritten_as_the_job_starts_on_it_is_left_pending_and_untouched(git_repo: Path):
+    # C135: the file is hashed once more as its digest starts, and that hash has to be the
+    # planned one: an overwrite between the turn's check and that hash is not digested either.
+    lib = _a_patch_of_page_two(git_repo)
+    old_digest = (lib.course / lib.digest_files[0]).read_bytes()
+    stored = lib.manifest().get_source(lib.source_rel)
+    head = _git(git_repo, "rev-parse", "HEAD").strip()
+    out = io.StringIO()
+    emitter = _OverwriteOnSourceStarted(out, lib.source, pages=10)
+
+    result = run_update(git_repo, "m", PromptMarkedFake(BODY), emitter, lib.settings)
+
+    assert emitter.overwritten
+    assert (result.processed, result.failed, result.skipped) == (0, 0, 1)
+    assert not [e for e in parse_lines(out.getvalue()) if e["type"] in ("source_failed", "error")]
+    _left_as_it_was(git_repo, lib, old_digest, head, stored)
+
+
+def test_a_source_overwritten_while_its_pages_are_prepared_is_left_pending_and_untouched(
+    git_repo: Path, monkeypatch
+):
+    # C135: the file is overwritten after the turn's check passed, while its pages are rendered:
+    # the pages digested would be another file's, so none are written or committed.
+    lib = _a_patch_of_page_two(git_repo)
+    old_digest = (lib.course / lib.digest_files[0]).read_bytes()
+    stored = lib.manifest().get_source(lib.source_rel)
+    head = _git(git_repo, "rev-parse", "HEAD").strip()
+    real = pipeline.prepare_source
+
+    def overwrite_then_prepare(abs_source, *args, **kwargs):
+        _pdf_of(Path(abs_source), [f"Unrelated page {n}" for n in range(10)])
+        return real(abs_source, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "prepare_source", overwrite_then_prepare)
+    provider = PromptMarkedFake(BODY)
+
+    result, _, events = _job_events(git_repo, lib.settings, provider)
+
+    assert (result.processed, result.failed, result.skipped) == (0, 0, 1)
+    assert provider.calls == []  # not a page was sent to the model
+    assert not [e for e in events if e["type"] in ("source_failed", "error")]
+    _left_as_it_was(git_repo, lib, old_digest, head, stored)
+
+
+def test_a_source_overwritten_during_its_own_digest_is_undone_and_left_pending(git_repo: Path):
+    # C135: replaced while the model works, so the lecture was built from the old pages but the
+    # file on disk is another one: the manifest must not store the planned hash with the new
+    # file's fingerprints (the next plan would read it as current, or `same`). The source is
+    # undone, as a failed one is, and stays pending.
+    lib = _a_patch_of_page_two(git_repo)
+    old_digest = (lib.course / lib.digest_files[0]).read_bytes()
+    stored = lib.manifest().get_source(lib.source_rel)
+    head = _git(git_repo, "rev-parse", "HEAD").strip()
+    provider = _OverwriteOnFirstCall(BODY, lib.source, pages=10)
+
+    result, _, events = _job_events(git_repo, lib.settings, provider)
+
+    assert provider.overwritten
+    assert (result.processed, result.failed, result.skipped) == (0, 0, 1)
+    assert not [e for e in events if e["type"] in ("source_failed", "error")]
+    _left_as_it_was(git_repo, lib, old_digest, head, stored)
+    assert (lib.source_rel not in build_plan(git_repo, lib.settings).current)
+
+
+@pytest.mark.parametrize("delete_after_digest", [False, True])
+def test_a_digested_source_overwritten_before_the_class_is_committed_is_neither_committed_nor_deleted(
+    git_repo: Path, make_pdf, delete_after_digest
+):
+    # C135: the window after a source's last check is the rest of its class: z.pdf is digested
+    # first, and its file is replaced while b.pdf (sorted after it) is. The commit and the
+    # "delete after digest" step name the file the job digested, so a file with another hash is
+    # left exactly as the user left it, with no deletion and no commit of its bytes.
+    lib = build_multi_lecture_library(git_repo, [(1, 10)], source="a.pdf")
+    lib.edit(2)
+    make_pdf(lib.course / "z.pdf", pages=2)
+    lib.commit("an edit and a new source")
+    settings = dataclasses.replace(lib.settings, delete_sources_after_digest=delete_after_digest)
+    provider = _OverwriteOnSecondCall(BODY, lib.source, pages=10)
+
+    result, _, _ = _job_events(git_repo, settings, provider)
+
+    assert provider.overwritten
+    assert result.processed == 2
+    assert lib.source.is_file()  # never deleted: it is not the file that was digested
+    assert "Biology/a.pdf" not in _committed_paths(git_repo)
+    assert _git(git_repo, "status", "--porcelain", "--", "Biology/a.pdf").startswith(" M")
+
+
+# --- C142 / C143 / C144: a source replaced later in the job, or while it is prepared ---
+
+
+def test_settled_cut_source_overwritten_while_a_later_source_digests_stays_uncommitted(
+    git_repo: Path, make_pdf
+):
+    # a.pdf, cut to its first lecture, settles with no model call; z.pdf (after it) needs the
+    # model, and while it is digested the user copies another file over a.pdf (C142).
+    lib = build_multi_lecture_library(git_repo, [(1, 5), (6, 8)], source="a.pdf")
+    lib.cut(5)
+    make_pdf(lib.course / "z.pdf", pages=2)
+    provider = _OverwriteOnFirstCall(BODY, lib.source, pages=5)
+
+    result, _, _ = _job_events(git_repo, lib.settings, provider)
+
+    assert provider.overwritten
+    assert result.processed == 2
+    assert "Biology/a.pdf" not in _committed_paths(git_repo)
+    assert _git(git_repo, "status", "--porcelain", "--", "Biology/a.pdf").startswith(" M")
+
+
+class _OverwriteWhenClassStarts(EventEmitter):
+    """The user copies another file over `target` once the job starts class `when`."""
+
+    def __init__(self, out, target: Path, when: str):
+        super().__init__(out)
+        self.target, self.when, self.overwritten = target, when, False
+
+    def course_started(self, **fields):
+        super().course_started(**fields)
+        if fields.get("course_dir") == self.when and not self.overwritten:
+            self.overwritten = True
+            _pdf_of(self.target, [f"Unrelated page {n}" for n in range(3)])
+
+
+@pytest.mark.parametrize("delete_after_digest", [False, True])
+@pytest.mark.parametrize("commit", [True, False])
+def test_source_overwritten_while_a_later_class_runs_stays_uncommitted(
+    git_repo: Path, make_pdf, delete_after_digest, commit
+):
+    # Bio/a.pdf is digested (and, with the setting, deleted) when its class ends; the user puts
+    # another file there while Chem runs. The commit, and the paths an SSH run hands to Rust,
+    # leave it out (C143).
+    settings = dataclasses.replace(
+        _fast_settings(), delete_sources_after_digest=delete_after_digest
+    )
+    (git_repo / "Bio").mkdir()
+    (git_repo / "Chem").mkdir()
+    make_pdf(git_repo / "Bio" / "a.pdf", pages=2)
+    make_pdf(git_repo / "Chem" / "b.pdf", pages=2)
+    _git(git_repo, "add", "-A")
+    _git(git_repo, "commit", "-q", "-m", "uploads")
+    head_before = _git(git_repo, "rev-parse", "HEAD").strip()
+    out = io.StringIO()
+    emitter = _OverwriteWhenClassStarts(out, git_repo / "Bio" / "a.pdf", "Chem")
+
+    result = run_update(
+        git_repo, "m", PromptMarkedFake(BODY), emitter, settings, commit=commit
+    )
+
+    assert emitter.overwritten
+    assert result.processed == 2
+    if commit:
+        assert _git(git_repo, "rev-parse", "HEAD").strip() != head_before
+        assert "Bio/a.pdf" not in _committed_paths(git_repo)
+    else:
+        handed = [e for e in parse_lines(out.getvalue()) if e["type"] == "commit_paths"]
+        assert len(handed) == 1
+        assert "Bio/a.pdf" not in handed[0]["paths"]
+        assert any(p.startswith("Chem/") for p in handed[0]["paths"])
+    assert _git(git_repo, "status", "--porcelain", "--", "Bio/a.pdf").startswith(" M")
+
+
+def test_a_change_during_prepare_leaves_nothing_cached_under_the_planned_hash(
+    git_repo: Path, make_pdf, monkeypatch
+):
+    # The same PDF is new in two classes, sharing one cache dir. Bio's copy is replaced while it
+    # is prepared: the pages rendered then are the other file's and must not stay cached under
+    # the planned hash, or Chem's copy would be digested from them (C144).
+    from arbor_worker import prepare as prepare_mod
+    from arbor_worker.prepare.pdf import render_pdf_to_images
+
+    (git_repo / "Bio").mkdir()
+    (git_repo / "Chem").mkdir()
+    make_pdf(git_repo / "Bio" / "x.pdf", pages=4)
+    (git_repo / "Chem" / "x.pdf").write_bytes((git_repo / "Bio" / "x.pdf").read_bytes())
+    planned = hash_file(git_repo / "Chem" / "x.pdf")
+    settings = _fast_settings()
+    real_locked = prepare_mod._prepare_source_locked
+    state = {"done": False}
+
+    def overwrite_then_prepare(source, *args, **kwargs):
+        if not state["done"] and Path(source).parts[-2] == "Bio":
+            state["done"] = True
+            _pdf_of(Path(source), [f"UNRELATED {n}" for n in range(4)])
+        return real_locked(source, *args, **kwargs)
+
+    monkeypatch.setattr(prepare_mod, "_prepare_source_locked", overwrite_then_prepare)
+
+    result, _, events = _job_events(git_repo, settings, PromptMarkedFake(BODY))
+
+    assert state["done"]
+    assert result.processed == 1 and result.skipped == 1 and result.failed == 0
+    cached = sorted((git_repo / settings.cache_dir_name / planned).glob("page-*.png"))
+    real_dir = git_repo.parent / "real"
+    real_dir.mkdir()
+    real_pages = render_pdf_to_images(
+        git_repo / "Chem" / "x.pdf", real_dir, dpi=settings.pdf_render_dpi
+    )
+    assert cached and len(cached) == len(real_pages)
+    assert all(a.read_bytes() == b.read_bytes() for a, b in zip(cached, real_pages))
+    # Bio's copy is left pending, as the user's new file.
+    assert "Bio/x.pdf" in [p.path for p in build_plan(git_repo, settings).pending]

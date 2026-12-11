@@ -11,6 +11,7 @@ from arbor_worker import source_flags
 from arbor_worker.course_manifest import CourseManifest, DigestRecord, SourceFingerprintState
 from arbor_worker.hashing import hash_file
 from arbor_worker.lecture_rename import (
+    AutoNameIncomplete,
     LectureRenameError,
     apply_auto_names,
     normalize_title,
@@ -658,6 +659,64 @@ def test_apply_auto_names_waits_for_a_source_that_has_no_lecture_yet(git_repo: P
 
     assert source_flags.read_flags(git_repo, "Bio/notes-2.pdf").auto_name is True
     assert _tree(git_repo) == before
+
+
+def test_apply_auto_names_leaves_a_held_back_source_as_the_user_left_it(git_repo: Path, git, make_pdf):
+    # C134: a flagged source whose file the user overwrote with an unrelated one (uncommitted) is
+    # held back by every job (`different`, no `rebuild`). Naming it after its old lecture's title
+    # would commit the user's file as Arbor's `lecture: name ... after its title` and clear the
+    # flag: no move, no commit, the flag kept, and neither a move nor a failure is reported.
+    _lecture_library(git_repo, git, make_pdf, title="Cell Respiration")
+    source_flags.set_flag(git_repo, "Bio/lec.pdf", "auto_name")
+    make_pdf(git_repo / "Bio" / "lec.pdf", pages=2, text="Unrelated")
+    [pending] = build_plan(git_repo, _settings()).pending
+    assert (pending.content_status, pending.rebuild) == ("different", False)
+    head, before = _head(git_repo, git), _tree(git_repo)
+
+    assert apply_auto_names(git_repo) == []
+
+    assert _head(git_repo, git) == head
+    assert _status(git_repo, git) == [" M Bio/lec.pdf"]
+    assert _tree(git_repo) == before
+    assert source_flags.read_flags(git_repo, "Bio/lec.pdf").auto_name is True
+
+
+def test_apply_auto_names_still_names_a_flagged_source_that_is_not_held_back(
+    git_repo: Path, git, make_pdf
+):
+    # C134: only the held-back source is skipped; its neighbour in the class, current and flagged,
+    # is named after its title and committed alone: the overwritten file stays uncommitted.
+    _two_flagged_sources(git_repo, git, make_pdf)
+    make_pdf(git_repo / "Bio" / "a.pdf", pages=2, text="Unrelated")
+    assert {p.path: p.content_status for p in build_plan(git_repo, _settings()).pending} == {
+        "Bio/a.pdf": "different"
+    }
+
+    moved = apply_auto_names(git_repo)
+
+    assert moved == [{"from": "Bio/b.pdf", "to": "Bio/Krebs Cycle.pdf"}]
+    assert _subject(git_repo, git) == "lecture: name Bio/Krebs Cycle.pdf after its title"
+    assert _status(git_repo, git) == [" M Bio/a.pdf"]
+    assert source_flags.read_all(git_repo) == {"Bio/a.pdf": source_flags.SourceFlags(auto_name=True)}
+
+
+def test_apply_auto_names_whose_source_cannot_be_checked_reports_it_and_names_the_rest(
+    git_repo: Path, git, make_pdf
+):
+    # C134: deciding whether a source is held back must not stop the pass: a source it cannot
+    # decide for (its file is no longer a readable PDF) is reported with its flag kept, the file
+    # not moved, and the other flagged sources are named as before.
+    _two_flagged_sources(git_repo, git, make_pdf)
+    (git_repo / "Bio" / "a.pdf").write_bytes(b"this is not a pdf")
+
+    with pytest.raises(AutoNameIncomplete) as incomplete:
+        apply_auto_names(git_repo)
+
+    assert incomplete.value.moved == [{"from": "Bio/b.pdf", "to": "Bio/Krebs Cycle.pdf"}]
+    assert [path for path, _line in incomplete.value.failures] == ["Bio/a.pdf"]
+    assert "Bio/a.pdf" in incomplete.value.failures[0][1]
+    assert source_flags.read_flags(git_repo, "Bio/a.pdf").auto_name is True
+    assert (git_repo / "Bio" / "a.pdf").read_bytes() == b"this is not a pdf"
 
 
 def test_apply_auto_names_whose_commit_fails_changes_nothing_and_keeps_the_flag(

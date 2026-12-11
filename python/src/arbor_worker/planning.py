@@ -6,15 +6,16 @@ import os
 import subprocess
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from arbor_worker.alignment import AlignmentResult, AlignmentStatus, PageRange, align_fingerprints
 from arbor_worker.course_manifest import CourseManifest, SourceFingerprintState
-from arbor_worker.courses import IGNORED_DIR_NAMES, discover_sources
+from arbor_worker.courses import IGNORED_DIR_NAMES, CourseSource, discover_sources
 from arbor_worker.digest_update import merge_ranges
 from arbor_worker.errors import PlanError
 from arbor_worker.gitstate import git_command
 from arbor_worker.hashing import hash_file
-from arbor_worker.import_check import MIN_LENGTH_RATIO, ContentCheck, check_content
+from arbor_worker.import_check import MIN_LENGTH_RATIO, ContentCheck, _check_stored, check_content
 from arbor_worker.page_fingerprints import (
     PageFingerprintResult,
     fingerprint_source,
@@ -23,7 +24,8 @@ from arbor_worker.page_fingerprints import (
 from arbor_worker.part_notes import PARTS_ROOT, PartError, part_file
 from arbor_worker.probe import count_pages
 from arbor_worker.settings import WorkerSettings
-from arbor_worker.source_flags import SourceFlags, pending_moves, read_all, still_owed
+from arbor_worker.source_flags import SourceFlags, pending_moves, read_all, read_flags, still_owed
+from arbor_worker.sources import classify
 
 
 @dataclass(frozen=True)
@@ -39,8 +41,9 @@ class PendingSource:
     # selection lies wholly inside them skips it (plan Q22). Not in plan_to_dict.
     digested_pages: frozenset[int] = frozenset()
     # How the file compares with what was digested (RFC I3, D8, D9): `same`, `contains_old` or
-    # `different`; None when there is nothing to compare (a new source, or a manifest from
-    # before page fingerprints).
+    # `different`; None only for a source no record names (a new source). A manifest from before
+    # page fingerprints has a record and nothing to compare page by page: such a source is `same`
+    # with the record's own hash and `different` otherwise, as the import check says (C125).
     content_status: str | None = None
     # The old pages are all there but an insert or delete moved them: the whole file is digested
     # again into the same lecture (D12).
@@ -52,6 +55,9 @@ class PendingSource:
     # The lectures this source has: its distinct digest files that are on disk, as `replace-lecture`
     # and the import check count them (I3, Q116, Q146, Q161). 0 for a source no lecture holds.
     lecture_count: int = 0
+    # The file's hash when the plan was taken: a job leaves the source alone when the file at its
+    # turn has another (C126). Not in plan_to_dict.
+    source_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,8 @@ class SelectedSource:
     shifted: bool = False
     rebuild: bool = False
     replace_pending: bool = False
+    # What `PendingSource.source_hash` was: the file the plan classified and chose ranges for.
+    source_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -130,49 +138,11 @@ def build_plan(
             manifests[course_rel] = manifest
 
         rel = str(src.path)
-        abs_path = root / src.path
-        source_hash = hash_file(abs_path)
-        source_flags = flags.get(rel, SourceFlags())
-        # A source flagged `rebuild` is listed whatever its hash says: its whole file is digested
-        # again (I1).
-        if manifest.is_current(rel, source_hash) and not source_flags.rebuild:
+        item = _pending_source(root, settings, src, manifest, flags.get(rel, SourceFlags()))
+        if item is None:
             current.append(rel)
-            continue
-
-        page_count = count_pages(abs_path, src.source_type)
-        previous = manifest.latest_for(rel)
-        assessed = _suggest_ranges(
-            manifest,
-            rel,
-            abs_path,
-            page_count,
-            previous,
-            settings,
-            source_hash,
-        )
-        ranges = assessed.ranges
-        digested_pages = _digested_pages(manifest, rel, source_hash, page_count)
-        if source_flags.rebuild and page_count >= 1:
-            ranges = [PageRange(1, page_count)]
-            digested_pages = frozenset()  # a queued job must not skip it as already digested
-
-        pending.append(
-            PendingSource(
-                path=rel,
-                course=course_rel,
-                source_type=src.source_type,
-                page_count=page_count,
-                suggested_ranges=ranges,
-                alignment_status=assessed.alignment,
-                previously_digested=previous is not None,
-                digested_pages=digested_pages,
-                content_status=assessed.content_status,
-                shifted=assessed.shifted,
-                rebuild=source_flags.rebuild,
-                replace_pending=source_flags.replace_pending,
-                lecture_count=len(_lectures_on_disk(manifest, rel)),
-            )
-        )
+        else:
+            pending.append(item)
 
     notebook_owed, commit_owed = _classes_owing_work(root, settings)
     return UpdatePlan(
@@ -180,6 +150,60 @@ def build_plan(
         synthesis_pending=notebook_owed,
         commit_owed=commit_owed,
         current=current,
+    )
+
+
+def _pending_source(
+    root: Path,
+    settings: WorkerSettings,
+    src: CourseSource,
+    manifest: CourseManifest,
+    source_flags: SourceFlags,
+) -> PendingSource | None:
+    """What an Update would do with one source: its plan item, or None when it is current.
+
+    The one place a source is classified, for `build_plan` and for `source_is_held_back`, so the
+    two never disagree about what a file is."""
+    rel = str(src.path)
+    abs_path = root / src.path
+    source_hash = hash_file(abs_path)
+    # A source flagged `rebuild` is listed whatever its hash says: its whole file is digested
+    # again (I1).
+    if manifest.is_current(rel, source_hash) and not source_flags.rebuild:
+        return None
+
+    page_count = count_pages(abs_path, src.source_type)
+    previous = manifest.latest_for(rel)
+    assessed = _suggest_ranges(
+        manifest,
+        rel,
+        abs_path,
+        page_count,
+        previous,
+        settings,
+        source_hash,
+    )
+    ranges = assessed.ranges
+    digested_pages = _digested_pages(manifest, rel, source_hash, page_count)
+    if source_flags.rebuild and page_count >= 1:
+        ranges = [PageRange(1, page_count)]
+        digested_pages = frozenset()  # a queued job must not skip it as already digested
+
+    return PendingSource(
+        path=rel,
+        course=str(src.course_dir),
+        source_type=src.source_type,
+        page_count=page_count,
+        suggested_ranges=ranges,
+        alignment_status=assessed.alignment,
+        previously_digested=previous is not None,
+        digested_pages=digested_pages,
+        content_status=assessed.content_status,
+        shifted=assessed.shifted,
+        rebuild=source_flags.rebuild,
+        replace_pending=source_flags.replace_pending,
+        lecture_count=len(_lectures_on_disk(manifest, rel)),
+        source_hash=source_hash,
     )
 
 
@@ -543,6 +567,50 @@ def drop_already_digested(
     return remaining, sorted(digested)
 
 
+def is_held_back(item: PendingSource) -> bool:
+    """Whether a job never digests this pending source on its own: a `different` file with no
+    `rebuild` flag. The one rule `held_back_paths` and `source_is_held_back` share."""
+    return item.content_status == "different" and not item.rebuild
+
+
+def held_back_paths(plan: UpdatePlan) -> frozenset[str]:
+    """The pending sources a job never digests on its own: a `different` file with no `rebuild` flag.
+
+    A file overwritten in place whose content no longer matches its lecture waits in the update
+    review for the user's choice (D8, Outcome 8): New lecture, or Replace (which sets `rebuild`).
+    The hold-back is the worker's, whatever a job's selections say, so a review's Confirm that
+    sends every pending item, a selection made while the file still read `contains_old`, and a
+    folder-watch job with no selections all leave it alone (Q162, Q179, Q185). The source stays
+    pending, with no event and no error (Q190). A pure cut that keeps at least half the old pages
+    is never `different` here (`_checked_content`, Q195, Q200), and a source flagged `rebuild` is
+    the user's choice already. A job for an SSH worker holds nothing back (Q188): `run_update`
+    doesn't ask this then.
+    """
+    return frozenset(p.path for p in plan.pending if is_held_back(p))
+
+
+def source_is_held_back(root: Path, source_rel: str, settings: WorkerSettings) -> bool:
+    """Whether a job would hold this one source back, as `held_back_paths` says for a plan.
+
+    For the flows that act on a single source outside a job (the idle auto-name): planning just
+    this source, not the library, so a class whose other files or manifest are unreadable doesn't
+    matter. A source that is current, flagged for a rebuild, or not one a job reads is not held
+    back. Raises what reading the file or the class's manifest raises."""
+    rel_path = Path(source_rel)
+    source_type = classify(rel_path)
+    if source_type is None or len(rel_path.parts) < 2:
+        return False
+    course_dir = Path(rel_path.parts[0])
+    item = _pending_source(
+        Path(root),
+        settings,
+        CourseSource(path=rel_path, course_dir=course_dir, source_type=source_type),
+        CourseManifest.load(Path(root) / course_dir),
+        read_flags(Path(root), source_rel),
+    )
+    return item is not None and is_held_back(item)
+
+
 def _in_pages(page_range: PageRange, pages: frozenset[int]) -> bool:
     # A reversed range is no range: leave it for apply_selections to reject.
     return page_range.start <= page_range.end and all(
@@ -595,6 +663,7 @@ def apply_selections(
                 shifted=p.shifted,
                 rebuild=p.rebuild,
                 replace_pending=p.replace_pending,
+                source_hash=p.source_hash,
             )
         )
     return out
@@ -632,11 +701,19 @@ def _suggest_ranges(
         return _Assessment(ranges, result.status, check.status, check.shifted)
 
     # A `sources` entry with nothing fingerprinted has nothing to compare, so the file is
-    # `different`; only a source with no entry at all has no status (I3, Q131).
+    # `different`; only a source no record names has no status (I3, Q131).
     status = None
     if stored is not None:
         nothing = PageFingerprintResult(stored.fingerprint_kind, [])
         status = check_content(stored, source_hash, lambda: nothing, lambda: page_count).status
+    elif previous is not None:
+        # Records and no `sources` entry: a manifest from before page fingerprints. The import
+        # check compares such a source by its latest record's hash and page count (C35), and the
+        # plan asks that same check, so the two never disagree about an overwrite in place: the
+        # record's own hash is `same`, any other file `different` (C125).
+        checked: dict[str, Any] = {}
+        _check_stored(checked, manifest, rel, abs_path, settings)
+        status = checked["status"]
     if previous is not None and page_count > int(previous["page_count"]):
         return _Assessment(
             [PageRange(int(previous["page_count"]) + 1, page_count)], "clean_append", status

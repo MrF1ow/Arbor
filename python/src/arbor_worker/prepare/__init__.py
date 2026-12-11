@@ -8,6 +8,12 @@ class PrepareError(Exception):
     pass
 
 
+class SourceChangedDuringPrepare(Exception):
+    """The file was replaced while it was being prepared: what this call wrote to the cache is
+    the other file's, and was removed (C144). Not a PrepareError: the source is not broken, it
+    is left pending for the next Update."""
+
+
 @dataclass(frozen=True)
 class PrepareResult:
     processing_path: str  # "pdf_images" | "pptx_text" | "pptx_images_fallback"
@@ -43,14 +49,19 @@ def prepare_source(
     which=None,
     force_images: bool = False,
     cancel_check=None,
+    verify_hash: bool = False,
 ) -> "PrepareResult":
     """Prepare a source into _arbor_cache/<hash>/, once per hash at a time.
+
+    With verify_hash, `source_hash` is the file's real hash: a file that no longer has it after a
+    prepare that wrote the cache raises SourceChangedDuringPrepare, with that cache removed.
 
     The same file in two classes shares one cache directory, so a second job
     waits for the first, then resumes from its finished cache. While it waits,
     cancel_check is polled and a cancel raises cache.LockCancelled.
     """
     with cache.lock(source_hash, cancel_check):
+        before = _cache_snapshot(cache.base / source_hash)
         prep = _prepare_source_locked(
             source,
             source_type,
@@ -62,7 +73,55 @@ def prepare_source(
             which=which,
             force_images=force_images,
         )
+        if (
+            verify_hash
+            and _cache_snapshot(cache.base / source_hash) != before
+            and not _still_hashes_to(
+                source, source_hash
+            )
+        ):
+            # What was just written under <hash> is another file's pages with a valid marker:
+            # kept, the same file in another class or a later job would read them as its own.
+            # Removed under the lock, so no other job sees it; a cache this call only read is
+            # left alone (C144).
+            _clear_cache_dir(cache.base / source_hash)
+            raise SourceChangedDuringPrepare(str(source))
     return _with_page_texts(prep, source)
+
+
+def _cache_snapshot(d: Path) -> dict[str, tuple[int, int]]:
+    """Every file under a hash's cache dir with its size and mtime: whether a prepare wrote."""
+    out: dict[str, tuple[int, int]] = {}
+    if not d.is_dir():
+        return out
+    for p in d.rglob("*"):
+        if p.is_file() and p.name != ".lock":
+            st = p.stat()
+            out[str(p.relative_to(d))] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
+def _still_hashes_to(source: Path, source_hash: str) -> bool:
+    from arbor_worker.hashing import hash_file
+
+    try:
+        return hash_file(source) == source_hash
+    except OSError:
+        # Gone or unreadable: not "replaced"; the caller says what that means.
+        return True
+
+
+def _clear_cache_dir(d: Path) -> None:
+    """Everything under a hash's cache dir but its lock file (held by the caller)."""
+    import shutil
+
+    for p in d.iterdir():
+        if p.name == ".lock":
+            continue
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
 
 
 def _with_page_texts(prep: "PrepareResult", source: Path) -> "PrepareResult":

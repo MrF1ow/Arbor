@@ -327,3 +327,51 @@ def test_commit_written_index_failure_after_a_good_commit_is_a_warning(
     assert _head(git_repo) != head_before
     assert any(e["type"] == "warning" and e.get("code") == "index_failed" for e in events)
     assert not any(e["type"] == "error" for e in events)
+
+
+# --- P14: a remote job's plan file says `remote`, so a different file is digested and handed back ---
+
+
+def test_a_remote_update_digests_a_different_file_and_names_its_files_for_the_commit(
+    git_repo: Path, tmp_path: Path, monkeypatch
+):
+    import contextlib
+    import json
+
+    import fitz
+
+    from arbor_worker import cli
+
+    from test_cli import _marked_fake_md
+
+    course = git_repo / "Biology"
+    course.mkdir()
+    pdf = course / "mega.pdf"
+
+    def write_pdf(texts):
+        doc = fitz.open()
+        for text in texts:
+            doc.new_page().insert_text((72, 72), text)
+        doc.save(str(pdf))
+        doc.close()
+
+    monkeypatch.setenv("ARBOR_FAKE_MD", _marked_fake_md(1, 3))
+    write_pdf(["One", "Two", "Three"])
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    write_pdf(["Alpha", "Beta", "Gamma"])  # overwritten outside Arbor: a different file
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"selections": [], "courses": ["Biology"], "remote": True}))
+    out = io.StringIO()
+
+    with contextlib.redirect_stdout(out):
+        code = cli.main(
+            [
+                "update", "--root", str(git_repo), "--model", "m", "--provider", "fake",
+                "--plan", str(plan), "--no-commit",
+            ]
+        )
+
+    events = parse_lines(out.getvalue())
+    assert code == 0 and "source_done" in [e["type"] for e in events]
+    paths = next(e for e in events if e["type"] == "commit_paths")["paths"]
+    assert "Biology/arbor-course.json" in paths and "Biology/mega.pdf" in paths
