@@ -81,13 +81,14 @@ Arbor desktop (Tauri)  →  arbor-worker (Python)  →  Codex CLI
 2. Create one folder per course (`Biology/`, `Chemistry/`) and put sources anywhere inside.
 3. Click **Update Knowledge** and review the detected files.
 4. Edit page ranges per file (for example `151-300` or `40-55, 120-122`), then Confirm. A blank box on a new file means the whole file. A blank box on a truncated file (`changed` with no suggested ranges) means skip.
-5. Each confirmed range creates or patches `digests/<date>.md` (with page markers). One digest writes a short local `course.md` index; two or more are rolled up with Codex. The run is committed.
+5. Each confirmed range creates, extends or patches the file's one digest, `digests/<date>.md` (with page markers); a file that grows stays one lecture. One digest writes a short local `course.md` index; two or more are rolled up with Codex. The run is committed.
 
 Reprocessing is driven by `arbor-course.json`. A source is picked up when it is new, its
 whole-file hash changed, or some pages still have empty fingerprints after a partial ingest.
 Per-page fingerprints in the manifest suggest leftover or dirty ranges for mega-decks.
 Overlapping coverage is patched in place instead of stacking duplicate digests.
-Editing digests by hand never triggers reprocessing.
+Editing digests by hand never makes a file pending; the next update of that lecture rebuilds it from the edited digest.
+Adding a file whose name a lecture's source already has asks first: Update, Keep both, Replace or Skip. A changed file that no longer looks like its lecture's file waits in the review for New lecture or Replace.
 
 ---
 
@@ -194,7 +195,8 @@ Knowledge/                          # git repo root
     mega.pdf              # sources live anywhere under the course
     readings/chapter.pdf
     digests/
-      2026-08-12.md       # one digest per processed window
+      2026-08-12.md       # one digest per lecture (one per source file)
+      parts/2026-08-12/   # the lecture's part notes, p<start>-<end>.md
     course.md             # local index if one digest; LLM rollup if two or more
     arbor-course.json     # processed-state manifest + per-page fingerprints (committed)
   _arbor_cache/           # worker cache (auto-created; gitignored)

@@ -9,7 +9,7 @@ cd desktop && npm install && npm run tauri dev
 ```
 
 - Provider: **Claude Code provider** (the `claude` CLI, `claude-sonnet-5-5`, on the user's Claude plan). Under a scratch `HOME`, copy only `~/.claude/.credentials.json` into `<scratch HOME>/.claude/` (mode 600). Codex is tested with fakes only. The run records below are history from when Grok was the provider.
-- Claude runs need `CLAUDECODE` unset in the app's environment: the app refuses the Claude provider when `CLAUDECODE=1`. Launch with `env -u CLAUDECODE`, and when `claude` is the mise wrapper also set `MISE_TRUSTED_CONFIG_PATHS`. Run the pre-check from the arbor-test skill under that same env first.
+- Claude runs need `CLAUDECODE` unset in the app's environment: the app refuses the Claude provider when `CLAUDECODE=1`. Launch with `env -u CLAUDECODE`, and make sure the `claude` on the app's `PATH` is the real CLI and does not set `CLAUDE_CONFIG_DIR` (the Omarchy dispatcher on the login `PATH` does; use `/usr/bin/claude`). Run the pre-check from the arbor-test skill under that same env first.
 - Knowledge root: a scratch folder, e.g. `/tmp/arbor-live/Knowledge`, `git init`'d.
 - Fixtures: a small multi-page PDF, a PPTX, a DOCX, a scanned-image PDF (for OCR), and one long lecture (>25 pages, to hit chunking). Keep them under `python/tests/fixtures/live/` if license-clean, otherwise point to a local folder.
 - The agent drives the window with screenshots (`magick import -display :<n>` on a leased Xvfb display; never `grim` the real outputs) and records the job history export; the user may run it by hand instead.
