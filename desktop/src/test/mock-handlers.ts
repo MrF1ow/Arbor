@@ -1349,10 +1349,29 @@ export function createMockHandler(
       case "import_sources": {
         const paths = payload.paths;
         if (Array.isArray(paths)) {
-          return paths.map(String);
+          // Rust answers each stored file by its bare name.
+          return paths.map((path) => String(path).split("/").pop() ?? String(path));
         }
         return [];
       }
+      case "classify_import": {
+        // No name clashes, as an import into an empty class: nothing asks the user.
+        const paths = Array.isArray(payload.paths) ? payload.paths.map(String) : [];
+        return paths.map((path) => ({
+          path,
+          name: path.split("/").pop() ?? path,
+          clash: false,
+          status: null,
+          old_pages: null,
+          new_pages: null,
+          lectures: [],
+        }));
+      }
+      case "replace_lecture":
+        return {
+          digest_file: String(payload.digest ?? ""),
+          removed: { cards: 0, questions: 0, nodes: 0, progress: 0 },
+        };
       case "create_course": {
         const name = String(payload.name ?? "new-class");
         return name.trim().toLowerCase().replace(/\s+/g, "-");

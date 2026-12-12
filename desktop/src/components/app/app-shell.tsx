@@ -30,6 +30,12 @@ const UpdateReviewDialog = lazy(() =>
   })),
 );
 
+const ImportClashDialog = lazy(() =>
+  import("~/components/workspace/import-clash-dialog").then((m) => ({
+    default: m.ImportClashDialog,
+  })),
+);
+
 const SyncConflictDialogHost = lazy(() =>
   import("~/components/settings/sync-conflict-dialog").then((m) => ({
     default: m.SyncConflictDialogHost,
@@ -103,6 +109,9 @@ export function AppShell() {
             </Suspense>
             <Suspense fallback={null}>
               <UpdateReviewDialog />
+            </Suspense>
+            <Suspense fallback={null}>
+              <ImportClashDialog />
             </Suspense>
             <Suspense fallback={null}>
               <SyncConflictDialogHost />
