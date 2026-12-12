@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -65,6 +66,7 @@ from arbor_worker.prepare import (
 from arbor_worker.provider.base import CliProvider
 from arbor_worker.provider.errors import ProviderCancelled, provider_failure_event_fields
 from arbor_worker.settings import WorkerSettings
+from arbor_worker.skills.flashcards import carry_thorough_markers
 from arbor_worker.source_flags import clear_flag, read_flags
 from arbor_worker.windowing import window_needs_images, window_prep
 
@@ -226,6 +228,10 @@ class _SourceUndo:
             self._created.append((path, path.parent.is_dir()))
         _write_markdown(path, markdown)
 
+    def previous_bytes(self, path: Path) -> bytes | None:
+        """What a file this source rewrote held before; None for one it created or never wrote."""
+        return self._rewritten.get(path)
+
     def guard_dirs(self, *folders: Path) -> None:
         """Folders that don't exist yet: removed again, if empty, when the source is undone."""
         self._new_dirs.extend(f for f in folders if not f.exists())
@@ -293,6 +299,12 @@ class _SourceWork:
     # The file was cut and no lecture holds a page past its new end: nothing to digest or drop,
     # so the shorter file is only stamped on the source (Q87) and the caller saves that.
     settled: bool = False
+    # Lectures this job rewrote in place (the file grew, was edited, cut or shifted by an insert,
+    # or was rebuilt by Keep progress or Update on a `different` file), except a `different`
+    # file digested with no `rebuild` flag: the sha256 of each digest before the job -> after it.
+    # Thorough items made for the lecture are still its own, so their markers move to the new
+    # hash (D4, Outcome 2).
+    regrown: dict[str, str] = field(default_factory=dict)
 
 
 def _digest_one_source(
@@ -893,7 +905,43 @@ def _digest_one_source(
         retitle(digest_rel)
         commit_lecture(staged, course_abs / digest_rel)
 
+    if sel.rebuild or sel.content_status != "different":
+        # A lecture the file grew, an edit patched, a cut shortened or an insert shifted, or a
+        # rebuild rewrote in its place, is the same lecture with a new digest: its hashes are
+        # kept for the caller, which moves its thorough markers (`_carry_thorough_items`). A
+        # `rebuild` carries too: Keep progress and Update on a `different` file (D3) promise
+        # that the lecture's cards and progress stay, and Replace removed the lecture's items
+        # from `study/origins.json` when it was confirmed, so there is nothing of it to move. The
+        # one rewrite that does not carry is a `different` file with no flag: only a job for an
+        # SSH worker digests it (D23), and it does what 0.6.2 did.
+        for digest_rel in work.digest_rels:
+            before = undo.previous_bytes(course_abs / digest_rel)
+            if before is None:
+                continue  # a new lecture: no item was made for it yet
+            after = (course_abs / digest_rel).read_bytes()
+            if before != after:
+                work.regrown[hashlib.sha256(before).hexdigest()] = hashlib.sha256(after).hexdigest()
     return work
+
+
+def _carry_thorough_items(
+    root: Path, course_rel: str, work: _SourceWork, emitter: EventEmitter
+) -> list[Path]:
+    """Keep the thorough items of the lectures a source's job rewrote in place (D4, Outcome 2).
+
+    Called once the source is saved: the digest on disk is the one the manifest names. A failure
+    is a warning, not a failed source: its digest is done, and only a later normal run replaces
+    those items with ordinary ones, as it did before. Returns the file to put in the job's commit.
+    """
+    try:
+        if carry_thorough_markers(root, course_rel, work.regrown):
+            return [Path(course_rel) / "study" / "origins.json"]
+    except (OSError, ValueError) as error:
+        emitter.warning(
+            course_dir=course_rel,
+            message=f"Cards and questions of a grown lecture may be remade: {error}",
+        )
+    return []
 
 
 # A manifest key kept only while a source is digested and saved but not yet deleted
@@ -1429,6 +1477,7 @@ def run_update(
             part_paths = [Path(course_rel) / rel for rel in work.part_paths]
             new_parts.extend(part_paths)
             maybe_gone.update(part_paths)
+            commit_paths.extend(_carry_thorough_items(root, course_rel, work, emitter))
             digest_rels = work.digest_rels
 
             processed += 1

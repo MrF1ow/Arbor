@@ -18,7 +18,7 @@ from arbor_worker.planning import build_plan
 from arbor_worker.provider.base import ProviderError
 from arbor_worker.provider.fake import FakeProvider
 from arbor_worker.settings import default_settings
-from arbor_worker.source_flags import set_flag
+from arbor_worker.source_flags import set_flag, update_flags
 from prompt_marked_fake import PromptMarkedFake
 from ui_overhaul_fixtures import build_ui_overhaul_update_root, update_fake_digest_markdown
 
@@ -6667,4 +6667,244 @@ def test_a_kill_after_a_rebuild_was_saved_with_delete_after_digest_is_finished_b
     assert res.failed == 0 and _event(buf, "source_failed") == []
     assert not lib.source.exists() and read_all(git_repo).get(lib.source_rel) is None
     assert _generate_actions(buf) == [] and prov.calls == []
+    assert _status(git_repo) == []
+
+
+# -- a lecture a job rewrites in place keeps the thorough items made for it (D4, Outcome 2) --
+
+import hashlib  # noqa: E402
+
+_OTHER_LECTURE_SHA = "f" * 64
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _origins_of(course: Path) -> dict[str, str]:
+    return json.loads((course / "study" / "origins.json").read_text())["items"]
+
+
+def _mark_study_items(root: Path, course: Path, digest_file: str) -> str:
+    """`study/origins.json` as a Build full run leaves it, committed: a thorough and a synthesis
+    item of the lecture, a quiz item, an ordinary item, and an item of some other lecture. Returns
+    the lecture's sha256, which the markers name."""
+    sha = _sha(course / digest_file)
+    items = {
+        "fc_a1a1a1a1": f"thorough:{sha}",
+        "fc_b2b2b2b2": f"synthesis:{sha}",
+        "q_c3c3c3c3": f"thorough:{sha}",
+        "fc_d4d4d4d4": "full",
+        "fc_e5e5e5e5": f"thorough:{_OTHER_LECTURE_SHA}",
+    }
+    path = course / "study" / "origins.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "items": items}, indent=2) + "\n")
+    _git_out(root, "add", "-A")
+    _git_out(root, "commit", "-q", "-m", "study items")
+    return sha
+
+
+@pytest.mark.parametrize("kind", ["grow", "edit", "insert"])
+def test_a_lecture_rewritten_in_place_moves_its_thorough_markers_to_its_new_hash(
+    git_repo: Path, make_pdf, kind: str
+):
+    course = git_repo / "Biology"
+    course.mkdir()
+    if kind in ("edit", "insert"):
+        _pdf_pages(course / "mega.pdf", ["One", "Two", "Three", "Four", "Five"])
+    else:
+        make_pdf(course / "mega.pdf", pages=4)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    old_sha = _mark_study_items(git_repo, course, digest_file)
+    if kind == "grow":
+        make_pdf(course / "mega.pdf", pages=7)
+        res = run_update(
+            git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
+            selections={"Biology/mega.pdf": [PageRange(5, 7)]},
+        )
+    elif kind == "edit":
+        # One page of five is edited: the file still holds the old one, so a job digests it (an
+        # all-new file would be `different`, which a local job holds back for the user).
+        _pdf_pages(course / "mega.pdf", ["One", "Two", "Three, edited", "Four", "Five"])
+        assert build_plan(git_repo, _settings()).pending[0].content_status == "contains_old"
+        res = run_update(
+            git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
+            selections={"Biology/mega.pdf": [PageRange(3, 3)]},
+        )
+    else:
+        _pdf_pages(course / "mega.pdf", ["One", "Two", "Inserted", "Three", "Four", "Five"])
+        res = run_update(
+            git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings()
+        )
+
+    assert res.processed == 1 and res.failed == 0
+    new_sha = _sha(course / digest_file)
+    assert new_sha != old_sha
+    # The lecture's own items follow its digest; the ordinary item and the other lecture's stay.
+    assert _origins_of(course) == {
+        "fc_a1a1a1a1": f"thorough:{new_sha}",
+        "fc_b2b2b2b2": f"synthesis:{new_sha}",
+        "q_c3c3c3c3": f"thorough:{new_sha}",
+        "fc_d4d4d4d4": "full",
+        "fc_e5e5e5e5": f"thorough:{_OTHER_LECTURE_SHA}",
+    }
+    assert "Biology/study/origins.json" in _git_out(
+        git_repo, "show", "--name-only", "--format=", "HEAD"
+    ).split()
+    assert _status(git_repo) == []
+
+
+def test_update_on_a_different_file_moves_its_lectures_thorough_markers_to_its_new_hash(
+    git_repo: Path, make_pdf
+):
+    """Update chosen for a file that looks different is sent as `rebuild` (D3): the lecture is
+    rebuilt in its place and its cards and progress stay, so its thorough items follow the new
+    digest. (Replace removed its items when it was confirmed, so there is nothing to carry.)"""
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=4)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    old_sha = _mark_study_items(git_repo, course, digest_file)
+    make_pdf(course / "mega.pdf", pages=4, text="Another file")
+    assert build_plan(git_repo, _settings()).pending[0].content_status == "different"
+    set_flag(git_repo, "Biology/mega.pdf", "rebuild")
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings()
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    new_sha = _sha(course / digest_file)
+    assert new_sha != old_sha  # the digest was rewritten
+    assert _origins_of(course) == {
+        "fc_a1a1a1a1": f"thorough:{new_sha}",
+        "fc_b2b2b2b2": f"synthesis:{new_sha}",
+        "q_c3c3c3c3": f"thorough:{new_sha}",
+        "fc_d4d4d4d4": "full",
+        "fc_e5e5e5e5": f"thorough:{_OTHER_LECTURE_SHA}",
+    }
+    assert _status(git_repo) == []
+
+
+def test_keep_progress_moves_its_lectures_thorough_markers_to_the_rebuilt_digest(
+    git_repo: Path, make_pdf
+):
+    """"Keep progress" on a Replace that was never confirmed leaves `rebuild` set and the
+    lecture's items in place: "Keep progress rebuilds it and keeps its progress"."""
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=4)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    old_sha = _mark_study_items(git_repo, course, digest_file)
+    make_pdf(course / "mega.pdf", pages=7)
+    update_flags(git_repo, "Biology/mega.pdf", set=["replace_pending"])
+    update_flags(git_repo, "Biology/mega.pdf", set=["rebuild"], clear=["replace_pending"])
+
+    res = run_update(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings()
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    new_sha = _sha(course / digest_file)
+    assert new_sha != old_sha
+    assert _origins_of(course) == {
+        "fc_a1a1a1a1": f"thorough:{new_sha}",
+        "fc_b2b2b2b2": f"synthesis:{new_sha}",
+        "q_c3c3c3c3": f"thorough:{new_sha}",
+        "fc_d4d4d4d4": "full",
+        "fc_e5e5e5e5": f"thorough:{_OTHER_LECTURE_SHA}",
+    }
+    assert _status(git_repo) == []
+
+
+def test_a_growth_that_fails_leaves_the_thorough_markers_as_they_were(git_repo: Path, make_pdf):
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=2)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    old_sha = _mark_study_items(git_repo, course, digest_file)
+    before = (course / "study" / "origins.json").read_bytes()
+    make_pdf(course / "mega.pdf", pages=5)
+
+    res = run_update(
+        git_repo, "m", FakeProvider("too short"), EventEmitter(io.StringIO()), _settings(),
+        selections={"Biology/mega.pdf": [PageRange(3, 5)]},
+    )
+
+    assert res.processed == 0 and res.failed == 1
+    assert _sha(course / digest_file) == old_sha  # undone
+    assert (course / "study" / "origins.json").read_bytes() == before
+    assert _status(git_repo) == [" M Biology/mega.pdf"]
+
+
+def test_a_different_file_digested_over_ssh_leaves_its_thorough_markers_on_the_digest_it_replaced(
+    git_repo: Path, make_pdf
+):
+    """An SSH job holds nothing back (D23), so a file that looks different is digested with no
+    `rebuild` flag. It is another file all the same: its lecture starts again, as in 0.6.2, and
+    the items made for the old one are not carried onto it."""
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=4)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    old_sha = _mark_study_items(git_repo, course, digest_file)
+    before = (course / "study" / "origins.json").read_bytes()
+    make_pdf(course / "mega.pdf", pages=4, text="A totally different file")
+    assert build_plan(git_repo, _settings()).pending[0].content_status == "different"
+
+    res = run_update_unheld(
+        git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings()
+    )
+
+    assert res.processed == 1 and res.failed == 0
+    assert _sha(course / digest_file) != old_sha  # the digest was rewritten
+    assert (course / "study" / "origins.json").read_bytes() == before
+    assert _status(git_repo) == []
+
+
+def test_a_kill_after_a_lecture_grew_leaves_its_carried_markers_to_the_next_update(
+    git_repo: Path, make_pdf, monkeypatch: pytest.MonkeyPatch
+):
+    """The carry writes `study/origins.json` once the source is saved, long before the job's
+    commit (the notebook call is in between). A job killed there leaves the grown digest and the
+    carried markers uncommitted: the next Update commits both, so no machine is left with the
+    grown digest beside markers that name the old one."""
+    import arbor_worker.pipeline as pipeline
+
+    class Killed(BaseException):
+        pass
+
+    def killed(*args, **kwargs):
+        raise Killed()
+
+    course = git_repo / "Biology"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=2)
+    run_update(git_repo, "m", PromptMarkedFake(GOOD_MD), EventEmitter(io.StringIO()), _settings())
+    digest_file, _ = _lecture_of(course)
+    old_sha = _mark_study_items(git_repo, course, digest_file)
+    make_pdf(course / "mega.pdf", pages=5)
+    monkeypatch.setattr(pipeline, "build_course_index", killed)
+    with pytest.raises(Killed):
+        run_update(
+            git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings(),
+            selections={"Biology/mega.pdf": [PageRange(3, 5)]},
+        )
+    monkeypatch.undo()
+    new_sha = _sha(course / digest_file)
+    assert new_sha != old_sha
+    assert _origins_of(course)["fc_a1a1a1a1"] == f"thorough:{new_sha}"  # carried before the kill
+    assert " M Biology/study/origins.json" in _status(git_repo)  # and not committed
+
+    run_update(git_repo, "m", PromptMarkedFake(OTHER_MD), EventEmitter(io.StringIO()), _settings())
+
+    committed = json.loads(_git_out(git_repo, "show", "HEAD:Biology/study/origins.json"))["items"]
+    assert committed["fc_a1a1a1a1"] == f"thorough:{new_sha}"
+    assert _git_out(git_repo, "show", f"HEAD:Biology/{digest_file}") == (course / digest_file).read_text()
     assert _status(git_repo) == []

@@ -713,3 +713,156 @@ def test_thorough_run_that_completes_every_chained_synthesis_window_replaces_all
     assert sorted(_texts(root, skill)) == [
         "New intro?", "New syn A?", "New syn B?", "New unit2?", "New unit3?",
     ]
+
+
+# ---- a lecture that grew or was rebuilt, and the next normal refresh (RFC Outcome 2, D4) ----
+
+import dataclasses  # noqa: E402
+
+from arbor_worker.alignment import PageRange  # noqa: E402
+from arbor_worker.events import EventEmitter  # noqa: E402
+from arbor_worker.pipeline import run_update  # noqa: E402
+from arbor_worker.settings import default_settings  # noqa: E402
+from arbor_worker.source_flags import set_flag, update_flags  # noqa: E402
+from tests.prompt_marked_fake import PromptMarkedFake  # noqa: E402
+
+DIGEST_MD = (
+    "# Lecture\n## Overview\nThis overview is definitely long enough to pass.\n"
+    "## Key Concepts\n- a\n## Important Details\n- b\n## Questions to Review\n- c?\n"
+)
+
+
+def _update(root: Path, digest_md: str = DIGEST_MD, **kwargs):
+    """One digest job, as the Update button runs it, on the fake provider."""
+    settings = dataclasses.replace(default_settings(), pdf_render_dpi=72)
+    return run_update(
+        root, "m", PromptMarkedFake(digest_md), EventEmitter(io.StringIO()), settings, **kwargs
+    )
+
+
+def _the_digest(root: Path) -> str:
+    [digest] = sorted((root / "Bio" / "digests").glob("*.md"))
+    return f"digests/{digest.name}"
+
+
+def _thorough_lecture(
+    git_repo: Path, make_pdf, skill: str, monkeypatch
+) -> tuple[str, dict[str, str]]:
+    """A two-page PDF digested into one lecture, then a Build full run over it: two thorough
+    items. Returns the lecture's digest path and the items' ids by text."""
+    course = git_repo / "Bio"
+    course.mkdir()
+    make_pdf(course / "mega.pdf", pages=2)
+    assert _update(git_repo).processed == 1
+    digest = _the_digest(git_repo)
+    route = _Routed(
+        lambda prompt: _items(skill, [("Thorough one?", digest), ("Thorough two?", digest)])
+    )
+    code, events = _run_with(
+        git_repo, skill, route, "--thorough", "--force", monkeypatch=monkeypatch
+    )
+    assert code == 0, events
+    ids = _ids(git_repo, skill)
+    assert sorted(ids) == ["Thorough one?", "Thorough two?"]
+    return digest, ids
+
+
+def _normal_refresh(root: Path, skill: str, digest: str, monkeypatch) -> None:
+    """The refresh auto-generate starts after an Update: a whole-class run, not thorough."""
+    route = _Routed(lambda prompt: _items(skill, [("Ordinary?", digest)]))
+    code, events = _run_with(root, skill, route, monkeypatch=monkeypatch)
+    assert code == 0, events
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_a_lecture_that_grew_keeps_its_thorough_items_through_the_next_normal_refresh(
+    git_repo: Path, make_pdf, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    digest, before = _thorough_lecture(git_repo, make_pdf, skill, monkeypatch)
+
+    make_pdf(git_repo / "Bio" / "mega.pdf", pages=5)
+    grown = _update(
+        git_repo, DIGEST_MD + "\nThe new pages.\n",
+        selections={"Bio/mega.pdf": [PageRange(3, 5)]},
+    )
+    assert grown.processed == 1
+    assert _the_digest(git_repo) == digest  # the grown file still gives the one lecture
+    _normal_refresh(git_repo, skill, digest, monkeypatch)
+
+    after = _ids(git_repo, skill)
+    assert after["Thorough one?"] == before["Thorough one?"]
+    assert after["Thorough two?"] == before["Thorough two?"]
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_a_replaced_lecture_loses_its_thorough_items(
+    git_repo: Path, make_pdf, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    from arbor_worker.commands import replace_lecture
+
+    digest, before = _thorough_lecture(git_repo, make_pdf, skill, monkeypatch)
+
+    replace_lecture(git_repo, "Bio", digest)  # confirms Replace: removes the lecture's items
+    make_pdf(git_repo / "Bio" / "mega.pdf", pages=2, text="The new file")
+    assert _update(git_repo, DIGEST_MD + "\nThe new file.\n").processed == 1  # Replace's rebuild
+    _normal_refresh(git_repo, skill, digest, monkeypatch)
+
+    assert _ids(git_repo, skill).keys() == {"Ordinary?"}
+    assert not set(before.values()) & set(_ids(git_repo, skill).values())
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_update_on_a_different_file_keeps_its_lectures_thorough_items(
+    git_repo: Path, make_pdf, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    """Update chosen for a file that looks different is sent as `rebuild`; its lecture is rebuilt
+    in place and "its cards and progress stay" (D3), thorough ones too."""
+    digest, before = _thorough_lecture(git_repo, make_pdf, skill, monkeypatch)
+
+    make_pdf(git_repo / "Bio" / "mega.pdf", pages=2, text="A different file")
+    set_flag(git_repo, "Bio/mega.pdf", "rebuild")
+    assert _update(git_repo, DIGEST_MD + "\nA different file.\n").processed == 1
+    assert _the_digest(git_repo) == digest  # rebuilt in the lecture's place
+    _normal_refresh(git_repo, skill, digest, monkeypatch)
+
+    after = _ids(git_repo, skill)
+    assert after["Thorough one?"] == before["Thorough one?"]
+    assert after["Thorough two?"] == before["Thorough two?"]
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_keep_progress_on_an_unfinished_replace_keeps_its_lectures_thorough_items(
+    git_repo: Path, make_pdf, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    """"Keep progress" swaps `replace_pending` for `rebuild` with the lecture's items untouched
+    (the Replace was never confirmed), and its rebuild keeps them, as the dialog says."""
+    digest, before = _thorough_lecture(git_repo, make_pdf, skill, monkeypatch)
+
+    make_pdf(git_repo / "Bio" / "mega.pdf", pages=5)
+    update_flags(git_repo, "Bio/mega.pdf", set=["replace_pending"])  # the upload chose Replace
+    update_flags(git_repo, "Bio/mega.pdf", set=["rebuild"], clear=["replace_pending"])  # Keep progress
+    assert _update(git_repo, DIGEST_MD + "\nThe new pages.\n").processed == 1
+    assert _the_digest(git_repo) == digest
+    _normal_refresh(git_repo, skill, digest, monkeypatch)
+
+    after = _ids(git_repo, skill)
+    assert after["Thorough one?"] == before["Thorough one?"]
+    assert after["Thorough two?"] == before["Thorough two?"]
+
+
+@pytest.mark.parametrize("skill", ["flashcards", "quiz"])
+def test_a_different_file_digested_over_ssh_loses_its_thorough_items(
+    git_repo: Path, make_pdf, monkeypatch: pytest.MonkeyPatch, skill: str
+):
+    """An SSH job holds a different file back from no one (D23): it is digested with no
+    `rebuild` flag, and its lecture starts again as it did in 0.6.2."""
+    digest, before = _thorough_lecture(git_repo, make_pdf, skill, monkeypatch)
+
+    make_pdf(git_repo / "Bio" / "mega.pdf", pages=2, text="A different file")
+    assert _update(
+        git_repo, DIGEST_MD + "\nA different file.\n", hold_back_different=False
+    ).processed == 1
+    _normal_refresh(git_repo, skill, digest, monkeypatch)
+
+    assert _ids(git_repo, skill).keys() == {"Ordinary?"}
+    assert not set(before.values()) & set(_ids(git_repo, skill).values())

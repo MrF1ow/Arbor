@@ -403,3 +403,213 @@ def test_synthesis_windows_chain_each_window_from_the_previous_windows_last_lect
         "\n\n".join(text for _rel, text in lectures[2:4]),
         "\n\n".join(text for _rel, text in lectures[3:5]),
     ]
+
+
+# --- a lecture rewritten in place carries its thorough markers to its new hash ---------
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_origins(course_dir: Path, items: dict[str, str]) -> Path:
+    from arbor_worker.skills.flashcards import write_study_origins
+
+    path = course_dir / "study" / "origins.json"
+    write_study_origins(path, items)
+    return path
+
+
+def _write_deck(course_dir: Path, *cards: dict) -> list[str]:
+    """`study/flashcards.json` holding these cards, as a run leaves it; returns their ids."""
+    deck = _skill().validate(_deck(*cards))
+    (course_dir / "study").mkdir(exist_ok=True)
+    (course_dir / "study" / "flashcards.json").write_text(deck.model_dump_json(by_alias=True))
+    return [card.id for card in deck.cards]
+
+
+def test_carried_markers_keep_the_thorough_card_and_its_id_through_a_normal_merge(
+    tmp_path: Path,
+):
+    from arbor_worker.skills.flashcards import (
+        carry_thorough_markers,
+        load_study_origins,
+        merge_full_run_deck,
+        thorough_origin,
+    )
+
+    course_dir = _merge_course(tmp_path)
+    digest = course_dir / "digests" / "2026-08-15.md"
+    other_digest = course_dir / "digests" / "2026-08-16.md"
+    other_digest.write_text("# Mitosis\n\nCells divide.\n")  # its own text, so its own hash
+    old_sha = _sha(digest)
+    thorough = _card("What is a cell?", digest=_LEC_A)
+    synthesis = _card("How do cells and mitosis connect?", digest=_LEC_A)
+    other = _card("What is mitosis?", digest=_LEC_B)
+    ids = [c.id for c in _skill().validate(_deck(thorough, synthesis, other)).cards]
+    path = _write_origins(
+        course_dir,
+        {
+            ids[0]: thorough_origin("thorough", old_sha),
+            ids[1]: thorough_origin("synthesis", old_sha),
+            ids[2]: thorough_origin("thorough", _sha(other_digest)),
+        },
+    )
+    digest.write_text(digest.read_text() + "\nThe pages the file grew by.\n")  # rewritten in place
+    new_sha = _sha(digest)
+
+    assert carry_thorough_markers(tmp_path, "Biology", {old_sha: new_sha}) is True
+
+    origins = load_study_origins(path)
+    assert origins[ids[0]] == thorough_origin("thorough", new_sha)
+    assert origins[ids[1]] == thorough_origin("synthesis", new_sha)
+    assert origins[ids[2]] == thorough_origin("thorough", _sha(other_digest))
+    existing = _skill().validate(_deck(thorough, synthesis, other))
+    fresh = _skill().validate(_deck(_card("Define a cell.", digest=_LEC_A)))
+    merged, _, added = merge_full_run_deck(
+        fresh, existing, origins, course_dir,
+        lecture_hashes={_LEC_A: new_sha, _LEC_B: _sha(other_digest)},
+    )
+    assert [c.id for c in merged.cards] == ids
+    assert added == []
+
+
+def test_a_marker_that_names_another_hash_is_not_carried(tmp_path: Path):
+    from arbor_worker.skills.flashcards import carry_thorough_markers
+
+    course_dir = _merge_course(tmp_path)
+    path = _write_origins(
+        course_dir, {"fc_11111111": f"thorough:{'a' * 64}", "fc_22222222": "full"}
+    )
+    before = path.read_bytes()
+
+    assert carry_thorough_markers(tmp_path, "Biology", {"b" * 64: "c" * 64}) is False
+
+    assert path.read_bytes() == before
+
+
+def test_carrying_markers_with_no_origins_file_writes_nothing(tmp_path: Path):
+    from arbor_worker.skills.flashcards import carry_thorough_markers
+
+    course_dir = _merge_course(tmp_path)
+
+    assert carry_thorough_markers(tmp_path, "Biology", {"a" * 64: "b" * 64}) is False
+
+    assert not (course_dir / "study").exists()
+
+
+def test_carrying_markers_leaves_an_unreadable_origins_file_as_it_was(tmp_path: Path):
+    from arbor_worker.skills.flashcards import carry_thorough_markers
+
+    course_dir = _merge_course(tmp_path)
+    path = course_dir / "study" / "origins.json"
+    path.parent.mkdir()
+    path.write_text("{not json")
+
+    with pytest.raises(ValueError):
+        carry_thorough_markers(tmp_path, "Biology", {"a" * 64: "b" * 64})
+
+    assert path.read_text() == "{not json"
+
+
+def test_carrying_markers_moves_only_the_rewritten_lectures_items(tmp_path: Path):
+    """Two lectures with byte-identical digests share one hash: growing A moves A's markers and
+    leaves B's, whose digest was not rewritten, on the hash B still has."""
+    from arbor_worker.skills.flashcards import (
+        carry_thorough_markers,
+        load_study_origins,
+        merge_full_run_deck,
+        thorough_origin,
+    )
+
+    course_dir = _merge_course(tmp_path)
+    digest_a = course_dir / "digests" / "2026-08-15.md"
+    digest_b = course_dir / "digests" / "2026-08-16.md"
+    digest_b.write_bytes(digest_a.read_bytes())
+    shared_sha = _sha(digest_a)
+    card_a = _card("What is a cell?", digest=_LEC_A)
+    card_b = _card("What is mitosis?", digest=_LEC_B)
+    id_a, id_b = _write_deck(course_dir, card_a, card_b)
+    path = _write_origins(
+        course_dir,
+        {
+            id_a: thorough_origin("thorough", shared_sha),
+            id_b: thorough_origin("thorough", shared_sha),
+        },
+    )
+    digest_a.write_text(digest_a.read_text() + "\nThe pages the file grew by.\n")
+    grown_sha = _sha(digest_a)
+
+    assert carry_thorough_markers(tmp_path, "Biology", {shared_sha: grown_sha}) is True
+
+    origins = load_study_origins(path)
+    assert origins == {
+        id_a: thorough_origin("thorough", grown_sha),
+        id_b: thorough_origin("thorough", shared_sha),
+    }
+    merged, _, added = merge_full_run_deck(
+        _skill().validate(_deck(_card("Define a cell.", digest=_LEC_A))),
+        _skill().validate(_deck(card_a, card_b)),
+        origins,
+        course_dir,
+        lecture_hashes={_LEC_A: grown_sha, _LEC_B: shared_sha},
+    )
+    assert [c.id for c in merged.cards] == [id_a, id_b]
+    assert added == []
+
+
+def test_a_marker_no_deck_places_is_not_carried_while_another_lecture_has_its_hash(
+    tmp_path: Path,
+):
+    from arbor_worker.skills.flashcards import carry_thorough_markers
+
+    course_dir = _merge_course(tmp_path)
+    digest_a = course_dir / "digests" / "2026-08-15.md"
+    shared_sha = _sha(digest_a)  # the other lecture's digest has the same bytes
+    path = _write_origins(course_dir, {"fc_11111111": f"thorough:{shared_sha}"})
+    before = path.read_bytes()
+    digest_a.write_text(digest_a.read_text() + "\nThe pages the file grew by.\n")
+
+    assert carry_thorough_markers(tmp_path, "Biology", {shared_sha: _sha(digest_a)}) is False
+
+    assert path.read_bytes() == before
+
+
+def test_carrying_markers_reads_no_deck_while_no_other_lecture_has_the_old_hash(
+    tmp_path: Path,
+):
+    from arbor_worker.skills.flashcards import carry_thorough_markers, load_study_origins
+
+    course_dir = _merge_course(tmp_path)
+    digest_a = course_dir / "digests" / "2026-08-15.md"
+    old_sha = _sha(digest_a)
+    (course_dir / "digests" / "2026-08-16.md").write_text("# Mitosis\n\nCells divide.\n")
+    path = _write_origins(course_dir, {"fc_11111111": f"thorough:{old_sha}"})
+    (course_dir / "study" / "flashcards.json").write_text("{not json")
+    digest_a.write_text(digest_a.read_text() + "\nThe pages the file grew by.\n")
+    new_sha = _sha(digest_a)
+
+    assert carry_thorough_markers(tmp_path, "Biology", {old_sha: new_sha}) is True
+
+    assert load_study_origins(path) == {"fc_11111111": f"thorough:{new_sha}"}
+
+
+def test_carrying_markers_leaves_origins_as_they_were_when_the_deck_is_unreadable(
+    tmp_path: Path,
+):
+    from arbor_worker.skills.flashcards import carry_thorough_markers
+
+    course_dir = _merge_course(tmp_path)
+    digest_a = course_dir / "digests" / "2026-08-15.md"
+    shared_sha = _sha(digest_a)  # the other lecture's digest has the same bytes
+    path = _write_origins(course_dir, {"fc_11111111": f"thorough:{shared_sha}"})
+    before = path.read_bytes()
+    (course_dir / "study" / "flashcards.json").write_text("{not json")
+    digest_a.write_text(digest_a.read_text() + "\nThe pages the file grew by.\n")
+
+    with pytest.raises(ValueError):
+        carry_thorough_markers(tmp_path, "Biology", {shared_sha: _sha(digest_a)})
+
+    assert path.read_bytes() == before

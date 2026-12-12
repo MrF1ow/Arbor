@@ -2147,3 +2147,66 @@ def test_a_change_during_prepare_leaves_nothing_cached_under_the_planned_hash(
     assert all(a.read_bytes() == b.read_bytes() for a, b in zip(cached, real_pages))
     # Bio's copy is left pending, as the user's new file.
     assert "Bio/x.pdf" in [p.path for p in build_plan(git_repo, settings).pending]
+
+
+# ---- the markers a grown lecture carried are committed with the digest that made them (D4) ----
+
+
+def _a_class_with_study_items_committed(git_repo: Path, make_pdf) -> Path:
+    course = _a_digested_and_committed_class(git_repo, make_pdf)
+    (course / "study").mkdir()
+    (course / "study" / "origins.json").write_text('{"version": 1, "items": {}}\n')
+    _git(git_repo, "add", "-A")
+    _git(git_repo, "commit", "-q", "-m", "study items")
+    return course
+
+
+def _the_digest_a_killed_job_rewrote(course: Path) -> None:
+    """A lecture grown in place, saved (the manifest names the digest's new hash) and not committed."""
+    from arbor_worker.hashing import hash_file
+
+    manifest = CourseManifest.load(course)
+    [digest_rel] = manifest.lectures()
+    digest = course / digest_rel
+    digest.write_text(digest.read_text() + "\nThe pages the file grew by.\n")
+    entry = manifest.get_lecture(digest_rel)
+    entry["digest_sha"] = hash_file(digest)
+    manifest.set_lecture(digest_rel, entry)
+    manifest.save()
+
+
+def test_a_modified_study_origins_file_is_owed_with_the_digest_a_killed_job_left(
+    git_repo: Path, make_pdf
+):
+    """A grown lecture's job writes `study/origins.json` (the carried markers) once the source is
+    saved, and commits at its end: a job killed between leaves it modified beside the saved
+    digest, and the next job's commit takes both."""
+    course = _a_class_with_study_items_committed(git_repo, make_pdf)
+    (course / "study" / "origins.json").write_text('{"version": 1, "items": {"fc_1": "full"}}\n')
+    _the_digest_a_killed_job_rewrote(course)
+
+    owed = _owed(git_repo, with_sources=True)
+
+    assert "Biology/study/origins.json" in owed
+    assert any(path.startswith("Biology/digests/") for path in owed)
+
+
+def test_a_modified_study_origins_file_is_not_owed_with_work_that_is_no_digest(
+    git_repo: Path, make_pdf
+):
+    course = _a_class_with_study_items_committed(git_repo, make_pdf)
+    (course / "study" / "origins.json").write_text('{"version": 1, "items": {"fc_1": "full"}}\n')
+    (course / "a.pdf").unlink()
+    _the_job_saved_its_manifest_and_its_commit_failed(course)
+
+    assert _owed(git_repo, with_sources=False) == ["Biology/a.pdf"]
+
+
+def test_a_modified_study_origins_file_alone_is_no_commit_owed(git_repo: Path, make_pdf):
+    """The study runs write it and commit it themselves: with no digest of a job's owed, a change
+    to it is not this job's to take."""
+    course = _a_class_with_study_items_committed(git_repo, make_pdf)
+    (course / "study" / "origins.json").write_text('{"version": 1, "items": {"fc_1": "full"}}\n')
+
+    assert _owed(git_repo, with_sources=False) == []
+    assert build_plan(git_repo, _fast_settings()).commit_owed == []

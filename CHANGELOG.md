@@ -13,6 +13,7 @@ Package version for the worker, desktop, and Tauri app. See [Version numbering](
 - **A changed file is no longer digested without your choice.** A file overwritten inside the class folder that no longer looks like its lecture's file waits in the update review as "Looks like a different file" with **New lecture** (digest it as a new lecture and keep the old one) or **Replace**, whatever the auto-update setting says. A Replace that was confirmed but not finished shows as "Replace not finished" with **Replace** or **Keep progress**. Confirm sends neither kind of row.
 - **Sources are named after their lectures.** A file kept beside another is renamed after its lecture's title once Arbor is idle (`Cell Respiration.pdf`), as Rename lecture would name it.
 - Libraries whose worker runs over SSH keep today's import and review: no choice dialog, no held-back files, no renaming.
+- **Update every machine that digests into a shared library.** A machine still on 0.6.2 keeps splitting a grown file into a new lecture, and when it edits a digest, this version rebuilds that lecture from the edited digest, so the next build summarises a summary.
 
 ## 0.6.2 — 2026-12-03
 

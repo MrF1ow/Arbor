@@ -87,6 +87,9 @@ class SelectedSource:
     replace_pending: bool = False
     # What `PendingSource.source_hash` was: the file the plan classified and chose ranges for.
     source_hash: str = ""
+    # What `PendingSource.content_status` was: a job for an SSH worker digests a `different` file
+    # with no `rebuild` flag, and the worker has to know it is another file (D23).
+    content_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -337,6 +340,13 @@ def owed_paths(
 
     The class notebook (`course_file`), when it has changed, goes with real work but is never
     work of its own: a hand edit of it alone is no commit owed.
+
+    So does the class's `study/origins.json`, when git sees it modified and a digest is owed: a job
+    that grew, edited, cut or shifted a lecture in place moves the lecture's thorough markers there
+    as soon as the source is saved, long before it commits, so a job killed in between leaves the
+    file changed beside the digest that made it. The next commit takes both: the grown digest never
+    sits in a commit beside markers that name the old one. With no digest owed it is the study
+    runs' file, which they commit themselves, and no commit is owed for it.
     """
     prefix = f"{course_rel}/"
     manifest_path = prefix + CourseManifest.FILENAME
@@ -379,6 +389,8 @@ def owed_paths(
     owed: list[Path] = []
     deleted_sources: list[Path] = []  # owed only with work of Arbor's on the manifest
     notebook_changed: Path | None = None
+    origins_changed: Path | None = None
+    origins_path = f"{prefix}study/origins.json"
     manifest_changed = False
     manifest_dirty = False
     for line in status.split("\0"):
@@ -390,6 +402,9 @@ def owed_paths(
         if course_file is not None and path == prefix + course_file:
             if "D" not in flags:
                 notebook_changed = Path(path)
+        elif path == origins_path:
+            if "M" in flags:
+                origins_changed = Path(path)
         elif path == manifest_path:
             manifest_changed = "D" not in flags and flags != "??"
             manifest_dirty = "D" not in flags
@@ -423,6 +438,8 @@ def owed_paths(
         owed.append(Path(manifest_path))
     if owed and notebook_changed is not None:
         owed.append(notebook_changed)
+    if origins_changed is not None and any(path.as_posix() in written_digests for path in owed):
+        owed.append(origins_changed)
     return owed
 
 
@@ -664,6 +681,7 @@ def apply_selections(
                 rebuild=p.rebuild,
                 replace_pending=p.replace_pending,
                 source_hash=p.source_hash,
+                content_status=p.content_status,
             )
         )
     return out
