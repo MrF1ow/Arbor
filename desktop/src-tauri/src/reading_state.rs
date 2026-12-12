@@ -187,6 +187,27 @@ pub(crate) fn write_reading_state_sync(
     write_state_atomically(&path, &state)
 }
 
+/// Delete one lecture's reading-state entry, which the app then shows as unread (RFC I5, Q30).
+/// `digest` is the library-wide ID, `<class>/digests/<file>.md`. Returns whether an entry was
+/// removed: a lecture with no entry, or no file at all, changes nothing and returns `false`, so
+/// a Replace that runs twice is safe. Takes the same lock as `write_reading_state_sync`.
+pub(crate) fn remove_reading_entry_sync(root: &str, digest: &str) -> Result<bool, String> {
+    validate_digest_path(digest)?;
+    let path = reading_state_path(root)?;
+    let _write_guard = READING_STATE_WRITE_LOCK
+        .lock()
+        .map_err(|e| format!("reading state write lock poisoned: {e}"))?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut state = load_state_file(&path);
+    if state.digests.remove(digest).is_none() {
+        return Ok(false);
+    }
+    write_state_atomically(&path, &state)?;
+    Ok(true)
+}
+
 #[tauri::command]
 pub async fn read_reading_state(root: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || read_reading_state_sync(&root))
@@ -248,6 +269,46 @@ mod tests {
         let state = read_reading_state_sync(&root_s).unwrap();
         let entry = state.get(digest).unwrap();
         assert_eq!(entry.get("fraction").and_then(|v| v.as_f64()), Some(0.4));
+    }
+
+    #[test]
+    fn removing_a_lecture_deletes_only_its_entry_so_it_reads_as_unread() {
+        let _git = GitIdentityTestGuard::new();
+        let root = temp_root("remove-entry");
+        let root_s = root_str(&root);
+        let gone = "Bio/digests/2026-01-01.md";
+        let kept = "Bio/digests/2026-01-02.md";
+        write_reading_state_sync(&root_s, gone.into(), 0.95).unwrap();
+        write_reading_state_sync(&root_s, kept.into(), 0.4).unwrap();
+
+        assert!(remove_reading_entry_sync(&root_s, gone).unwrap());
+
+        let state = read_reading_state_sync(&root_s).unwrap();
+        let entries = state.as_object().unwrap();
+        assert!(!entries.contains_key(gone), "the replaced lecture reads as unread");
+        assert_eq!(
+            entries.get(kept).and_then(|v| v.get("fraction")).and_then(|v| v.as_f64()),
+            Some(0.4),
+            "another lecture's entry is untouched"
+        );
+        // Safe to run twice (RFC I5): a second removal finds nothing and says so.
+        assert!(!remove_reading_entry_sync(&root_s, gone).unwrap());
+    }
+
+    #[test]
+    fn removing_an_entry_that_was_never_written_creates_no_file() {
+        let _git = GitIdentityTestGuard::new();
+        let root = temp_root("remove-missing");
+        let root_s = root_str(&root);
+        assert!(!remove_reading_entry_sync(&root_s, "Bio/digests/a.md").unwrap());
+        assert!(!reading_state_path(&root_s).unwrap().exists());
+    }
+
+    #[test]
+    fn removing_an_entry_rejects_an_invalid_digest_path() {
+        let root = temp_root("remove-invalid");
+        let root_s = root_str(&root);
+        assert!(remove_reading_entry_sync(&root_s, "../x.md").is_err());
     }
 
     #[test]

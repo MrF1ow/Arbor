@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -30,6 +31,13 @@ def load_manifest(path: Path) -> StudyManifest:
 
 
 def write_manifest(path: Path, manifest: StudyManifest) -> None:
-    path.write_text(
-        json.dumps(manifest.model_dump(mode="json"), indent=2) + "\n"
-    )
+    """Write the manifest whole or not at all: to a temp file, then renamed over `path`, as
+    the other study files are. A kill inside a plain write leaves an empty file, which every
+    later generate and Replace refuses to read."""
+    payload = json.dumps(manifest.model_dump(mode="json"), indent=2) + "\n"
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    try:
+        tmp.write_text(payload)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)

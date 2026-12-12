@@ -4,6 +4,13 @@ import { homeDir } from "@tauri-apps/api/path";
 import { confirm as tauriConfirm, open as tauriOpen } from "@tauri-apps/plugin-dialog";
 
 import { hasTauriInvoke, TAURI_UNAVAILABLE } from "~/domain/tauri";
+import type {
+  AutoNamesResult,
+  ImportCheck,
+  LibraryShowResult,
+  ReplaceLectureResult,
+  SourceMove,
+} from "~/domain/types";
 
 /** `start_chat` input added by the PR 138 backend: scope the answer to lectures, or focus on one passage. */
 export type StartChatScope = {
@@ -34,11 +41,13 @@ export type Command =
   | "app_update_install"
   | "app_update_status"
   | "append_card"
+  | "apply_auto_names"
   | "rename_lecture"
   | "append_chat_thread_lines"
   | "cancel_all_jobs"
   | "cancel_job"
   | "check_auth"
+  | "classify_import"
   | "create_chat_thread"
   | "delete_all_chat_threads"
   | "delete_chat_thread"
@@ -54,6 +63,7 @@ export type Command =
   | "init_arbor_db"
   | "init_knowledge_repo"
   | "join_library"
+  | "keep_progress"
   | "library_set_members"
   | "library_set_provider"
   | "library_show"
@@ -74,6 +84,7 @@ export type Command =
   | "read_study_json"
   | "read_sync_conflict"
   | "reindex_knowledge"
+  | "replace_lecture"
   | "save_knowledge_settings"
   | "search_knowledge"
   | "save_settings"
@@ -101,6 +112,7 @@ export type Command =
   | "sync_now"
   | "sync_resolve"
   | "sync_set_remote"
+  | "split_source"
   | "sync_set_shared"
   | "sync_show"
   | "sync_states"
@@ -119,6 +131,11 @@ function normalizeInvokeError(error: unknown): Error {
   return new Error(String(error));
 }
 
+/** The text of a rejected command: the plain string it rejected with, shown as it is worded. */
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export async function invoke<T>(cmd: Command, args?: Record<string, unknown>): Promise<T> {
   if (!hasTauriInvoke(globalThis)) {
     return rejectUnavailable();
@@ -128,6 +145,59 @@ export async function invoke<T>(cmd: Command, args?: Record<string, unknown>): P
   } catch (error) {
     throw normalizeInvokeError(error);
   }
+}
+
+/**
+ * Check picked files against the class's sources by name and content (RFC I4). Reads only.
+ * Rejects with "Not available with a remote worker yet" on an SSH worker. The caller doesn't ask
+ * when it knows the worker is SSH; when it doesn't know, this refusal stops the import.
+ */
+export function classifyImport(
+  root: string,
+  course: string,
+  paths: string[],
+  subfolder?: string | null,
+): Promise<ImportCheck[]> {
+  return invoke<ImportCheck[]>("classify_import", {
+    root,
+    course,
+    paths,
+    ...(subfolder ? { subfolder } : {}),
+  });
+}
+
+/**
+ * Replace a lecture: its reading state, cards, quiz questions, the confirming user's progress and
+ * title are removed and its source is flagged for a full rebuild (RFC I5, D18). `digest` is
+ * `digests/<stem>.md`. Rejects with a plain string (a job runs in the library, a sync holds it,
+ * the file has more than one lecture, ...): show it, don't parse it.
+ */
+export function replaceLecture(
+  root: string,
+  course: string,
+  digest: string,
+): Promise<ReplaceLectureResult> {
+  return invoke<ReplaceLectureResult>("replace_lecture", { root, course, digest });
+}
+
+/** New lecture: move a source to `<name>-2.<ext>` so the next update digests it as a new file (RFC I8). */
+export function splitSource(root: string, course: string, path: string): Promise<SourceMove> {
+  return invoke<SourceMove>("split_source", { root, course, path });
+}
+
+/** Keep progress on a "Replace not finished" source: its flag becomes a rebuild (RFC I8). */
+export async function keepProgress(root: string, course: string, path: string): Promise<void> {
+  await invoke("keep_progress", { root, course, path });
+}
+
+/** The library's name, members and the user's role in it, or `{present: false}` for a folder with none. */
+export function libraryShow(root: string): Promise<LibraryShowResult> {
+  return invoke<LibraryShowResult>("library_show", { root });
+}
+
+/** Name flagged sources after their lectures' titles (RFC I9). */
+export function applyAutoNames(root: string): Promise<AutoNamesResult> {
+  return invoke<AutoNamesResult>("apply_auto_names", { root });
 }
 
 export function listen<T>(

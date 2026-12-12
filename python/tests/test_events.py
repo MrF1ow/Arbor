@@ -102,3 +102,21 @@ def test_lecture_events_removed():
     assert not hasattr(EventEmitter, "lecture_started")
     assert not hasattr(EventEmitter, "lecture_done")
     assert not hasattr(EventEmitter, "lecture_failed")
+
+
+def test_parts_dropped_and_parts_reseeded_events_carry_the_lecture():
+    # RFC Q36: the part steps of a lecture's job, beside the synthesis events.
+    buf = io.StringIO()
+    em = EventEmitter(buf)
+    em.synthesis_started(course_dir="Bio", chunk_count=3, part_count=3)
+    em.parts_dropped(course_dir="Bio", digest_file="digests/2026-08-12.md", count=2)
+    em.parts_reseeded(course_dir="Bio", digest_file="digests/2026-08-12.md")
+
+    started, dropped, reseeded = parse_lines(buf.getvalue())
+    assert started["part_count"] == 3
+    assert (dropped["type"], dropped["digest_file"], dropped["count"]) == (
+        "parts_dropped", "digests/2026-08-12.md", 2
+    )
+    assert (reseeded["type"], reseeded["digest_file"]) == (
+        "parts_reseeded", "digests/2026-08-12.md"
+    )

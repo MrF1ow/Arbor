@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 from arbor_worker.alignment import PageRange
 from arbor_worker.auth import AuthResult, check_codex_auth
 from arbor_worker.cache import ensure_gitignored
+from arbor_worker.errors import ArborError
 from arbor_worker.events import EventEmitter
 from arbor_worker.gitstate import (
     GitStateError,
@@ -207,6 +209,17 @@ def _load_courses(plan_path: str | None) -> list[str] | None:
     return [str(c) for c in courses]
 
 
+def _load_remote(plan_path: str | None) -> bool:
+    """Whether the plan file says the job is for an SSH worker: a top-level `"remote": true`.
+
+    Rust writes it beside `selections` and `courses` (D23, Q216); the worker skips the hold-back of
+    a `different` file when it is set. Absent or anything but `true` is a local job.
+    """
+    if not plan_path:
+        return False
+    return json.loads(Path(plan_path).read_text()).get("remote") is True
+
+
 def _load_selections(plan_path: str | None) -> dict[str, list[PageRange] | None]:
     if not plan_path:
         return {}
@@ -227,11 +240,32 @@ def _parse_range(raw) -> PageRange:
 
 
 def cmd_plan_update(args) -> int:
+    from arbor_worker.gitstate import jobs_running, repo_lock
+    from arbor_worker.lecture_rename import recover_moves
+    from arbor_worker.library import LibraryError, assert_can_write
     from arbor_worker.planning import build_plan, plan_to_dict
+    from arbor_worker.source_flags import pending_moves
 
     root = Path(args.root)
     settings = load_settings(root)
-    print(json.dumps(plan_to_dict(build_plan(root, settings))))
+    # Asking for a plan settles the moves a killed worker left half done (RFC D19), unless a job
+    # runs: it holds its classes' files, so a class with a move to settle is only held back. With
+    # no job running it also commits what it settles, as every flow that moves a source does: the
+    # desktop's jobs run one class at a time, so a job for another class would leave this class's
+    # moved files uncommitted and sync would refuse the tree. The job check is made under the repo
+    # lock, which a job takes before it starts.
+    # A plan is still a read for a library the user cannot write (a viewer, or a read-only file
+    # system, where not even the repo lock can be opened): nothing is settled there, and the class
+    # with a move to settle is held out of the plan, as while a job runs.
+    if pending_moves(root):
+        try:
+            assert_can_write(root)
+            with repo_lock(root):
+                if not jobs_running(root):
+                    recover_moves(root)  # a class it cannot finish stays held out of the plan below
+        except (LibraryError, OSError):
+            pass
+    print(json.dumps(plan_to_dict(build_plan(root, settings, recover=False))))
     return 0
 
 
@@ -269,6 +303,7 @@ def cmd_update(args) -> int:
             courses=_load_courses(getattr(args, "plan", None)),
             cancel_file=cancel_file,
             commit=not args.no_commit,
+            hold_back_different=not _load_remote(getattr(args, "plan", None)),
         )
     except Exception as e:
         emitter.error(message=str(e), **provider_failure_event_fields(e))
@@ -1892,11 +1927,16 @@ def cmd_course_meta(args) -> int:
     return 0
 
 
+def _lecture_command_errors() -> tuple[type[Exception], ...]:
+    """What `rename-lecture`, `apply-auto-names` and `split-source` refuse with: each ends in one
+    line on stderr and exit 1, never a traceback."""
+    from arbor_worker.lecture_rename import LECTURE_COMMAND_ERRORS
+
+    return LECTURE_COMMAND_ERRORS
+
+
 def cmd_rename_lecture(args) -> int:
-    from arbor_worker.gitstate import GitStateError
-    from arbor_worker.lecture_rename import LectureRenameError, rename_lecture
-    from arbor_worker.course_meta import CourseMetaError
-    from arbor_worker.library import LibraryError
+    from arbor_worker.lecture_rename import rename_lecture
 
     try:
         result = rename_lecture(
@@ -1906,7 +1946,310 @@ def cmd_rename_lecture(args) -> int:
             args.title,
             rename_source=not args.keep_source_name,
         )
-    except (LectureRenameError, CourseMetaError, LibraryError, GitStateError, OSError) as error:
+    except _lecture_command_errors() as error:
+        print(" ".join(str(error).split()), file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_apply_auto_names(args) -> int:
+    """`apply-auto-names`: name each flagged source after its lecture's title and print the
+    moves as `[{from, to}]` (RFC I9). Prints `[]` when nothing moved, a job runs included.
+
+    A source that can't be named doesn't stop the others. When any fails the exit code is 1, one
+    line on stderr says why for each of them, and the moves made are still printed (when there are
+    any): those sources keep their flag, so the next idle tries them again."""
+    from arbor_worker.lecture_rename import AutoNameIncomplete, apply_auto_names
+
+    try:
+        result = apply_auto_names(Path(args.root))
+    except AutoNameIncomplete as incomplete:
+        if incomplete.moved:
+            print(json.dumps(incomplete.moved))
+        for _path, line in incomplete.failures:
+            print(line, file=sys.stderr)
+        return 1
+    except _lecture_command_errors() as error:
+        print(" ".join(str(error).split()), file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_split_source(args) -> int:
+    """`split-source`: New lecture. Move a source of the class to `<name>-2.<ext>` and print
+    `{from, to}` (RFC I8). The desktop runs it as a library-wide job, so no job check here."""
+    from arbor_worker.lecture_rename import split_source
+
+    try:
+        result = split_source(Path(args.root), args.course, args.path)
+    except _lecture_command_errors() as error:
+        print(" ".join(str(error).split()), file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+# Every study file a Replace can change. The commit looks at all of them, not only at the ones
+# this run changed: a run that stopped before its commit already changed some, so a second
+# run's plan has nothing left to write there while they are still uncommitted.
+REPLACE_STUDY_FILES = ("flashcards.json", "quiz.json", "concepts.json", "manifest.json", "origins.json")
+
+
+class LectureReplaceError(ArborError):
+    """`replace-lecture` refused: the lecture, its source or its files can't be replaced."""
+
+    code = "LECTURE_REPLACE_REFUSED"
+
+
+def _plan_replace(root: Path, course: str, key: str):
+    """Everything `replace_lecture` checks, and the study removal it plans. Reads only, so a
+    refusal changes nothing on disk."""
+    from arbor_worker.course_manifest import CourseManifest
+    from arbor_worker.lecture_rename import is_inside_library
+    from arbor_worker.skills.lecture_reset import plan_study_removal
+    from arbor_worker.source_flags import _read_raw, flags_path
+    from arbor_worker.study_progress import assert_progress_readable
+    from arbor_worker.sync import _merge_in_progress, _rebase_in_progress
+
+    course_dir = root / course
+    if not (course_dir / key).is_file():
+        raise LectureReplaceError(f"Lecture not found: {course}/{key}")
+    not_a_manifest = f"Couldn't read {course}/arbor-course.json: it isn't a course manifest."
+    try:
+        manifest = CourseManifest.load(course_dir)
+        all_records = manifest.records()
+    except (OSError, ValueError) as error:
+        raise LectureReplaceError(f"Couldn't read {course}/arbor-course.json: {' '.join(str(error).split())}")
+    except (TypeError, AttributeError):  # valid JSON of another shape: [], {"records": 5}
+        raise LectureReplaceError(not_a_manifest)
+    if not all(isinstance(r, dict) for r in all_records):
+        raise LectureReplaceError(not_a_manifest)
+    records = [r for r in all_records if r.get("digest_file") == key]
+    source_rel = records[-1].get("source_path") if records else None
+    if not isinstance(source_rel, str) or not source_rel:
+        raise LectureReplaceError("This lecture has no source file to rebuild it from.")
+    # Only digest files on disk are lectures: deleting the extra lecture's file lifts this.
+    lectures = {
+        r.get("digest_file")
+        for r in all_records
+        if r.get("source_path") == source_rel
+        and isinstance(r.get("digest_file"), str)
+        and (course_dir / r["digest_file"]).is_file()
+    }
+    if lectures - {key}:
+        raise LectureReplaceError(
+            "This file has more than one lecture. Delete the extra lecture's file first"
+        )
+    if not is_inside_library(root, source_rel):
+        # The manifest is a file anyone can edit: a path that points elsewhere must not stand
+        # in for the lecture's source, and no flag is keyed by it.
+        raise LectureReplaceError("The lecture's source file isn't inside the library.")
+    if not (root / source_rel).is_file():
+        # Replace only runs once the new file is in place (Q42): without it there is
+        # nothing to rebuild from, and the cards would be removed for good.
+        raise LectureReplaceError(
+            "The lecture's source file isn't in the library. Import the new file before replacing the lecture."
+        )
+    # Git refuses the commit that ends a Replace in each of these states, after the removals are
+    # written: a sync that stopped on a conflict leaves a merge or rebase open (the library is on
+    # hold), a cherry-pick or revert can be left open, and a crashed git leaves its index lock.
+    git_dir = root / ".git"
+    if _merge_in_progress(root) or _rebase_in_progress(root):
+        raise LectureReplaceError(
+            "The library has an unfinished merge or rebase. Finish or abort it, then replace the lecture."
+        )
+    if (git_dir / "CHERRY_PICK_HEAD").exists() or (git_dir / "REVERT_HEAD").exists():
+        raise LectureReplaceError(
+            "The library has an unfinished cherry-pick or revert. Finish or abort it, then replace the lecture."
+        )
+    if (git_dir / "index.lock").exists():
+        raise LectureReplaceError(
+            "Another git command is running, or one stopped and left .git/index.lock. "
+            "Wait for it, or remove that file if none is running, then replace the lecture."
+        )
+    assert_progress_readable(root, course)
+    # The flags change last, after the removals are committed: a damaged file found then
+    # would leave the cards gone and the rebuild never flagged. `update_flags` refuses a
+    # damaged file the same way, so check it now, while a refusal still changes nothing.
+    _read_raw(flags_path(root), strict=True)
+    return source_rel, plan_study_removal(course_dir, course, key)
+
+
+def replace_lecture(
+    root: Path,
+    course: str,
+    digest: str,
+    *,
+    now=None,
+    runner=subprocess.run,
+) -> dict:
+    """Reset one lecture so it can be rebuilt from a new file (RFC I5, D4, D18).
+
+    Removes the lecture's cards, quiz questions and concept-map entries, this user's progress
+    for them and the lecture's hand-set title; appends a `lecture_reset` row to this machine's
+    history; commits what changed as `lecture: replace <class>/<digest>`; then swaps the
+    source's `replace_pending` flag for `rebuild`. The flags change last, so a run that fails
+    leaves `replace_pending` set and can simply be run again. The digest, its parts and the
+    manifest are not touched: the rebuild replaces them.
+
+    Whether a job runs is the caller's check (the desktop registers this command as a
+    library-wide job), so it is not looked at here.
+
+    Lock order, which every taker of two of these locks must keep: `progress_lock` (this
+    class), then `repo_lock` (the library's git lock), then `study_artifact_lock`, with the
+    flags file's own lock last and held only inside `update_flags`. `study-plan toggle` holds
+    `progress_lock` while its commit takes `repo_lock`; none of these locks has a timeout, so
+    taking `repo_lock` first and `progress_lock` second would deadlock against a toggle.
+    The study lock is held from the second plan of the new deck, quiz and map to the commit,
+    so a card `append-card` adds meanwhile waits for it and lands on the new deck (it holds
+    that lock for its own writes only, and commits after releasing it, so it never waits for
+    `repo_lock` while holding it).
+    """
+    from arbor_worker.course_meta import (
+        COURSES_REL,
+        _COURSE_META_LOCK,
+        _courses_path,
+        _is_git_work_tree,
+        _read_full_document,
+        _validate_path_component,
+        _write_courses_atomic,
+    )
+    from arbor_worker.gitstate import commit_batch
+    from arbor_worker.lecture_rename import _finish_earlier_moves, digest_key
+    from arbor_worker.library import assert_can_write
+    from arbor_worker.machine import machine_id
+    from arbor_worker.skills.lecture_reset import lecture_study_removal
+    from arbor_worker.source_flags import update_flags
+    from arbor_worker.study_progress import (
+        history_file_path,
+        lecture_removed_ids_unlocked,
+        progress_lock,
+        progress_path,
+        remove_lecture_progress_unlocked,
+        reset_lecture_history,
+    )
+
+    root = Path(root)
+    _validate_path_component(course, "course name")
+    key = digest_key(course, digest)
+    assert_can_write(root, runner)
+    _plan_replace(root, course, key)  # refuse before taking any lock
+
+    with progress_lock(root, course), repo_lock(root):
+        # A move a killed worker left in this class is finished first (D15, D19): left for later,
+        # it would pin its old title back on the lecture this Replace resets.
+        _finish_earlier_moves(root, course, runner)
+        source_rel, planned = _plan_replace(root, course, key)  # again: a sync may have run since
+        # The row names every id the Replace removes, this user's old progress entries too: it is
+        # what other users' readers use to skip their own entries for the same items.
+        removed_cards, removed_questions = lecture_removed_ids_unlocked(
+            root, course, key, card_ids=planned.cards, question_ids=planned.questions
+        )
+        reset_lecture_history(
+            root, course, key, now=now, card_ids=removed_cards, question_ids=removed_questions
+        )
+        progress = remove_lecture_progress_unlocked(
+            root, course, key, card_ids=planned.cards, question_ids=planned.questions
+        )
+        # Planned again, and written, under one hold of the study lock (see the lock order
+        # above): a card `append-card` added since `planned` is in this plan, not overwritten.
+        with lecture_study_removal(root, root / course, course, key) as study:
+            study.apply()
+            with _COURSE_META_LOCK:
+                courses_path = _courses_path(root)
+                doc = _read_full_document(courses_path)
+                entry = doc["courses"].get(course)
+                titles = entry.get("titles") if isinstance(entry, dict) else None
+                if isinstance(titles, dict) and key in titles:
+                    titles = {k: v for k, v in titles.items() if k != key}
+                    entry = {k: v for k, v in entry.items() if k != "titles"}
+                    if titles:
+                        entry["titles"] = titles
+                    doc["courses"][course] = entry
+                    _write_courses_atomic(courses_path, doc)
+            try:
+                from arbor_worker.indexer import index_courses
+
+                index_courses(root, [course])
+            except Exception:  # noqa: BLE001 - the search index is a cache; the rebuild's update refreshes it
+                pass
+            if _is_git_work_tree(root, runner):
+                candidates = [
+                    COURSES_REL,
+                    progress_path(root, course).relative_to(root),
+                    Path(course) / "study" / "progress.json",  # the pre-per-user file, moved aside on first read
+                    history_file_path(root, course, machine_id(root)).relative_to(root),
+                    *(Path(course) / "study" / name for name in REPLACE_STUDY_FILES),
+                ]
+                # Only paths git sees a change in: an untracked file or an ignored one would
+                # make `git add` fail, and a path this run left alone has nothing to commit.
+                changed = [p for p in candidates if path_has_pending_changes(root, p, runner=runner)]
+                if changed:
+                    commit_batch(root, changed, f"lecture: replace {course}/{key}", runner=runner)
+        update_flags(root, source_rel, set=["rebuild"], clear=["replace_pending"])
+    return {
+        "digest_file": key,
+        "removed": {
+            "cards": len(study.cards),
+            "questions": len(study.questions),
+            "nodes": study.nodes,
+            "progress": progress,
+        },
+    }
+
+
+def cmd_replace_lecture(args) -> int:
+    from arbor_worker.course_meta import CourseMetaError
+    from arbor_worker.lecture_rename import LectureRenameError
+    from arbor_worker.library import LibraryError
+    from arbor_worker.study_progress import StudyProgressError, parse_utc_now
+
+    try:
+        now = parse_utc_now(args.now) if getattr(args, "now", None) else None
+        result = replace_lecture(Path(args.root), args.course, args.digest, now=now)
+    except (
+        ArborError,
+        LectureRenameError,
+        CourseMetaError,
+        LibraryError,
+        GitStateError,
+        StudyProgressError,
+        OSError,
+        ValueError,
+    ) as error:
+        print(" ".join(str(error).split()), file=sys.stderr)
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
+def cmd_classify_import(args) -> int:
+    """Print the I4 content check for each file in `--files-file`. Reads only (D17)."""
+    from arbor_worker.errors import ArborError
+    from arbor_worker.import_check import classify_import
+
+    try:
+        paths = json.loads(Path(args.files_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print(f"Couldn't read the files list: {error}", file=sys.stderr)
+        return 1
+    if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+        print("The files list must be a JSON array of paths.", file=sys.stderr)
+        return 1
+    root = Path(args.root)
+    try:
+        settings = load_settings(root)
+    except (OSError, ValueError) as error:
+        print(f"Couldn't read the library's settings: {error}", file=sys.stderr)
+        return 1
+    except AttributeError:  # valid JSON that is not an object has no keys to read
+        print("Couldn't read the library's settings: settings.json is not a JSON object", file=sys.stderr)
+        return 1
+    try:
+        result = classify_import(root, args.course, paths, args.subfolder, settings)
+    except (ArborError, OSError) as error:
         print(str(error), file=sys.stderr)
         return 1
     print(json.dumps(result))

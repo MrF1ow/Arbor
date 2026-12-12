@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Literal, Sequence
 
@@ -45,6 +46,46 @@ def align_fingerprints(
 
     dirty = [j + 1 for j, used in enumerate(participating) if not used]
     return AlignmentResult("changed", _merge_ranges(dirty), matched_fraction)
+
+
+@dataclass(frozen=True)
+class OldPageMatch:
+    """Where the digested pages of an old file sit in a new file (RFC D9, D12).
+
+    A stored fingerprint that is empty marks a page that was never digested, so it
+    counts for nothing, for or against.
+    """
+
+    digested: int  # old pages that carry a fingerprint
+    inside: int  # of those, how many have a page number within the new file
+    in_place: int  # of those, how many equal the new file's page of the same number
+    # The digested pages appear in the new file in the same order, at any page numbers,
+    # and the alignment is unique: an insert or a delete moved them. True for alignment
+    # status `changed` too, where at least 0.8 of them appear and the rest were edited.
+    found_in_order: bool
+
+
+def match_old_pages(
+    stored: Sequence[str],
+    current: Sequence[str],
+    ignore: Collection[str] = (),
+) -> OldPageMatch:
+    """`ignore` holds fingerprints that say nothing about a page (the hash of no text, for
+    a picture-only slide, or one that repeats among the stored pages, like a blank render;
+    see `page_fingerprints.uninformative_fingerprints`): a stored page with one counts as
+    never digested, and since no digested page has one, a new page with one never matches
+    (C33, C40)."""
+    stored_fps = list(stored)
+    current_fps = list(current)
+    digested_at = [i for i, fp in enumerate(stored_fps) if fp and fp not in ignore]
+    inside = [i for i in digested_at if i < len(current_fps)]
+    in_place = [i for i in inside if stored_fps[i] == current_fps[i]]
+
+    found = False
+    if digested_at:
+        aligned = align_fingerprints([stored_fps[i] for i in digested_at], current_fps)
+        found = aligned.status != "ambiguous"
+    return OldPageMatch(len(digested_at), len(inside), len(in_place), found)
 
 
 def _lcs_current_participation(

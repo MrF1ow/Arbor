@@ -370,3 +370,106 @@ def test_merge_covered_lecture_still_takes_fresh_questions_already_in_pack(
     assert origins[scoped_id] == "full"
     assert origins[stable_id] == "full"
     assert added == []
+
+
+# --- a lecture rewritten in place carries its thorough markers to its new hash ---------
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_pack(course_dir: Path, *questions: dict) -> list[str]:
+    """`study/quiz.json` holding these questions, as a run leaves it; returns their ids."""
+    pack = _skill().validate(_pack(*questions))
+    (course_dir / "study").mkdir(exist_ok=True)
+    (course_dir / "study" / "quiz.json").write_text(pack.model_dump_json(by_alias=True))
+    return [question.id for question in pack.questions]
+
+
+def test_carried_markers_keep_the_thorough_question_and_its_id_through_a_normal_merge(
+    tmp_path: Path,
+):
+    from arbor_worker.skills.flashcards import (
+        carry_thorough_markers,
+        load_study_origins,
+        thorough_origin,
+        write_study_origins,
+    )
+    from arbor_worker.skills.quiz import merge_full_run_pack
+
+    course_dir = _merge_course(tmp_path)
+    digest = course_dir / "digests" / "2026-08-15.md"
+    (course_dir / "digests" / "2026-08-16.md").write_text("# Mitosis\n\nCells divide.\n")
+    old_sha = _sha(digest)
+    thorough = _question("Where does glycolysis occur?", digest=_LEC_A)
+    synthesis = _question("How do glycolysis and the Krebs cycle connect?", digest=_LEC_A)
+    thorough_id = _qid(thorough["prompt"], _LEC_A)
+    synthesis_id = _qid(synthesis["prompt"], _LEC_A)
+    path = course_dir / "study" / "origins.json"
+    write_study_origins(
+        path,
+        {
+            thorough_id: thorough_origin("thorough", old_sha),
+            synthesis_id: thorough_origin("synthesis", old_sha),
+        },
+    )
+    digest.write_text(digest.read_text() + "\nThe pages the file grew by.\n")  # rewritten in place
+    new_sha = _sha(digest)
+
+    assert carry_thorough_markers(tmp_path, "Biology", {old_sha: new_sha}) is True
+
+    origins = load_study_origins(path)
+    assert origins == {
+        thorough_id: thorough_origin("thorough", new_sha),
+        synthesis_id: thorough_origin("synthesis", new_sha),
+    }
+    skill = _skill()
+    merged, _, added = merge_full_run_pack(
+        skill.validate(_pack(_question("Which site hosts glycolysis?", digest=_LEC_A))),
+        skill.validate(_pack(thorough, synthesis)),
+        origins,
+        course_dir,
+        lecture_hashes={_LEC_A: new_sha},
+    )
+    assert [q.id for q in merged.questions] == [thorough_id, synthesis_id]
+    assert added == []
+
+
+def test_carrying_markers_leaves_the_questions_of_another_lecture_with_the_same_hash(
+    tmp_path: Path,
+):
+    from arbor_worker.skills.flashcards import (
+        carry_thorough_markers,
+        load_study_origins,
+        thorough_origin,
+        write_study_origins,
+    )
+
+    course_dir = _merge_course(tmp_path)
+    digest_a = course_dir / "digests" / "2026-08-15.md"
+    digest_b = course_dir / "digests" / "2026-08-16.md"
+    digest_b.write_bytes(digest_a.read_bytes())  # byte-identical digests share one hash
+    shared_sha = _sha(digest_a)
+    question_a = _question("Where does glycolysis occur?", digest=_LEC_A)
+    question_b = _question("Where does the Krebs cycle occur?", digest=_LEC_B)
+    id_a, id_b = _write_pack(course_dir, question_a, question_b)
+    path = course_dir / "study" / "origins.json"
+    write_study_origins(
+        path,
+        {
+            id_a: thorough_origin("thorough", shared_sha),
+            id_b: thorough_origin("thorough", shared_sha),
+        },
+    )
+    digest_a.write_text(digest_a.read_text() + "\nThe pages the file grew by.\n")
+    grown_sha = _sha(digest_a)
+
+    assert carry_thorough_markers(tmp_path, "Biology", {shared_sha: grown_sha}) is True
+
+    assert load_study_origins(path) == {
+        id_a: thorough_origin("thorough", grown_sha),
+        id_b: thorough_origin("thorough", shared_sha),
+    }

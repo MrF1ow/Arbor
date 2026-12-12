@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from arbor_worker.cache import ensure_gitignored
+from arbor_worker.hashing import hash_file
 from arbor_worker.schemas.study.digest import normalize_study_digest
 from arbor_worker.study_progress import validate_course_name
 from arbor_worker.schemas.study.flashcards import Flashcard, FlashcardDeck
@@ -356,6 +357,92 @@ def parse_thorough_origin(origin: str) -> tuple[str, str] | None:
     return None
 
 
+def _lectures_items_cite(root: Path, course: str) -> dict[str, str]:
+    """Item id -> the lecture (``digests/x.md``) it cites, for the class's cards and questions.
+
+    Read as plain JSON, not through the models: only an id and the digest an item cites are
+    wanted, and an item that doesn't name both is left out. A file that isn't JSON raises
+    ``ValueError``.
+    """
+    cited: dict[str, str] = {}
+    for name, key in (("flashcards.json", "cards"), ("quiz.json", "questions")):
+        path = root / course / "study" / name
+        if not path.is_file():
+            continue
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        items = payload.get(key) if isinstance(payload, dict) else None
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            source = item.get("source")
+            digest = source.get("digest") if isinstance(source, dict) else None
+            if isinstance(item.get("id"), str) and isinstance(digest, str):
+                cited[item["id"]] = digest_file_rel(course, digest)
+    return cited
+
+
+def carry_thorough_markers(root: Path, course: str, rewritten: dict[str, str]) -> bool:
+    """Move a rewritten lecture's thorough and synthesis markers to its new hash.
+
+    A digest job that grows or patches a lecture in place writes the same ``digests/x.md`` again,
+    so the hash its thorough items were marked with no longer matches and the next normal run
+    would drop them (``merge_full_run_deck``, ``merge_full_run_pack``). The lecture is still the
+    one those items were made for, so ``rewritten`` (the old sha256 of a digest -> its new one)
+    carries the items' markers over, and with them their ids and the progress kept under them.
+    An item whose marker names another hash, such as one made before an edit the user made by
+    hand to the digest, is stale and stays so.
+
+    Per lecture, like the merges, which keep an item by its lecture and its hash: when another
+    lecture's digest still has an old sha256 (two lectures with the same bytes, one of them
+    rewritten), the markers of that hash can't be told apart, so the class's cards and questions
+    say which lecture each item cites, and only the items of a lecture that now hashes to the new
+    sha256 move. An item they don't place stays. Otherwise the hash alone is enough and no deck
+    is read.
+
+    Done under the class's study lock, like every write to ``study/origins.json``. Returns whether
+    the file changed; no file, or none of these hashes in it, changes nothing. Raises ``OSError``
+    or ``ValueError`` when a file can't be read or the origins can't be written, and then leaves
+    the origins as they were.
+    """
+    course_dir = root / course
+    path = course_dir / "study" / "origins.json"
+    if not rewritten or not path.is_file():
+        return False
+    with study_artifact_lock(root, course):
+        origins = load_study_origins(path)
+        due = {
+            item_id: marker
+            for item_id, origin in origins.items()
+            if (marker := parse_thorough_origin(origin)) is not None and marker[1] in rewritten
+        }
+        if not due:
+            return False
+        lecture_hashes = _digest_hashes(course_dir)
+        shared = {old for _, old in due.values()} & set(lecture_hashes.values())
+        cited = _lectures_items_cite(root, course) if shared else {}
+        changed = False
+        for item_id, (kind, old_sha256) in due.items():
+            new_sha256 = rewritten[old_sha256]
+            if old_sha256 in shared and lecture_hashes.get(cited.get(item_id, "")) != new_sha256:
+                continue  # another lecture's item, or one no deck places: it keeps its marker
+            origins[item_id] = thorough_origin(kind, new_sha256)
+            changed = True
+        if changed:
+            write_study_origins(path, origins)
+    return changed
+
+
+def _digest_hashes(course_dir: Path) -> dict[str, str]:
+    """``digests/x.md`` -> the sha256 of each lecture digest the class has now."""
+    hashes: dict[str, str] = {}
+    for digest in sorted((course_dir / "digests").glob("*.md")):
+        try:
+            hashes[f"digests/{digest.name}"] = hash_file(digest)
+        except OSError:
+            continue
+    return hashes
+
+
 def fresh_item_origin(
     item_id: str,
     digest_rel: str,
@@ -546,6 +633,22 @@ def merge_full_run_deck(
             del new_origins[item_id]
     added = [card.id for card in merged_cards if card.id not in prior_ids]
     return fresh.model_copy(update={"cards": merged_cards}), new_origins, added
+
+
+def remove_lecture_cards(
+    deck: FlashcardDeck, course: str, digest_key: str
+) -> tuple[FlashcardDeck | None, list[str]]:
+    """The deck without the cards whose source is the lecture `digest_key` (`digests/x.md`),
+    and the removed ids. The deck is None when no card is left: the schema refuses an empty
+    one, so the caller deletes the file. A deck with nothing to remove comes back as it was.
+    """
+    kept = [c for c in deck.cards if digest_file_rel(course, c.source.digest) != digest_key]
+    removed = [c.id for c in deck.cards if digest_file_rel(course, c.source.digest) == digest_key]
+    if not removed:
+        return deck, []
+    if not kept:
+        return None, removed
+    return deck.model_copy(update={"cards": kept}), removed
 
 
 def merge_decks(decks: list[FlashcardDeck]) -> FlashcardDeck:

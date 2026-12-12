@@ -183,3 +183,193 @@ def test_restore_puts_the_flag_back_with_the_rest_of_the_manifest(tmp_path: Path
     m.set_synthesis_pending(True)
     m.restore(snap)
     assert m.synthesis_pending() is False
+
+
+def _lecture(**over) -> dict:
+    base = {
+        "digest_sha": "sha-1",
+        "parts": [{"start": 1, "end": 10, "file": "parts/p1-10.md", "kind": "digest"}],
+    }
+    base.update(over)
+    return base
+
+
+def test_lectures_round_trip(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    m.set_lecture("digests/2026-08-12.md", _lecture())
+    m.save()
+
+    again = CourseManifest.load(tmp_path)
+    assert again.lectures() == {"digests/2026-08-12.md": _lecture()}
+    assert again.get_lecture("digests/2026-08-12.md") == _lecture()
+    assert again.get_lecture("digests/other.md") is None
+    assert json.loads((tmp_path / CourseManifest.FILENAME).read_text())["lectures"]
+
+
+def test_manifest_without_lectures_loads_and_saves_as_before(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    m.set_source(
+        "Bio/mega.pdf",
+        SourceFingerprintState("hash-1", 1, "pdf_image", ["fp"], "2026-08-12T00:00:00+00:00"),
+    )
+    m.save()
+    before = (tmp_path / CourseManifest.FILENAME).read_text()
+
+    again = CourseManifest.load(tmp_path)
+    assert again.lectures() == {}
+    again.save()
+    assert (tmp_path / CourseManifest.FILENAME).read_text() == before
+    assert "lectures" not in json.loads(before)
+
+
+def test_stale_lecture_entry_is_dropped_on_load(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    m.set_lecture("digests/2026-08-12.md", _lecture())
+    m.set_lecture("digests/gone.md", _lecture(digest_sha="sha-2"))
+    m.save()
+
+    again = CourseManifest.load(tmp_path)
+    assert list(again.lectures()) == ["digests/2026-08-12.md"]
+
+
+def test_dropping_the_last_stale_lecture_leaves_no_lectures_key(tmp_path: Path):
+    (tmp_path / CourseManifest.FILENAME).write_text(
+        json.dumps({"version": 2, "records": [], "lectures": {"digests/gone.md": _lecture()}})
+    )
+    again = CourseManifest.load(tmp_path)
+    again.save()
+    assert "lectures" not in json.loads((tmp_path / CourseManifest.FILENAME).read_text())
+
+
+def test_drop_lecture(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    m.set_lecture("digests/2026-08-12.md", _lecture())
+    m.drop_lecture("digests/2026-08-12.md")
+    m.drop_lecture("digests/never.md")
+    m.save()
+    assert "lectures" not in json.loads((tmp_path / CourseManifest.FILENAME).read_text())
+
+
+def test_save_interrupted_before_the_rename_leaves_the_old_file_whole(tmp_path: Path, monkeypatch):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    m.save()
+    before = (tmp_path / CourseManifest.FILENAME).read_text()
+
+    m.record(_record(source_path="Bio/other.pdf", digest_file="digests/b.md"))
+
+    def boom(src, dst):
+        raise OSError("interrupted")
+
+    monkeypatch.setattr("arbor_worker.course_manifest.os.replace", boom)
+    try:
+        m.save()
+    except OSError:
+        pass
+    else:
+        raise AssertionError("save should have raised")
+
+    assert (tmp_path / CourseManifest.FILENAME).read_text() == before
+    assert json.loads(before)["records"][0]["source_path"] == "Bio/mega.pdf"
+    assert [p.name for p in tmp_path.iterdir()] == [CourseManifest.FILENAME]
+
+
+def test_a_hand_edited_non_dict_lectures_value_loads_as_no_lectures(tmp_path: Path):
+    # P1 F7: a `lectures` value that isn't a map (a hand edit, a bad merge) must not raise a
+    # TypeError on every load; it reads as no lectures and the next save leaves no such key.
+    for bad in (["digests/a.md"], "digests/a.md", 7, None, True):
+        (tmp_path / CourseManifest.FILENAME).write_text(
+            json.dumps({"version": 2, "records": [_record().__dict__], "lectures": bad})
+        )
+        again = CourseManifest.load(tmp_path)
+        assert again.lectures() == {}
+        assert again.get_lecture("digests/2026-08-12.md") is None
+        again.set_lecture("digests/2026-08-12.md", _lecture())
+        again.save()
+        assert list(CourseManifest.load(tmp_path).lectures()) == ["digests/2026-08-12.md"]
+
+
+def test_a_lectures_entry_that_is_not_a_dict_is_dropped_on_load(tmp_path: Path):
+    (tmp_path / CourseManifest.FILENAME).write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "records": [_record().__dict__, _record(digest_file="digests/b.md").__dict__],
+                "lectures": {"digests/2026-08-12.md": _lecture(), "digests/b.md": "oops"},
+            }
+        )
+    )
+    again = CourseManifest.load(tmp_path)
+    assert list(again.lectures()) == ["digests/2026-08-12.md"]
+    assert again.get_lecture("digests/b.md") is None
+
+
+def test_stamp_latest_puts_the_file_as_it_is_now_on_the_sources_latest_record(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record(end_page=100, page_count=150, source_hash="old"))
+    m.record(_record(source_path="Bio/other.pdf", source_hash="other"))
+    m.record(_record(start_page=101, end_page=150, page_count=150, source_hash="old"))
+    assert m.is_current("Bio/mega.pdf", "new") is False
+
+    m.stamp_latest("Bio/mega.pdf", "new", 120)
+
+    first, other, latest = m.records()
+    assert (latest["source_hash"], latest["page_count"]) == ("new", 120)
+    assert (first["source_hash"], first["page_count"]) == ("old", 150)  # only the latest
+    assert other["source_hash"] == "other"
+    assert m.is_current("Bio/mega.pdf", "new") is True
+
+
+def test_stamp_latest_of_a_source_with_no_record_changes_nothing(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    before = m.snapshot()
+    m.stamp_latest("Bio/never.pdf", "new", 3)
+    assert m.snapshot() == before
+
+
+# ---- P8: where a source is named, and moving it ----
+
+
+def _fingerprints(pages: int = 2) -> SourceFingerprintState:
+    return SourceFingerprintState("hash-1", pages, "pdf_image", [f"f{i}" for i in range(pages)], "2026-08-12T00:00:00+00:00")
+
+
+def test_source_paths_lists_every_path_the_manifest_names(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record(source_path="Bio/recorded.pdf"))
+    m.record(_record(source_path="Bio/recorded.pdf", digest_file="digests/2026-08-13.md"))
+    m.set_source("Bio/fingerprinted-only.pdf", _fingerprints())
+
+    assert m.source_paths() == {"Bio/recorded.pdf", "Bio/fingerprinted-only.pdf"}
+    assert CourseManifest.load(tmp_path / "nothing").source_paths() == set()
+
+
+def test_move_source_rewrites_every_record_and_the_fingerprint_entry(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record(source_path="Bio/old.pdf"))
+    m.record(_record(source_path="Bio/old.pdf", digest_file="digests/2026-08-13.md"))
+    m.record(_record(source_path="Bio/other.pdf", digest_file="digests/2026-08-14.md"))
+    m.set_source("Bio/old.pdf", _fingerprints())
+    m.set_source("Bio/other.pdf", _fingerprints(3))
+
+    m.move_source("Bio/old.pdf", "Bio/new.pdf")
+
+    assert [r["source_path"] for r in m.records()] == ["Bio/new.pdf", "Bio/new.pdf", "Bio/other.pdf"]
+    assert set(m.sources()) == {"Bio/new.pdf", "Bio/other.pdf"}
+    assert m.get_source("Bio/new.pdf") == _fingerprints()
+    assert m.source_paths() == {"Bio/new.pdf", "Bio/other.pdf"}
+
+
+def test_move_source_of_a_path_the_manifest_does_not_name_changes_nothing(tmp_path: Path):
+    m = CourseManifest.load(tmp_path)
+    m.record(_record())
+    before = m.snapshot()
+
+    m.move_source("Bio/absent.pdf", "Bio/new.pdf")
+
+    assert m.data == before

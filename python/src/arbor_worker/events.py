@@ -116,6 +116,12 @@ class EventEmitter:
     def synthesis_failed(self, **f):
         return self.emit("synthesis_failed", **f)
 
+    def parts_dropped(self, **f):
+        return self.emit("parts_dropped", **f)
+
+    def parts_reseeded(self, **f):
+        return self.emit("parts_reseeded", **f)
+
     def chat_retrieved(self, **f):
         return self.emit("chat_retrieved", **f)
 

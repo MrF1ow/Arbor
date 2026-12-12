@@ -8,6 +8,13 @@ Package version for the worker, desktop, and Tauri app. See [Version numbering](
 
 ## Unreleased
 
+- **One file is one lecture.** A file digested in several page ranges, a large PDF digested in chunks and a file that grew each end up as one lecture, not several. When a file grows, only its new pages go to the provider and are merged into the same lecture; its title, overview and review questions are rewritten, and its reading progress, cards and quiz scores stay. A file re-uploaded shorter no longer fails.
+- **A same-named upload asks first.** Adding a file whose name is already in the class opens a choice for that file: **Update** (new and changed pages are digested into the same lecture, progress kept), **Keep both** (stored under its own name and digested as a new lecture), **Replace** (the lecture is rebuilt from the new file after a warning; its reading progress, cards and quiz questions are removed) or **Skip**. Arbor preselects from what the file holds, and a file the class already has reads "Already in this class" and isn't imported. Nothing is copied until you confirm.
+- **A changed file is no longer digested without your choice.** A file overwritten inside the class folder that no longer looks like its lecture's file waits in the update review as "Looks like a different file" with **New lecture** (digest it as a new lecture and keep the old one) or **Replace**, whatever the auto-update setting says. A Replace that was confirmed but not finished shows as "Replace not finished" with **Replace** or **Keep progress**. Confirm sends neither kind of row.
+- **Sources are named after their lectures.** A file kept beside another is renamed after its lecture's title once Arbor is idle (`Cell Respiration.pdf`), as Rename lecture would name it.
+- Libraries whose worker runs over SSH keep today's import and review: no choice dialog, no held-back files, no renaming.
+- **Update every machine that digests into a shared library.** A machine still on 0.6.2 keeps splitting a grown file into a new lecture, and when it edits a digest, this version rebuilds that lecture from the edited digest, so the next build summarises a summary.
+
 ## 0.6.2 — 2026-12-03
 
 Git tag `v0.6.2`. **Product:** several jobs at once, Ask across the library, and in-app updates. Worker, desktop, and Tauri report `0.6.2`. This is the last release to install from the DMG by hand.

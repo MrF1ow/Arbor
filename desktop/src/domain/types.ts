@@ -97,6 +97,9 @@ export interface ProviderInfo {
 
 export type AlignmentStatus = "clean_append" | "changed" | "ambiguous" | "identical";
 
+/** How a changed file compares with what was digested from it (RFC D9); null for a source no lecture was made from. */
+export type ContentStatus = "same" | "contains_old" | "different";
+
 export interface PendingSource {
   path: string;
   course: string;
@@ -105,6 +108,20 @@ export interface PendingSource {
   suggested_ranges: [number, number][];
   alignment_status: AlignmentStatus;
   previously_digested: boolean;
+  /*
+   * The five fields below are the plan item's additions (RFC I3). A remote worker that has not been
+   * updated sends none of them, so a reader treats a missing one as an ordinary update row (Q159).
+   */
+  /** How many lectures the source has whose digest file is on disk (Q116); 0 when no lecture holds it. */
+  lecture_count?: number;
+  /** Null (always sent) for a source with no stored entry, a new source (Q131). */
+  content_status?: ContentStatus | null;
+  /** The old pages are all there but an insert or delete moved them: the whole file is digested again (D12). */
+  shifted?: boolean;
+  /** The user chose to digest the whole file again into its lecture (I1). */
+  rebuild?: boolean;
+  /** The user confirmed Replace but the lecture was not reset: the source waits for Keep progress or Replace (I1, D18). */
+  replace_pending?: boolean;
 }
 
 export interface UpdatePlan {
@@ -114,6 +131,65 @@ export interface UpdatePlan {
    * file to process. Absent from plans written by an older worker.
    */
   synthesis_pending?: string[];
+}
+
+/**
+ * What `classify_import` finds for a file whose name matches a source already in the class (RFC
+ * I4, D9): `same` (nothing to import), `contains_old` (has the pages already digested),
+ * `different`, or `not_digested` (the name matches a file with no lecture).
+ */
+export type ImportStatus = "same" | "contains_old" | "different" | "not_digested";
+
+/** A lecture made from the source a picked file clashes with; only digest files on disk are listed (Q146). */
+export interface ImportCheckLecture {
+  digest_file: string;
+  title: string;
+}
+
+/** `classify_import`'s answer for one picked file (RFC I4). */
+export interface ImportCheck {
+  /** The path as picked, so a caller can match a row to its pick. */
+  path: string;
+  name: string;
+  clash: boolean;
+  /** Null when the name does not clash. */
+  status: ImportStatus | null;
+  /** The stored page count (0 for `not_digested`); null when the name does not clash. */
+  old_pages: number | null;
+  /** Null when the name does not clash or the file can't be read. */
+  new_pages: number | null;
+  lectures: ImportCheckLecture[];
+  /** Set when the file could not be read (Q20): its status is `different`. */
+  error?: string;
+}
+
+/** What `import_sources` does with a clashing file (RFC I6); the values are the strings Rust accepts. */
+export type ImportChoice = "update" | "rebuild" | "keep_both" | "replace" | "skip";
+
+/** What a Replace removed, as counts (RFC I5). */
+export interface ReplaceRemoved {
+  cards: number;
+  questions: number;
+  nodes: number;
+  progress: number;
+}
+
+/** `replace_lecture`'s answer (RFC I5). */
+export interface ReplaceLectureResult {
+  digest_file: string;
+  removed: ReplaceRemoved;
+}
+
+/** One source moved to a new name, both paths from the library root (RFC I8, I9). */
+export interface SourceMove {
+  from: string;
+  to: string;
+}
+
+/** `apply_auto_names`' answer (RFC I9): the renames made, and a line for each source it could not name. */
+export interface AutoNamesResult {
+  moves: SourceMove[];
+  failures: string[];
 }
 
 export interface Selection {

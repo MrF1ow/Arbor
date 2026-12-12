@@ -373,7 +373,8 @@ describe("update review dialog", () => {
     expect(screen.getAllByText("cell-biology/sources")).toHaveLength(3);
     expect(screen.getByDisplayValue("151-300")).toBeInTheDocument();
     expect(screen.getByText(/Alignment is uncertain/i)).toBeInTheDocument();
-    expect(screen.getByText(/Pages were removed/i)).toBeInTheDocument();
+    expect(screen.getByText(/No pages need digesting\. Leave blank to mark this file as up to date/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Pages were removed/i)).not.toBeInTheDocument();
   });
 
   it("invalid range shows legacy error and disables Confirm", async () => {

@@ -21,3 +21,20 @@ def test_docx_page_count(tmp_path: Path):
     src = make_docx(tmp_path / "a.docx", ["One", "Two", "Three"])
     assert docx_page_count(src) == 3
     assert count_pages(src, "docx") == 3
+
+
+def test_prepare_docx_gives_one_page_text_per_blank_line_block(tmp_path: Path):
+    from arbor_worker.cache import CacheDir
+    from arbor_worker.hashing import hash_file
+    from arbor_worker.prepare import prepare_source
+    from arbor_worker.settings import default_settings
+
+    src = make_docx(tmp_path / "a.docx", ["One", "Two", "Three"])
+    settings = default_settings()
+    cache = CacheDir(tmp_path, settings.cache_dir_name)
+    prep = prepare_source(src, "docx", hash_file(src), cache, settings)
+    assert prep.page_texts == ["One", "Two", "Three"]
+    assert "\n\n".join(prep.page_texts) == prep.text
+    # a resume from the cache gives the same pages
+    again = prepare_source(src, "docx", hash_file(src), cache, settings)
+    assert again.page_texts == ["One", "Two", "Three"]

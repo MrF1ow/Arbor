@@ -7,6 +7,7 @@ from typing import Literal
 PAGE_MARKERS_VERSION = 1
 
 _MARKER_RE = re.compile(r"<!-- (/?)arbor-pages:(\d+)-(\d+) -->")
+_MARKER_LINE_RE = re.compile(r"^[ \t]*<!-- /?arbor-pages:\d+-\d+ -->[ \t]*(?:\n|\Z)", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,25 @@ def parse_page_markers(markdown: str) -> ParseResult:
                 return ParseResult(status="malformed", reason="overlapping page ranges")
 
     return ParseResult(status="ok", spans=tuple(spans))
+
+
+def covered_range(spans: tuple[MarkerSpan, ...]) -> PageRange | None:
+    """The one range the blocks cover together, or None when there are none or they leave a gap."""
+    if not spans:
+        return None
+    ordered = sorted(spans, key=lambda span: span.page_range.start)
+    for before, after in zip(ordered, ordered[1:]):
+        if after.page_range.start != before.page_range.end + 1:
+            return None
+    return PageRange(ordered[0].page_range.start, ordered[-1].page_range.end)
+
+
+def strip_page_markers(markdown: str) -> str:
+    """The notes with every arbor-pages marker removed, well-formed or not.
+
+    A marker alone on its line takes the line with it; one inside a line leaves the text around it.
+    """
+    return _MARKER_RE.sub("", _MARKER_LINE_RE.sub("", markdown))
 
 
 def replace_page_marker(markdown: str, page_range: PageRange, new_body: str) -> PatchResult:

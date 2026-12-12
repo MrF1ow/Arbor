@@ -8,6 +8,28 @@ export type StudyWrite = {
 
 export const PENDING_STUDY_WRITES_KEY = "arbor.pendingStudyWrites";
 
+/**
+ * Writes taken out of the queue by `hold` and not yet released or discarded. They are kept apart
+ * from the queue's own copy so that nothing sends them while a Replace decides their fate, and
+ * so that an app quit in that time doesn't lose them: the next start sends them again (see `hold`).
+ */
+export const HELD_STUDY_WRITES_KEY = "arbor.heldStudyWrites";
+
+/**
+ * Study writes taken out of the retry queue for a while (C73). `release` puts them back to be
+ * sent; `discard` lets them go for good.
+ */
+export type StudyWriteHold = {
+  /** The held writes, oldest first. */
+  writes(): StudyWrite[];
+  /** A held write that landed after all (it was already on its way): it is not held any more. */
+  landed(writeId: string): void;
+  /** Put the held writes back at the front of the queue, in their order, and send them. */
+  release(): void;
+  /** The held writes are not to be sent: what they were for no longer exists. */
+  discard(): void;
+};
+
 const DEFAULT_DELAYS = [1000, 5000, 30000];
 const FAILING_AFTER_MS = 5000;
 const MAX_NON_TRANSIENT_ATTEMPTS = 5;
@@ -62,14 +84,33 @@ export function createStudyWriteQueue(deps: {
   flush(timeoutMs?: number): Promise<void>;
   restore(): void;
   pending(): number;
+  /**
+   * Take every write that matches out of the queue and out of its persisted copy, for a Replace to
+   * decide their fate (C73). A match that is on its way to the worker right now is held too: if it
+   * fails it is not tried again. A write that lands is not undone; `StudyWriteHold.landed` says so.
+   * The hold stays open until `release` or `discard`: a write that matches and is enqueued in the
+   * meantime joins it (persisted with the rest), so it is not sent in the middle of the reset, or
+   * after it.
+   *
+   * What a quit does: the held writes are persisted under `HELD_STUDY_WRITES_KEY`, and the next
+   * start puts them back in the queue to be sent. A quit after `discard` leaves nothing to send,
+   * so a reset that finished never has them resent. A quit while the reset itself is running is
+   * the one case where nobody knows whether it finished: the writes are sent again then, because
+   * a grade sent to a lecture that was reset is a mistake the worker can refuse and say so, and
+   * a grade lost without a word cannot be got back.
+   *
+   * When storage refuses a write, `hold` throws and no hold is open: the queue and the writes
+   * waiting in it are as they were, and later writes of the lecture are sent as usual.
+   */
+  hold(match: (w: StudyWrite) => boolean): StudyWriteHold;
 } {
   const delays = deps.delays ?? DEFAULT_DELAYS;
   const now = deps.now ?? (() => Date.now());
   const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
 
-  function loadStored(): StudyWrite[] {
-    const raw = deps.storage.getItem(PENDING_STUDY_WRITES_KEY);
+  function loadStored(key: string): StudyWrite[] {
+    const raw = deps.storage.getItem(key);
     if (!raw) return [];
     try {
       const parsed = JSON.parse(raw) as StudyWrite[];
@@ -99,7 +140,18 @@ export function createStudyWriteQueue(deps: {
 
   // Load persisted writes now, so an enqueue before restore() can't
   // overwrite them in storage. restore() starts sending them.
-  let queue: StudyWrite[] = loadStored();
+  let queue: StudyWrite[] = loadStored(PENDING_STUDY_WRITES_KEY);
+  // A hold the last session never settled (it quit between taking writes and the reset's outcome):
+  // its writes go back in the queue now, ahead of the rest, and the held copy is emptied.
+  const leftHeld = loadStored(HELD_STUDY_WRITES_KEY);
+  if (leftHeld.length > 0) {
+    const known = new Set(queue.map((item) => item.writeId));
+    queue = [...leftHeld.filter((item) => !known.has(item.writeId)), ...queue];
+    deps.storage.setItem(PENDING_STUDY_WRITES_KEY, JSON.stringify(queue));
+    deps.storage.setItem(HELD_STUDY_WRITES_KEY, "[]");
+  }
+  // One entry per hold that is still open: its writes, shrinking as they land, and what it holds.
+  const holds = new Map<StudyWrite[], (w: StudyWrite) => boolean>();
   const drainingLanes = new Set<string>();
   const laneFailSince = new Map<string, number>();
   const laneWait = new Map<
@@ -110,6 +162,10 @@ export function createStudyWriteQueue(deps: {
 
   function persist() {
     deps.storage.setItem(PENDING_STUDY_WRITES_KEY, JSON.stringify(queue));
+  }
+
+  function persistHeld() {
+    deps.storage.setItem(HELD_STUDY_WRITES_KEY, JSON.stringify([...holds.keys()].flat()));
   }
 
   function earliestLaneFailSince(): number | null {
@@ -216,6 +272,10 @@ export function createStudyWriteQueue(deps: {
         let attempt = 0;
         let sent = false;
         while (!sent) {
+          // A hold took it out while it waited to be tried again: it is the hold's now.
+          if (!queue.includes(head)) {
+            break;
+          }
           try {
             await deps.send(head);
             sent = true;
@@ -226,6 +286,10 @@ export function createStudyWriteQueue(deps: {
             deps.onSent?.(head);
             notifyFlushWaiters();
           } catch (error) {
+            if (!queue.includes(head)) {
+              // Held while on its way: its failure is not a dropped grade, and it is not tried again.
+              break;
+            }
             if (laneFailSince.get(lane) === undefined) {
               laneFailSince.set(lane, now());
             }
@@ -265,6 +329,14 @@ export function createStudyWriteQueue(deps: {
 
   return {
     enqueue(w: StudyWrite) {
+      // A write of a lecture that is being reset belongs to the hold, not to the queue (C148).
+      for (const [live, match] of holds) {
+        if (match(w)) {
+          live.push(w);
+          persistHeld();
+          return;
+        }
+      }
       queue.push(w);
       persist();
       emitStatus();
@@ -295,7 +367,7 @@ export function createStudyWriteQueue(deps: {
     restore() {
       // Pick up anything another session persisted since construction.
       const known = new Set(queue.map((item) => item.writeId));
-      const extra = loadStored().filter((item) => !known.has(item.writeId));
+      const extra = loadStored(PENDING_STUDY_WRITES_KEY).filter((item) => !known.has(item.writeId));
       queue = [...extra, ...queue];
       persist();
       emitStatus();
@@ -305,6 +377,82 @@ export function createStudyWriteQueue(deps: {
     },
     pending() {
       return queue.length;
+    },
+    hold(match: (w: StudyWrite) => boolean): StudyWriteHold {
+      const taken = queue.filter(match);
+      const live: StudyWrite[] = [...taken];
+      const queueBefore = queue;
+      holds.set(live, match);
+      if (taken.length > 0) {
+        const takenSet = new Set(taken);
+        // Lanes whose head was taken may be waiting out a backoff for it: wake them to move on.
+        const wake = [...activeLanes()].filter((lane) => {
+          const head = headForLane(lane);
+          return head !== undefined && takenSet.has(head);
+        });
+        try {
+          persistHeld();
+          queue = queue.filter((item) => !takenSet.has(item));
+          persist();
+        } catch (error) {
+          // A storage write failed: the hold is not opened (C156). No hold stays registered, or
+          // every later write of the lecture would be diverted into it and never sent, and the
+          // queue is as it was. The held copy is put back as it was too, if storage allows.
+          holds.delete(live);
+          queue = queueBefore;
+          try {
+            persistHeld();
+          } catch {
+            // Storage is failing: the held copy is left, and the next start merges it back by writeId.
+          }
+          throw error;
+        }
+        for (const lane of wake) {
+          clearLaneWait(lane);
+        }
+        emitStatus();
+        notifyFlushWaiters();
+      }
+      return {
+        writes: () => [...live],
+        landed(writeId: string) {
+          const at = live.findIndex((item) => item.writeId === writeId);
+          if (at >= 0 && holds.has(live)) {
+            live.splice(at, 1);
+            persistHeld();
+          }
+        },
+        release() {
+          if (!holds.delete(live)) {
+            return;
+          }
+          // A write another open hold matches stays held: that lecture's reset is still running (C158).
+          const back: StudyWrite[] = [];
+          for (const item of live) {
+            const other = [...holds].find(([, match]) => match(item));
+            if (other) {
+              other[0].push(item);
+            } else {
+              back.push(item);
+            }
+          }
+          const inQueue = new Set(queue.map((item) => item.writeId));
+          queue = [...back.filter((item) => !inQueue.has(item.writeId)), ...queue];
+          live.length = 0;
+          // The queue's copy first: a quit between the two leaves a duplicate the next start drops.
+          persist();
+          persistHeld();
+          emitStatus();
+          startDrainAll();
+        },
+        discard() {
+          if (!holds.delete(live)) {
+            return;
+          }
+          live.length = 0;
+          persistHeld();
+        },
+      };
     },
   };
 }

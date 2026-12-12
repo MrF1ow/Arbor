@@ -1,11 +1,12 @@
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
-import type { DigestInfo, LibraryShowResult } from "~/domain/types";
+import type { DigestInfo, ImportChoice, ReplaceLectureResult } from "~/domain/types";
 import { canUseDesktopIpc } from "~/domain/tauri";
 import { presentUpdatePlanAfterImport, suppressWatch } from "~/lib/events";
-import { invoke } from "~/lib/ipc";
+import { errorMessage, invoke, libraryShow, replaceLecture } from "~/lib/ipc";
 import { qk } from "~/lib/queries/keys";
+import { holdStudyWritesForLecture } from "~/lib/study-writes";
 
 export function fetchCourses(root: string) {
   return invoke<string[]>("list_courses", { root });
@@ -15,7 +16,7 @@ export function useLibrary(root: string | null) {
   return useQuery({
     queryKey: qk.library(root ?? ""),
     enabled: Boolean(root) && canUseDesktopIpc(),
-    queryFn: () => invoke<LibraryShowResult>("library_show", { root: root! }),
+    queryFn: () => libraryShow(root!),
   });
 }
 
@@ -69,23 +70,184 @@ export function useCreateCourseMutation(root: string | null) {
   });
 }
 
-export function useImportSourcesMutation(root: string | null) {
+export type ImportSourcesInput = {
+  /**
+   * The library the files were picked for, as the ask named it. It may not be the one on screen
+   * when the import runs, and the import and every reset go to the one the user was asked about.
+   */
+  root: string;
+  course: string;
+  paths: string[];
+  /**
+   * What to do with each clashing file, by picked path (RFC I6). Absent, the import goes on as it
+   * always did and a clashing file is kept as a second file.
+   */
+  choices?: Record<string, ImportChoice>;
+  /**
+   * Lectures the user confirmed to replace, each with the name of the picked file: a lecture is
+   * reset once the import has stored that file over its source, and not when it didn't (D18).
+   */
+  replaces?: { digest: string; title: string; name: string }[];
+};
+
+/** The toast for a Replace whose file was stored but whose lecture was not reset (Q22). */
+export const REPLACE_NOT_RESET_MESSAGE =
+  "The file was imported but the lecture wasn't reset. Open the update review to finish.";
+
+/**
+ * Reset a lecture for Replace (D18), the one way every Replace does it: the study writes still
+ * waiting for the lecture are held back first, or they would land on the reset lecture (C73), the
+ * watcher is held off, then `replace_lecture` removes its reading state, cards, questions and
+ * progress and flags the source for a rebuild, and every view of what it removed is marked stale.
+ * The held writes are let go once the lecture is reset, and put back in the queue to be sent when
+ * it is not. Rejects with what the command rejected with (a plain string to show, not parse);
+ * then nothing was reset and no view is marked.
+ */
+export async function replaceLectureSafely(
+  queryClient: QueryClient,
+  root: string,
+  course: string,
+  digest: string,
+): Promise<ReplaceLectureResult> {
+  const held = await holdStudyWritesForLecture(root, course, digest);
+  suppressWatch(5000);
+  let result: ReplaceLectureResult;
+  try {
+    result = await replaceLecture(root, course, digest);
+  } catch (error) {
+    held.release();
+    throw error;
+  }
+  try {
+    held.discard();
+  } catch {
+    // The hold is dropped before its copy is stored, so a refused storage write leaves only a stale
+    // held copy, which the next start drops by writeId. The lecture is reset: say so (C160).
+  }
+  const stale: (readonly unknown[])[] = [
+    qk.readingState(root),
+    ["studyJson", root, course],
+    qk.quizProgress(root, course),
+    qk.digestStats(root, course),
+    qk.courseStats(root, course),
+    qk.courseOverview(root, course),
+    qk.todayRoot(root),
+    ["search", root],
+  ];
+  for (const queryKey of stale) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+  return result;
+}
+
+/** A picked file's name: the last part of its path, in the spelling it has. */
+function storedName(entry: string): string {
+  return entry.split(/[\\/]/).pop() ?? entry;
+}
+
+/**
+ * The toast for a Replace whose file was stored but whose lecture the source check could not tie
+ * to it (C155): `list_digests` names one source per lecture, so a lecture made from more than one
+ * file can't be confirmed either way. It says nothing about the source having changed.
+ */
+export function replaceNotConfirmedMessage(name: string, title: string): string {
+  return `${name} was imported, but ${title} wasn't reset because Arbor couldn't confirm it's that lecture's file. Review the update to rebuild it.`;
+}
+
+/**
+ * The source each lecture of a class is made from as `list_digests` has it now, by the lecture's
+ * course-prefixed path. Rejects when the list can't be had.
+ */
+async function lectureSources(root: string, course: string): Promise<Map<string, string | null>> {
+  const listed = await invoke<DigestInfo[]>("list_digests", { root, course });
+  return new Map(listed.map((row) => [row.path, row.source_path ?? null]));
+}
+
+/**
+ * The lectures a source made, as `list_digests` has them now: those whose source is this file,
+ * named from the library root as a plan item names it. The update review's Replace finds the
+ * lecture to reset here (RFC I8): a plan item carries only how many lectures its source has.
+ * Rejects when the list can't be had.
+ */
+export async function lecturesOfSource(
+  root: string,
+  course: string,
+  sourcePath: string,
+): Promise<{ digest: string; title: string }[]> {
+  const listed = await invoke<DigestInfo[]>("list_digests", { root, course });
+  return listed
+    .filter((row) => row.source_path === sourcePath && row.path.startsWith(`${course}/`))
+    .map((row) => ({ digest: row.path.slice(course.length + 1), title: row.title }));
+}
+
+export function useImportSourcesMutation() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { course: string; paths: string[] }) => {
+    mutationFn: async (input: ImportSourcesInput) => {
+      const { root, course } = input;
       suppressWatch(5000);
-      return invoke<string[]>("import_sources", {
-        root: root!,
-        course: input.course,
+      const imported = await invoke<string[]>("import_sources", {
+        root,
+        course,
         paths: input.paths,
+        ...(input.choices && Object.keys(input.choices).length > 0 ? { choices: input.choices } : {}),
       });
-    },
-    onSuccess: async (imported) => {
-      if (root) {
-        toast.success(`Added ${imported.length} file(s)`);
-        void queryClient.invalidateQueries({ queryKey: qk.courses(root) });
-        await presentUpdatePlanAfterImport(root);
+      // A name in the answer is not proof that the file went over the lecture's source: Rust lists
+      // the same name when the clash was gone by import time (a sync or a rename moved the source)
+      // and copied the file in as a new file. So a lecture is reset only if the names say the
+      // import stored the file (Rust leaves a file alone whose bytes match by now, and keeps one
+      // beside another) and the lecture's source is exactly that stored file (C147). The
+      // comparison with the picked name is without case, as Rust's clash check is, but the one
+      // with the lecture's source is not: Rust answers with the stored file's own spelling, and
+      // with sources that differ only by case in a class it overwrites the exact spelling, so a
+      // source of another spelling was not written over (C154). A name that a picked file with no
+      // choice also carries is the class's own stored file imported in place, which Rust lists
+      // under that name and lets take it first; the name can't be told to come from the replacing
+      // file, so that lecture is left for the update review.
+      // Rust answers each stored file by its bare name, which on Linux and macOS may hold a `\` (C157).
+      const stored = imported;
+      const inPlace = new Set(
+        input.paths
+          .filter((path) => input.choices?.[path] === undefined)
+          .map((path) => storedName(path).toLowerCase()),
+      );
+      const toReset = new Map<string, { name: string; title: string; spellings: string[] }>();
+      for (const { digest, title, name } of input.replaces ?? []) {
+        const key = name.toLowerCase();
+        const spellings = stored.filter((entry) => entry.toLowerCase() === key);
+        if (spellings.length > 0 && !inPlace.has(key) && !toReset.has(digest)) {
+          toReset.set(digest, { name, title, spellings });
+        }
       }
+      if (toReset.size > 0) {
+        const sources = await lectureSources(root, course).catch((error: unknown) => error);
+        for (const [digest, { name, title, spellings }] of toReset) {
+          // A failure is a toast, not a failed import: the file is stored and the update review finishes the Replace.
+          try {
+            if (!(sources instanceof Map)) {
+              throw sources;
+            }
+            const source = sources.get(`${course}/${digest}`);
+            if (!spellings.some((spelling) => source === `${course}/${spelling}`)) {
+              toast.error(replaceNotConfirmedMessage(name, title));
+              continue;
+            }
+            await replaceLectureSafely(queryClient, root, course, digest);
+          } catch (error) {
+            toast.error(REPLACE_NOT_RESET_MESSAGE, { description: errorMessage(error) });
+          }
+        }
+      }
+      return imported;
+    },
+    onSuccess: async (imported, { root }) => {
+      if (imported.length > 0) {
+        toast.success(`Added ${imported.length} file(s)`);
+      } else {
+        toast.info("No new files were added.");
+      }
+      void queryClient.invalidateQueries({ queryKey: qk.courses(root) });
+      await presentUpdatePlanAfterImport(root);
     },
   });
 }

@@ -381,3 +381,165 @@ def test_generate_splits_oversized_input_and_merges_duplicate_names(
         "nadh",
     }
     assert len(artifact["edges"]) == 2
+
+
+# --- removing one lecture from a concept map (RFC D4, Q29, Q40) ---------------------------
+
+LECTURE_A = "digests/2026-01-01-0900.md"
+LECTURE_B = "digests/2026-01-02-0900.md"
+
+
+def _concept_map(nodes: list[dict], edges: list[dict] | None = None):
+    from arbor_worker.schemas.study.concepts import ConceptGraph
+
+    return ConceptGraph.model_validate(
+        {"schema_version": 1, "course": "Bio", "nodes": nodes, "edges": edges or []}
+    )
+
+
+def _concept_node(name: str, *digests: str, kind: str = "concept") -> dict:
+    return {
+        "id": name.lower(),
+        "name": name,
+        "summary": f"{name} summary.",
+        "kind": kind,
+        "sources": [{"digest": d, "heading": "Cells"} for d in digests],
+    }
+
+
+def _concept_link(a: str, b: str, *digests: str) -> dict:
+    return {
+        "from": a.lower(),
+        "to": b.lower(),
+        "relation": "leads to",
+        "sources": [{"digest": d, "heading": "Cells"} for d in digests],
+    }
+
+
+def test_a_concept_shared_with_another_lecture_stays_and_loses_one_source():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map([_concept_node("Shared", LECTURE_A, LECTURE_B), _concept_node("Only-b", LECTURE_B)])
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.nodes == 0
+    assert removal.graph is not None
+    shared = next(n for n in removal.graph.nodes if n.id == "shared")
+    assert [s.digest for s in shared.sources] == [LECTURE_B]
+    assert [n.id for n in removal.graph.nodes] == ["shared", "only-b"]
+
+
+def test_a_concept_only_the_replaced_lecture_mentions_is_deleted_and_counted():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map([_concept_node("Only-a", LECTURE_A), _concept_node("Keep", LECTURE_B)])
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.nodes == 1
+    assert removal.graph is not None
+    assert [n.id for n in removal.graph.nodes] == ["keep"]
+
+
+def test_an_edge_loses_the_lecture_and_goes_when_none_is_left():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map(
+        [_concept_node("One", LECTURE_A, LECTURE_B), _concept_node("Two", LECTURE_A, LECTURE_B)],
+        [
+            _concept_link("One", "Two", LECTURE_A, LECTURE_B),
+            _concept_link("Two", "One", LECTURE_A),
+        ],
+    )
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.graph is not None
+    assert [(e.from_, e.to) for e in removal.graph.edges] == [("one", "two")]
+    assert [s.digest for s in removal.graph.edges[0].sources] == [LECTURE_B]
+    assert removal.edges == 1
+
+
+def test_an_edge_of_a_deleted_node_goes_even_when_another_lecture_lists_it():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map(
+        [_concept_node("Gone", LECTURE_A), _concept_node("Stays", LECTURE_B)],
+        [_concept_link("Stays", "Gone", LECTURE_B)],
+    )
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.graph is not None
+    assert removal.graph.edges == []
+    assert removal.nodes == 1
+
+
+def test_a_graph_left_with_no_node_is_none_because_the_schema_refuses_an_empty_one():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map([_concept_node("Only-a", LECTURE_A)])
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.graph is None
+    assert removal.nodes == 1
+
+
+def test_a_figure_node_follows_the_same_rule_as_a_concept():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map(
+        [
+            _concept_node("Fig-a", LECTURE_A, kind="figure"),
+            _concept_node("Fig-shared", LECTURE_A, LECTURE_B, kind="figure"),
+        ]
+    )
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.graph is not None
+    assert [n.id for n in removal.graph.nodes] == ["fig-shared"]
+    assert removal.nodes == 1
+
+
+def test_a_graph_that_does_not_mention_the_lecture_is_returned_as_it_was():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map([_concept_node("Keep", LECTURE_B)], [])
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.graph == graph
+    assert (removal.nodes, removal.edges) == (0, 0)
+    assert removal.changed is False
+
+
+def test_the_lecture_is_matched_in_every_spelling_of_its_digest():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map(
+        [
+            _concept_node("Prefixed", "Bio/" + LECTURE_A),
+            _concept_node("Bare", "2026-01-01-0900.md"),
+            _concept_node("Other", LECTURE_B),
+        ]
+    )
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.graph is not None
+    assert [n.id for n in removal.graph.nodes] == ["other"]
+    assert removal.nodes == 2
+
+
+def test_a_node_with_no_sources_at_all_is_not_touched():
+    from arbor_worker.skills.concepts import remove_lecture_from_graph
+
+    graph = _concept_map([_concept_node("Orphan"), _concept_node("Only-a", LECTURE_A)])
+
+    removal = remove_lecture_from_graph(graph, "Bio", LECTURE_A)
+
+    assert removal.graph is not None
+    assert [n.id for n in removal.graph.nodes] == ["orphan"]

@@ -17,9 +17,13 @@ def extract_docx_text(source: Path) -> str:
     return "\n\n".join(parts)
 
 
+def docx_pages(text: str) -> list[str]:
+    """The pages of a docx's text: its blank-line blocks, which fingerprints and windows share."""
+    return [c for c in text.split("\n\n") if c.strip()] or [text]
+
+
 def docx_page_count(source: Path) -> int:
     text = extract_docx_text(source)
     if not text.strip():
         return 1
-    chunks = [c for c in text.split("\n\n") if c.strip()]
-    return max(1, len(chunks))
+    return max(1, len(docx_pages(text)))

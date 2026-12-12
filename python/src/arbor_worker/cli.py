@@ -336,6 +336,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="Change only the title; leave the source file's name alone.",
     )
 
+    rl = sub.add_parser(
+        "replace-lecture",
+        help="Reset a lecture for a rebuild: remove its cards, questions and progress, and flag it.",
+    )
+    rl.add_argument("--root", required=True, help="Path to the Knowledge root.")
+    rl.add_argument("--course", required=True, help="Course directory name.")
+    rl.add_argument("--digest", required=True, help="digests/x.md or Course/digests/x.md.")
+    rl.add_argument("--now", default=None, help="UTC instant (ISO-8601) for the history reset row.")
+
+    aan = sub.add_parser(
+        "apply-auto-names",
+        help="Rename each auto-named source after its lecture's title, as JSON. Does nothing while a job runs.",
+    )
+    aan.add_argument("--root", required=True, help="Path to the Knowledge root.")
+
+    ss = sub.add_parser(
+        "split-source",
+        help="New lecture: move a source to <name>-2.<ext> so it is digested as a new file.",
+    )
+    ss.add_argument("--root", required=True, help="Path to the Knowledge root.")
+    ss.add_argument("--course", required=True, help="Course directory name.")
+    ss.add_argument("--path", required=True, help="The source's path from the Knowledge root.")
+
+    ci = sub.add_parser(
+        "classify-import",
+        help="Check picked files against the class's sources by name and content, as JSON.",
+    )
+    ci.add_argument("--root", required=True, help="Path to the Knowledge root.")
+    ci.add_argument("--course", required=True, help="Course directory name.")
+    ci.add_argument(
+        "--subfolder",
+        default=None,
+        help="Folder inside the class the files would be imported into.",
+    )
+    ci.add_argument(
+        "--files-file",
+        required=True,
+        dest="files_file",
+        help="JSON file holding an array of absolute paths to check.",
+    )
+
     si = sub.add_parser("skill-install", help="Install a skill package from a pinned git commit.")
     si.add_argument("--git", required=True, dest="git", help="Git URL or local repository path.")
     si.add_argument("--commit", required=True, help="Full 40-character lowercase commit SHA.")
@@ -461,6 +502,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "rename-lecture":
         from arbor_worker.commands import cmd_rename_lecture
         return cmd_rename_lecture(args)
+    if args.command == "replace-lecture":
+        from arbor_worker.commands import cmd_replace_lecture
+        return cmd_replace_lecture(args)
+    if args.command == "apply-auto-names":
+        from arbor_worker.commands import cmd_apply_auto_names
+        return cmd_apply_auto_names(args)
+    if args.command == "split-source":
+        from arbor_worker.commands import cmd_split_source
+        return cmd_split_source(args)
+    if args.command == "classify-import":
+        from arbor_worker.commands import cmd_classify_import
+        return cmd_classify_import(args)
     if args.command == "skill-index":
         from arbor_worker.skillpkg.index import cmd_skill_index
         return cmd_skill_index(args)

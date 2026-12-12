@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from arbor_worker.schemas.study.concepts import ConceptEdge, ConceptGraph, ConceptNode, ConceptSource
+from arbor_worker.skills.flashcards import digest_file_rel
 
 
 def concept_id(name: str) -> str:
@@ -41,6 +43,71 @@ def merge_graphs(graphs: list[ConceptGraph]) -> ConceptGraph:
         payload["nodes"].extend(dumped["nodes"])
         payload["edges"].extend(dumped["edges"])
     return ConceptsSkill().validate(payload)
+
+
+@dataclass(frozen=True)
+class GraphRemoval:
+    """What taking one lecture out of a concept map leaves (RFC D4, Q29, Q40).
+
+    `graph` is None when no node is left: the schema refuses an empty map, so the caller
+    deletes the file. `nodes` and `edges` count what was deleted outright; a node or edge
+    that only lost the lecture from its sources is not counted. `changed` is False when
+    the map never mentioned the lecture.
+    """
+
+    graph: ConceptGraph | None
+    nodes: int
+    edges: int
+    changed: bool
+
+
+def remove_lecture_from_graph(graph: ConceptGraph, course: str, digest_key: str) -> GraphRemoval:
+    """Take the lecture `digest_key` (`digests/x.md`) out of every node and edge.
+
+    A node or edge lists every lecture that mentions it, so it loses this one from that
+    list and is deleted only when it had sources and none is left. An edge also goes when
+    either of its nodes is deleted. A node or edge with no sources at all names no lecture
+    and is kept.
+    """
+
+    def mentions(source: ConceptSource) -> bool:
+        return digest_file_rel(course, source.digest) == digest_key
+
+    kept_nodes: list[ConceptNode] = []
+    deleted_ids: set[str] = set()
+    changed = False
+    for node in graph.nodes:
+        left = [s for s in node.sources if not mentions(s)]
+        if len(left) == len(node.sources):
+            kept_nodes.append(node)
+            continue
+        changed = True
+        if left:
+            kept_nodes.append(node.model_copy(update={"sources": left}))
+        else:
+            deleted_ids.add(node.id)
+    kept_edges: list[ConceptEdge] = []
+    edges_deleted = 0
+    for edge in graph.edges:
+        if edge.from_ in deleted_ids or edge.to in deleted_ids:
+            changed = True
+            edges_deleted += 1
+            continue
+        left = [s for s in edge.sources if not mentions(s)]
+        if len(left) == len(edge.sources):
+            kept_edges.append(edge)
+            continue
+        changed = True
+        if left:
+            kept_edges.append(edge.model_copy(update={"sources": left}))
+        else:
+            edges_deleted += 1
+    if not changed:
+        return GraphRemoval(graph=graph, nodes=0, edges=0, changed=False)
+    remaining = (
+        graph.model_copy(update={"nodes": kept_nodes, "edges": kept_edges}) if kept_nodes else None
+    )
+    return GraphRemoval(graph=remaining, nodes=len(deleted_ids), edges=edges_deleted, changed=True)
 
 
 class ConceptsSkill:
