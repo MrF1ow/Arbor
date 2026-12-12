@@ -7,6 +7,7 @@ import { hasTauriInvoke, TAURI_UNAVAILABLE } from "~/domain/tauri";
 import type {
   AutoNamesResult,
   ImportCheck,
+  LibraryShowResult,
   ReplaceLectureResult,
   SourceMove,
 } from "~/domain/types";
@@ -187,6 +188,11 @@ export function splitSource(root: string, course: string, path: string): Promise
 /** Keep progress on a "Replace not finished" source: its flag becomes a rebuild (RFC I8). */
 export async function keepProgress(root: string, course: string, path: string): Promise<void> {
   await invoke("keep_progress", { root, course, path });
+}
+
+/** The library's name, members and the user's role in it, or `{present: false}` for a folder with none. */
+export function libraryShow(root: string): Promise<LibraryShowResult> {
+  return invoke<LibraryShowResult>("library_show", { root });
 }
 
 /** Name flagged sources after their lectures' titles (RFC I9). */

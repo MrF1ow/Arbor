@@ -35,7 +35,10 @@ export function formatWorkerEvent(ev: WorkerEvent, providerLabel = "Provider"): 
       line =
         digested.length > 0
           ? `Nothing to process: ${digested.join(", ")} were already digested`
-          : "Nothing to process — everything is up to date.";
+          : // A file the worker held back (a different file nobody chose to rebuild, or a source whose
+            // Replace was not finished) is skipped with no event, so "everything is up to date" can't
+            // be said: point at the review instead (F120, C166).
+            "Nothing to process. Files that wait for your choice, if any, are in the update review.";
       status = "done";
       break;
     }

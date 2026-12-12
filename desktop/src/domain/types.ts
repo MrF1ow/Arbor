@@ -97,6 +97,9 @@ export interface ProviderInfo {
 
 export type AlignmentStatus = "clean_append" | "changed" | "ambiguous" | "identical";
 
+/** How a changed file compares with what was digested from it (RFC D9); null for a source no lecture was made from. */
+export type ContentStatus = "same" | "contains_old" | "different";
+
 export interface PendingSource {
   path: string;
   course: string;
@@ -105,6 +108,20 @@ export interface PendingSource {
   suggested_ranges: [number, number][];
   alignment_status: AlignmentStatus;
   previously_digested: boolean;
+  /*
+   * The five fields below are the plan item's additions (RFC I3). A remote worker that has not been
+   * updated sends none of them, so a reader treats a missing one as an ordinary update row (Q159).
+   */
+  /** How many lectures the source has whose digest file is on disk (Q116); 0 when no lecture holds it. */
+  lecture_count?: number;
+  /** Null (always sent) for a source with no stored entry, a new source (Q131). */
+  content_status?: ContentStatus | null;
+  /** The old pages are all there but an insert or delete moved them: the whole file is digested again (D12). */
+  shifted?: boolean;
+  /** The user chose to digest the whole file again into its lecture (I1). */
+  rebuild?: boolean;
+  /** The user confirmed Replace but the lecture was not reset: the source waits for Keep progress or Replace (I1, D18). */
+  replace_pending?: boolean;
 }
 
 export interface UpdatePlan {

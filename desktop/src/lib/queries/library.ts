@@ -1,10 +1,10 @@
 import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
-import type { DigestInfo, ImportChoice, LibraryShowResult, ReplaceLectureResult } from "~/domain/types";
+import type { DigestInfo, ImportChoice, ReplaceLectureResult } from "~/domain/types";
 import { canUseDesktopIpc } from "~/domain/tauri";
 import { presentUpdatePlanAfterImport, suppressWatch } from "~/lib/events";
-import { errorMessage, invoke, replaceLecture } from "~/lib/ipc";
+import { errorMessage, invoke, libraryShow, replaceLecture } from "~/lib/ipc";
 import { qk } from "~/lib/queries/keys";
 import { holdStudyWritesForLecture } from "~/lib/study-writes";
 
@@ -16,7 +16,7 @@ export function useLibrary(root: string | null) {
   return useQuery({
     queryKey: qk.library(root ?? ""),
     enabled: Boolean(root) && canUseDesktopIpc(),
-    queryFn: () => invoke<LibraryShowResult>("library_show", { root: root! }),
+    queryFn: () => libraryShow(root!),
   });
 }
 
@@ -161,6 +161,23 @@ export function replaceNotConfirmedMessage(name: string, title: string): string 
 async function lectureSources(root: string, course: string): Promise<Map<string, string | null>> {
   const listed = await invoke<DigestInfo[]>("list_digests", { root, course });
   return new Map(listed.map((row) => [row.path, row.source_path ?? null]));
+}
+
+/**
+ * The lectures a source made, as `list_digests` has them now: those whose source is this file,
+ * named from the library root as a plan item names it. The update review's Replace finds the
+ * lecture to reset here (RFC I8): a plan item carries only how many lectures its source has.
+ * Rejects when the list can't be had.
+ */
+export async function lecturesOfSource(
+  root: string,
+  course: string,
+  sourcePath: string,
+): Promise<{ digest: string; title: string }[]> {
+  const listed = await invoke<DigestInfo[]>("list_digests", { root, course });
+  return listed
+    .filter((row) => row.source_path === sourcePath && row.path.startsWith(`${course}/`))
+    .map((row) => ({ digest: row.path.slice(course.length + 1), title: row.title }));
 }
 
 export function useImportSourcesMutation() {

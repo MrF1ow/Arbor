@@ -1372,6 +1372,19 @@ export function createMockHandler(
           digest_file: String(payload.digest ?? ""),
           removed: { cards: 0, questions: 0, nodes: 0, progress: 0 },
         };
+      case "split_source": {
+        // Rust answers `{from, to}`, both from the library root, `to` being `<name>-2.<ext>`.
+        const from = String(payload.path ?? "");
+        const dot = from.lastIndexOf(".");
+        const to = dot > from.lastIndexOf("/") ? `${from.slice(0, dot)}-2${from.slice(dot)}` : `${from}-2`;
+        return { from, to };
+      }
+      case "keep_progress":
+        // Rust answers nothing.
+        return null;
+      case "apply_auto_names":
+        // Nothing needed a name (or the call was skipped while a job ran): Rust's empty result.
+        return { moves: [], failures: [] };
       case "create_course": {
         const name = String(payload.name ?? "new-class");
         return name.trim().toLowerCase().replace(/\s+/g, "-");
@@ -1397,7 +1410,8 @@ export function createMockHandler(
       case "cancel_all_jobs":
         return null;
       case "plan_update":
-        return { pending: isMockMode() ? mockPendingSources() : [] };
+        // The worker always sends `synthesis_pending`, a class list, empty when nothing is owed.
+        return { pending: isMockMode() ? mockPendingSources() : [], synthesis_pending: [] };
       case "start_update":
         return simulateUpdateJobs(String(payload.root ?? FIXTURE_ROOT_FALL), payload.selections);
       default:

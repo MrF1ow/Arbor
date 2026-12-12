@@ -7,7 +7,12 @@ import { HELD_STUDY_WRITES_KEY, PENDING_STUDY_WRITES_KEY } from "~/domain/study-
 import { getSuppressWatchUntilForTests, resetSuppressWatchForTests } from "~/lib/events";
 import { createAppQueryClient } from "~/lib/query-client";
 import { qk } from "~/lib/queries/keys";
-import { REPLACE_NOT_RESET_MESSAGE, replaceLectureSafely, useImportSourcesMutation } from "~/lib/queries/library";
+import {
+  lecturesOfSource,
+  REPLACE_NOT_RESET_MESSAGE,
+  replaceLectureSafely,
+  useImportSourcesMutation,
+} from "~/lib/queries/library";
 import { flushStudyWrites, resetStudyWriteQueueForTests, useEnqueueStudyWrite } from "~/lib/study-writes";
 import { resetJobStoreForTests } from "~/stores/job-store";
 import { useStudyWritesStore } from "~/stores/study-writes-store";
@@ -532,5 +537,41 @@ describe("replaceLectureSafely", () => {
       replaceLectureSafely(queryClient, FIXTURE_ROOT_FALL, "cell-biology", "digests/2026-09-01.md"),
     ).rejects.toThrow("A job is running in this library. Replace the lecture when it finishes.");
     expect(queryClient.getQueryState(qk.readingState(FIXTURE_ROOT_FALL))?.isInvalidated).toBe(false);
+  });
+});
+
+
+describe("lecturesOfSource", () => {
+  afterEach(() => {
+    clearTauriMocks();
+  });
+
+  it("lecturesOfSource names a source's lecture by its class-relative digest key and title", async () => {
+    installMockIpc({
+      list_digests: () => [
+        digestRow("digests/2026-09-01.md", "cell-biology/week3/notes.pdf", "Cell Respiration"),
+        digestRow("digests/2026-09-08.md", "cell-biology/other.pdf", "Membranes"),
+        digestRow("digests/2026-09-15.md", null, "Orphan"),
+      ],
+    });
+    expect(await lecturesOfSource(FIXTURE_ROOT_FALL, "cell-biology", "cell-biology/week3/notes.pdf")).toEqual([
+      { digest: "digests/2026-09-01.md", title: "Cell Respiration" },
+    ]);
+  });
+
+  it("lecturesOfSource lists every lecture an old split source made", async () => {
+    installMockIpc({
+      list_digests: () => [
+        digestRow("digests/2026-09-01.md", "cell-biology/notes.pdf", "Part one"),
+        digestRow("digests/2026-09-08.md", "cell-biology/notes.pdf", "Part two"),
+      ],
+    });
+    const lectures = await lecturesOfSource(FIXTURE_ROOT_FALL, "cell-biology", "cell-biology/notes.pdf");
+    expect(lectures.map((lecture) => lecture.title)).toEqual(["Part one", "Part two"]);
+  });
+
+  it("lecturesOfSource finds nothing for a source no lecture names", async () => {
+    installMockIpc({ list_digests: () => [digestRow("digests/2026-09-01.md", "cell-biology/other.pdf")] });
+    expect(await lecturesOfSource(FIXTURE_ROOT_FALL, "cell-biology", "cell-biology/notes.pdf")).toEqual([]);
   });
 });

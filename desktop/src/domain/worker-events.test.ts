@@ -121,13 +121,10 @@ describe("formatWorkerEvent", () => {
     expect(formatted.status).toBe("done");
   });
 
-  it("keeps the plain nothing-to-process line when no file was already digested", () => {
-    expect(formatWorkerEvent({ type: "nothing_to_process", already_digested: [] }).line).toBe(
-      "Nothing to process — everything is up to date.",
-    );
-    expect(formatWorkerEvent({ type: "nothing_to_process" }).line).toBe(
-      "Nothing to process — everything is up to date.",
-    );
+  it("points the plain nothing-to-process line at the update review for a different file and an unfinished Replace alike, not at everything being up to date", () => {
+    const line = "Nothing to process. Files that wait for your choice, if any, are in the update review.";
+    expect(formatWorkerEvent({ type: "nothing_to_process", already_digested: [] }).line).toBe(line);
+    expect(formatWorkerEvent({ type: "nothing_to_process" }).line).toBe(line);
   });
 
   it("reads commit_paths as a commit about to happen, not as a raw event name", () => {
