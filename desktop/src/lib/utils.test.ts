@@ -27,6 +27,10 @@ describe("cn / tailwind-merge custom tokens", () => {
     expect(cn("max-h-72", "max-h-jobs-pane")).toBe("max-h-jobs-pane");
   });
 
+  it("lets a spacing token replace a default max-height", () => {
+    expect(cn("max-h-72", "max-h-dialog-tall")).toBe("max-h-dialog-tall");
+  });
+
   it("merges dialog top offset against fractional top", () => {
     expect(cn("top-1/2", "top-palette-top")).toBe("top-palette-top");
   });

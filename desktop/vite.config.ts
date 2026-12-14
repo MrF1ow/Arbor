@@ -59,5 +59,6 @@ export default defineConfig(async () => ({
     environment: "happy-dom",
     setupFiles: ["src/test/setup.ts"],
     include: ["src/**/*.test.{ts,tsx}"],
+    css: { include: [/index\.css/] },
   },
 }));

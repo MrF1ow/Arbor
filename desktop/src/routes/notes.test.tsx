@@ -25,8 +25,8 @@ import { useSelectionStore } from "~/stores/selection-store";
 import { renderAppAtRoute } from "~/test/render";
 import { useUiStore } from "~/stores/ui-store";
 
-// Vitest empties CSS imports (even `?raw`) and `src` has no Node types: read index.css from disk
-// through an untyped dynamic import. Tests run from `desktop/`.
+// `src` has no Node types: read index.css from disk through an untyped dynamic import.
+// Tests run from `desktop/`.
 const NODE_FS = "node:fs";
 const { readFileSync } = (await import(/* @vite-ignore */ NODE_FS)) as {
   readFileSync: (path: string, encoding: "utf8") => string;
