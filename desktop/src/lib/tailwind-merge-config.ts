@@ -20,7 +20,7 @@ function themeBodies(css: string): string {
   return bodies.join("\n");
 }
 
-export function themeTokenNames(css: string, prefix: string): string[] {
+function themeTokenNames(css: string, prefix: string): string[] {
   const re = new RegExp(`--${prefix}-(${TOKEN})\\s*:`, "g");
   const names: string[] = [];
   for (const match of themeBodies(css).matchAll(re)) {
@@ -44,10 +44,15 @@ function unique(names: string[]): string[] {
   return [...new Set(names)];
 }
 
-export function createTwMerge(css: string) {
-  if (!css.includes("@theme")) {
+function stripComments(css: string): string {
+  return css.replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+export function createTwMerge(source: string) {
+  const css = stripComments(source);
+  if (themeBodies(css).trim() === "") {
     throw new Error(
-      "cn() reads custom classes from desktop/src/index.css. The import was empty, so a class such as top-palette-top stays beside top-1/2 and the stylesheet order wins. Import index.css as raw text; Vitest stubs that import unless test.css.include matches index.css.",
+      "cn(): index.css has no @theme block. Vitest stubs CSS imports unless test.css.include matches it.",
     );
   }
   const text = unique([...themeTokenNames(css, "text"), ...utilityNames(css, "text")]);
