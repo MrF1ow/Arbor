@@ -9,7 +9,7 @@ watches:
   - python/pyproject.toml
   - .github/workflows/test.yml
   - docs/superpowers/plans/2026-10-17-roadmap-completion/linux-live-run.md
-updated: "d6141a52f8f824f28910cf3df3cc5a7d9e08749b"
+updated: "c95e26cb3fb2edb797e36343e23c9f63b5193b66"
 ---
 
 # Run, test and verify Arbor
@@ -32,6 +32,7 @@ Three parts: `python/` (the `arbor-worker` CLI, uv), `desktop/` (React + Vite fr
   - `cd python && timeout 1800 uv run pytest` (~17 min; the profile gate uses the same 1800s)
   - `mkdir -p desktop/dist && timeout 1800 cargo test --manifest-path desktop/src-tauri/Cargo.toml` (~1 min warm; first build much longer)
 - Desktop tests are mostly source greps and miss type and runtime errors. Build and lint are not optional.
+- Vitest leaves `src/index.css?raw` intact because `vite.config.ts` sets `test.css.include` to `index.css`. `cn()` reads theme tokens from that import. Dropping the include makes Vitest stub the file, and a custom class stays beside the default it should replace.
 - Known local flake: `src/components/app/search-palette.test.tsx` ("anchors the palette below the header…") times out under load on this machine (`Unable to find role="dialog"`), and CI is green on the same commit. Rerun `npx vitest run src/components/app/search-palette.test.tsx` before blaming your change. Same for `src/routes/settings.test.tsx > settings > forces check_auth after a provider change`: it fails under load (full `npm test` while pytest runs) and passes alone.
 - CI: `test.yml` (python, desktop, rust jobs) on every PR and on main; `macos-dmg.yml` builds the DMG on main; `release-macos.yml` publishes a Release on a `v*` tag, plus the signed `.app.tar.gz` and `latest.json` the in-app updater reads (it needs the `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` secrets; `macos-dmg.yml` doesn't).
 
