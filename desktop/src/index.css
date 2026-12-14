@@ -221,8 +221,7 @@
   --z-index-toast: 50;
 }
 
-/* Text styles from the Arbor design (FigCraft "Type"): family, size and line height in one class.
-   Register every new text-* name in src/lib/tailwind-merge-config.ts. */
+/* Text styles from the Arbor design (FigCraft "Type"): family, size and line height in one class. */
 @utility text-display {
   font-family: var(--font-serif);
   font-size: 30px;
