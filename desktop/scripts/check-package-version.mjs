@@ -5,8 +5,11 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const repoRoot = path.resolve(here, "../..");
 
-const FIX =
-  "Package versions must be one number. arbor-worker --version reads python/src/arbor_worker/__init__.py; set that file, python/pyproject.toml, desktop/package.json, desktop/package-lock.json, desktop/src-tauri/Cargo.toml, desktop/src-tauri/Cargo.lock, desktop/src-tauri/tauri.conf.json, and the Current package line in CHANGELOG.md to the same version.";
+const FIX = [
+  "Package versions must be one number.",
+  "arbor-worker --version reads python/src/arbor_worker/__init__.py, so that file counts too.",
+  "Set every file below to the same version.",
+];
 
 function quoted(text, pattern) {
   const match = text.match(pattern);
@@ -24,6 +27,7 @@ export function readPackageVersions(root) {
       /__version__\s*=\s*"([^"]+)"/,
     ),
     "python/pyproject.toml": quoted(read("python/pyproject.toml"), /^version\s*=\s*"([^"]+)"/m),
+    "python/uv.lock": quoted(read("python/uv.lock"), /name = "arbor-worker"\nversion = "([^"]+)"/),
     "desktop/package.json": pkg.version ?? "(missing)",
     "desktop/package-lock.json": lock.version ?? "(missing)",
     "desktop/package-lock.json#packages": lock.packages?.[""]?.version ?? "(missing)",
@@ -46,5 +50,13 @@ export function packageVersionError(versions) {
     return null;
   }
   const lines = Object.entries(versions).map(([file, version]) => `${file}: ${version}`);
-  return `${FIX}\n${lines.join("\n")}`;
+  return [...FIX, ...lines].join("\n");
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const error = packageVersionError(readPackageVersions(process.argv[2] ?? repoRoot));
+  if (error) {
+    console.error(error);
+    process.exit(1);
+  }
 }
