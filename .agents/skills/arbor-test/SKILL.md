@@ -9,7 +9,7 @@ watches:
   - python/pyproject.toml
   - .github/workflows/test.yml
   - docs/superpowers/plans/2026-10-17-roadmap-completion/linux-live-run.md
-updated: "c95e26cb3fb2edb797e36343e23c9f63b5193b66"
+updated: "6b90580d2a4e1d65b8a19951e7f0ec3f28e2b7f1"
 ---
 
 # Run, test and verify Arbor

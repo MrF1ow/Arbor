@@ -19,7 +19,7 @@ def run(argv):
 def test_version_flag():
     code, out, _ = run(["--version"])
     assert code == 0
-    assert "0.6.2" in out
+    assert "0.6.3" in out
 
 
 def test_subcommands_registered():
