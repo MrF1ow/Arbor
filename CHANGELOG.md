@@ -2,11 +2,15 @@
 
 Package version for the worker, desktop, and Tauri app. See [Version numbering](PROJECT.md#version-numbering) in `PROJECT.md`.
 
-**Version 2** is complete at `v0.2.0`. **Version 3** at `v0.3.0`. **Version 4** at `v0.4.0`. **Version 5** at `v0.5.0`. **Version 6** completes at `v0.6.0` (UI cutover). **Current package:** `0.6.2`. **Current tag:** `v0.6.2`. Every earlier release listed here is tagged.
+**Version 2** is complete at `v0.2.0`. **Version 3** at `v0.3.0`. **Version 4** at `v0.4.0`. **Version 5** at `v0.5.0`. **Version 6** completes at `v0.6.0` (UI cutover). **Current package:** `0.6.3`. **Current tag:** `v0.6.3`. Every earlier release listed here is tagged.
 
 **Numbering (since 2026-11-01):** tags stay below 1.0. Version N completes at `v0.N.0`, and every release on the way to the next Version bumps the patch (`v0.5.35`, `v0.5.36`, …). The UI cutover that completes Version 6 is `v0.6.0`. Before 2026-11-01 the tags ran `v1.0.0`–`v5.26.5`; each old major X became `0.X` with its releases numbered in order (`v2.1.0` → `v0.2.1`, `v5.26.5` → `v0.5.34`, and the untagged 5.26.6 → `v0.5.35`), and the early `0.1.0`/`0.2.0` became `0.0.1`/`0.0.2`. Plans and docs under `docs/` use the new numbers too; historical branch names such as `release/v3.0.0` keep their real names.
 
 ## Unreleased
+
+## 0.6.3 — 2026-12-16
+
+Git tag `v0.6.3`. **Product:** one lecture per file, a choice for every same-named upload, and a full deck and quiz that cover every topic. Worker, desktop, and Tauri report `0.6.3`. Installs on 0.6.2 get it through the in-app update.
 
 - **One file is one lecture.** A file digested in several page ranges, a large PDF digested in chunks and a file that grew each end up as one lecture, not several. When a file grows, only its new pages go to the provider and are merged into the same lecture; its title, overview and review questions are rewritten, and its reading progress, cards and quiz scores stay. A file re-uploaded shorter no longer fails.
 - **A same-named upload asks first.** Adding a file whose name is already in the class opens a choice for that file: **Update** (new and changed pages are digested into the same lecture, progress kept), **Keep both** (stored under its own name and digested as a new lecture), **Replace** (the lecture is rebuilt from the new file after a warning; its reading progress, cards and quiz questions are removed) or **Skip**. Arbor preselects from what the file holds, and a file the class already has reads "Already in this class" and isn't imported. Nothing is copied until you confirm.
@@ -14,6 +18,8 @@ Package version for the worker, desktop, and Tauri app. See [Version numbering](
 - **Sources are named after their lectures.** A file kept beside another is renamed after its lecture's title once Arbor is idle (`Cell Respiration.pdf`), as Rename lecture would name it.
 - Libraries whose worker runs over SSH keep today's import and review: no choice dialog, no held-back files, no renaming.
 - **Update every machine that digests into a shared library.** A machine still on 0.6.2 keeps splitting a grown file into a new lecture, and when it edits a digest, this version rebuilds that lecture from the edited digest, so the next build summarises a summary.
+- **Build full deck and Build full quiz.** The study toolbar and the empty state offer a full build next to the quick one: one pass per lecture that goes through every topic section by section, then passes that connect ideas across neighbouring lectures. Before it starts, a confirm names the AI calls (at least one per lecture plus one), the lectures covered, what it replaces and keeps, and the provider's tightest usage window. Scoped, chat and manual cards and questions stay. A later Refresh keeps the full items of unchanged lectures, and a run that fails part-way still saves the passes that finished.
+- **Fixes:** the search palette opens at its set height and the update review dialog keeps its tall size, instead of a default class overriding them.
 
 ## 0.6.2 — 2026-12-03
 
