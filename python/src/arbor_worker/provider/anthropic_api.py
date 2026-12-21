@@ -41,7 +41,10 @@ DEFAULT_ANTHROPIC_API_MODELS = [
     Model(id="claude-haiku-5-5", label="Haiku 5.5"),
 ]
 
-_RUN_TIMEOUT = 120.0
+# A non-streaming reply sends nothing until it is finished, so this caps the whole call.
+_RUN_TIMEOUT = 600.0
+# Thinking counts toward this limit as well as the reply.
+_MAX_TOKENS = 16_000
 
 
 class AnthropicApiProvider:
@@ -115,7 +118,7 @@ class AnthropicApiProvider:
             user_content = request.prompt
         body: dict = {
             "model": request.model_id,
-            "max_tokens": 4096,
+            "max_tokens": _MAX_TOKENS,
             "messages": [{"role": "user", "content": user_content}],
         }
         if request.system is not None:
