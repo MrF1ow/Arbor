@@ -104,10 +104,10 @@ class DiagramsSkill:
             '{"schema_version":1,"course":"'
             f'{course}","nodes":[{{"name":"Mitochondrion diagram","summary":'
             '"Labeled organelle on slide 4.","kind":"figure",'
-            '"sources":[{{"digest":"digests/2026-08-15.md","heading":"Figures"}}]}}],'
-            '"edges":[{{"from":"mitochondrion-diagram","to":"glycolysis",'
-            '"relation":"illustrates","sources":[{{"digest":'
-            '"digests/2026-08-15.md","heading":"Figures"}}]}}]}\n\n'
+            '"sources":[{"digest":"digests/2026-08-15.md","heading":"Figures"}]}],'
+            '"edges":[{"from":"mitochondrion-diagram","to":"glycolysis",'
+            '"relation":"illustrates","sources":[{"digest":'
+            '"digests/2026-08-15.md","heading":"Figures"}]}]}\n\n'
             f"Page images:\n{listed}\n\n"
             f"Course digests:\n\n{digest_text}"
         )
