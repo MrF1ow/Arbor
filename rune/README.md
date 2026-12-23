@@ -17,7 +17,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`cargo run -p arbor-rune -- --snap out.png` draws the window headless to a PNG; keep snaps out of the repo. A release build takes these flags only when it is built with `-F tooling`; without it, it refuses every argument. On a host with no GPU adapter set `RUNE_ALLOW_NO_GPU=1` and the smoke test skips with Rune's skip line.
+`cargo run -p arbor-rune -- --snap target/out.png` draws the window headless to a PNG; keep snaps out of the repo. A release build takes these flags only when it is built with `-F tooling`; without it, it refuses every argument. On a host with no GPU adapter set `RUNE_ALLOW_NO_GPU=1` and the smoke test skips with Rune's skip line.
 
 ## Build and run by hand
 
