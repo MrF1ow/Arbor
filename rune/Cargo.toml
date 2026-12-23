@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["core", "app", "tools/golden"]
+
+[workspace.package]
+version = "0.6.3"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "dd6fc49d", features = ["native-file-dialog"] }
+rune-core = { git = "https://github.com/anomalyco/rune", rev = "dd6fc49d" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "dd6fc49d", default-features = false, features = ["markdown"] }
+
+[profile.release]
+panic = "unwind"

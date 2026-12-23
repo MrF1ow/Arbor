@@ -59,3 +59,41 @@ jobs:
         run: |
           mkdir -p desktop/dist
           cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+  # The Rust-only app in rune/. The runner may have no Metal adapter, so RUNE_ALLOW_NO_GPU=1 lets the
+  # GPU scene tests skip with Rune's own line, and ci-test.sh lists them; the Mac run is the real gate.
+  # The bridge to the Python worker needs `uv sync --project python` until the port finishes.
+  rune:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      RUNE_ALLOW_NO_GPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Sync the Python worker
+        run: uv sync --project python
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rune
+          # Rune's build cache is big: one saved per PR could push the other jobs' caches out of the repo's limit
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Format
+        working-directory: rune
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: rune
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: rune/scripts/ci-test.sh

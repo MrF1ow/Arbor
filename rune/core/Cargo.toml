@@ -1,0 +1,8 @@
+[package]
+name = "arbor-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune-core.workspace = true

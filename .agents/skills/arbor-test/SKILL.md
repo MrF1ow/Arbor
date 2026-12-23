@@ -9,12 +9,12 @@ watches:
   - python/pyproject.toml
   - .github/workflows/test.yml
   - docs/superpowers/plans/2026-10-17-roadmap-completion/linux-live-run.md
-updated: "6b90580d2a4e1d65b8a19951e7f0ec3f28e2b7f1"
+updated: "37634e06b703e33cfd831788133750970ecf2d4e"
 ---
 
 # Run, test and verify Arbor
 
-Three parts: `python/` (the `arbor-worker` CLI, uv), `desktop/` (React + Vite frontend, npm), `desktop/src-tauri/` (the Tauri v2 Rust shell that spawns the worker).
+Four parts: `python/` (the `arbor-worker` CLI, uv), `desktop/` (React + Vite frontend, npm), `desktop/src-tauri/` (the Tauri v2 Rust shell that spawns the worker), and `rune/` (the Rust-only app being built; see "Rune app"). The rest of this file is for the first three.
 
 ## Run it
 - Install: `cd desktop && npm ci` and `cd python && uv sync`. A fresh worktree has neither, so every desktop check fails until `npm ci` runs.
@@ -33,7 +33,7 @@ Three parts: `python/` (the `arbor-worker` CLI, uv), `desktop/` (React + Vite fr
   - `mkdir -p desktop/dist && timeout 1800 cargo test --manifest-path desktop/src-tauri/Cargo.toml` (~1 min warm; first build much longer)
 - Desktop tests are mostly source greps and miss type and runtime errors. Build and lint are not optional.
 - Known local flake: `src/components/app/search-palette.test.tsx` ("anchors the palette below the header…") times out under load on this machine (`Unable to find role="dialog"`), and CI is green on the same commit. Rerun `npx vitest run src/components/app/search-palette.test.tsx` before blaming your change. Same for `src/routes/settings.test.tsx > settings > forces check_auth after a provider change`: it fails under load (full `npm test` while pytest runs) and passes alone.
-- CI: `test.yml` (python, desktop, rust jobs) on every PR and on main; `macos-dmg.yml` builds the DMG on main; `release-macos.yml` publishes a Release on a `v*` tag, plus the signed `.app.tar.gz` and `latest.json` the in-app updater reads (it needs the `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` secrets; `macos-dmg.yml` doesn't).
+- CI: `test.yml` (python, desktop, rust and rune jobs) on every PR and on main; `macos-dmg.yml` builds the DMG on main; `release-macos.yml` publishes a Release on a `v*` tag, plus the signed `.app.tar.gz` and `latest.json` the in-app updater reads (it needs the `TAURI_SIGNING_PRIVATE_KEY`/`_PASSWORD` secrets; `macos-dmg.yml` doesn't).
 
 ## Verify on the real thing
 - UI, mocked: start mock mode (above) and load it in a headless browser; screenshot from there, never from the real outputs.
@@ -60,6 +60,12 @@ Three parts: `python/` (the `arbor-worker` CLI, uv), `desktop/` (React + Vite fr
 - **Fixed ports 1420/1421:** another checkout's `tauri dev` may hold them.
 - **Slow suites:** run everything under `timeout`, and look for orphaned `node --test` processes afterwards.
 - **Marketplace pins:** a PR that moves a pin in `marketplace/index.json` must merge with a merge commit, or the pinned commit becomes unreachable.
+
+## Rune app (`rune/`)
+- Its own Cargo workspace; it never touches `desktop/` or `python/`. Checks, from `rune/`, run on the Mac with the GPU scene tests: `timeout 600 cargo fmt --check`, `timeout 1800 cargo clippy --workspace --all-targets -- -D warnings`, `timeout 2400 cargo test --workspace`. CI runs `uv sync --project python` before the tests, for a test that needs the Python bridge; none does yet.
+- CI's `rune` job (`macos-latest`) runs the same with `RUNE_ALLOW_NO_GPU=1`, and `rune/scripts/ci-test.sh` runs the tests one at a time and lists each GPU scene that skipped, by test program and test name, in the log and the job summary. The Mac run is the gate; a PR from a `rune/` phase merges only on the owner's word.
+- Live runs are headless only, by the steps in `rune/LIVE-RUN.md`: scratch `HOME` and `GIT_CONFIG_GLOBAL`, a seeded `settings.json`, the built binary (`rune/scripts/bundle.sh`) run as `arbor-rune --script … --snap …`, and a teardown that kills only the PIDs the run started, then checks with `pgrep -x arbor-rune` that none is left. Never run `arbor-rune` without `--snap`, `--script` or `--tree`: it opens a window. No Xvfb, and nothing in `rune/` opens a window unless the owner asks.
+- Claude Code has no login under a scratch `HOME` (it is in the Keychain), so a live run that needs the provider can't work there: use fakes. The doc's pre-check, `claude -p ok` on its own, uses the owner's normal login (its sections 3 and 4).
 
 ## Clean up
 - Stop the app, Vite, Xvfb and the scratch env's `kache-engine daemon` (it outlives the app's process group) by PID, never by pattern. `setsid` forks, so `$!` is not the PID: take it from `pgrep -x`.
