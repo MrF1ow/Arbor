@@ -1,0 +1,16 @@
+[package]
+name = "arbor-rune"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+arbor-core = { path = "../core" }
+rune.workspace = true
+rune-kit.workspace = true
+
+[features]
+tooling = ["rune/tooling"]
+
+[dev-dependencies]
+toml = "1"
