@@ -1,1 +1,1 @@
-//! Arbor's backend for the Rune app. P1 only makes the crate; later phases fill it.
+//! Arbor's backend for the Rune app. It is an empty crate for now; the backend goes here later.

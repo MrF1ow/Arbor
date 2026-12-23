@@ -1,4 +1,4 @@
-//! D32: `arbor-rune` takes Rune's headless flags and refuses any other flag with its usage and exit 2.
+//! `arbor-rune` takes Rune's headless flags and refuses any other flag with its usage and exit 2.
 
 use std::process::Command;
 

@@ -1,4 +1,4 @@
-//! B53: `rune/PARITY.md` against the v0.6.3 UI inventory and the tests that exist.
+//! `rune/PARITY.md` against the v0.6.3 UI inventory and the tests that exist.
 //!
 //! `judge` judges one `PARITY.md` text against one inventory text; `parity_forms_table` feeds it synthetic
 //! text and `the_real_files_pass` feeds it the files of this workspace. `fn_names_table` covers how a proof

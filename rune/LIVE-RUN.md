@@ -83,7 +83,7 @@ That is expected. It means the app can start and draw in a live run, but anythin
 
 ## 4. The pre-check
 
-This shows that the `claude` CLI on this Mac is installed, signed in and answering. It uses your normal login, by the owner's choice, because that login is in the Keychain. It runs `claude` alone, never the app, in an empty folder and without your session's variables:
+This shows that the `claude` CLI on this Mac is installed, signed in and answering. It uses your normal login, by the owner's choice, because that login is in the Keychain, which a scratch `HOME` can't see. It runs `claude` alone, never the app, in an empty folder and without your session's variables:
 
 ```sh
 mkdir "$SCRATCH/pre-check"

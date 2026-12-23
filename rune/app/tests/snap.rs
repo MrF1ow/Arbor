@@ -1,5 +1,5 @@
-//! W2, W4: `arbor-rune --snap` draws the empty window headless, or skips visibly without a GPU.
-//! The B56 risk: CI without Metal skips only under `RUNE_ALLOW_NO_GPU=1`, with Rune's own skip line.
+//! `arbor-rune --snap` draws the empty window headless, or skips visibly without a GPU: CI without
+//! Metal skips only under `RUNE_ALLOW_NO_GPU=1`, with Rune's own skip line.
 
 #[path = "snap/settle.rs"]
 mod settle;

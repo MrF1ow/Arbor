@@ -1,4 +1,4 @@
-//! B2: the Rune rev, the crate allowlist and the dependency sources of `rune/`.
+//! The Rune rev, the crate allowlist and the dependency sources of `rune/`.
 //!
 //! `check_manifest` judges one `Cargo.toml`, `check_lock` the `Cargo.lock`; the table tests feed them
 //! synthetic text and `the_real_workspace_passes` feeds them the files of this workspace.
