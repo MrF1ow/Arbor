@@ -12,11 +12,11 @@ gates:
   tag: ask                 # a v* tag publishes a signed auto-update; tags wait for the owner (owner, 2026-12-07)
 delivery: pr            # pr | stack | local
 checks:
-  - "cd desktop && timeout 600 npm test"
+  - "cd desktop && TZ=UTC timeout 600 npm test"
   - "cd desktop && timeout 600 npm run lint"
   - "cd desktop && timeout 900 npm run build"
-  - "cd python && timeout 1800 uv run pytest"
-  - "mkdir -p desktop/dist && timeout 1800 cargo test --manifest-path desktop/src-tauri/Cargo.toml"
+  - "cd python && timeout 1800 uv run pytest --deselect tests/test_pipeline.py::test_a_class_holding_a_file_whose_name_is_not_utf8_is_digested_and_committed --deselect tests/test_pipeline.py::test_a_job_removes_only_the_temp_manifests_of_the_classes_it_runs_and_only_that_name"
+  - "mkdir -p desktop/dist && timeout 1800 cargo test --manifest-path desktop/src-tauri/Cargo.toml -- --skip import_never_overwrites_a_name_the_filesystem_folds_onto_an_existing_file --skip import_update_writes_to_the_stored_path_keeping_its_spelling"
 rules:                     # repo rules every delegate brief carries
   - "Live runs use the Claude Code provider (the claude CLI, on the user's Claude plan); copy only ~/.claude/.credentials.json into the scratch HOME. Codex is tested with fakes only."
   - "Live runs never touch the user's screen: use a leased Xvfb display (flow-run lease <run> display), never the real one."
@@ -25,8 +25,8 @@ rules:                     # repo rules every delegate brief carries
   - "Releases stay below 1.0: v0.N.x is Version N."
   - "A PR that moves a marketplace index pin is merged with a merge commit, not squash, or the pinned commit becomes unreachable."
   - "Mac batch runs don't gate tags; the Linux live run and the macos-dmg CI job do."
-test_setup: "cd desktop && npm ci"
-test_one: "cd desktop && npx vitest run ../{file} -t {pattern}"
+test_setup: null
+test_one: null
 deploy_on_merge: false
 testing_skill: .agents/skills/arbor-test/SKILL.md
 design: ~/Projects/designs/Arbor/Arbor.figcraft
@@ -41,3 +41,5 @@ history:
   - "2026-12-08: test_setup and test_one set for the desktop vitest suite (red check on); deploy_on_merge false (merges ship nothing; only v* tags publish a release)"
   - "2026-12-07: tag gate auto -> ask (owner decision: a v* tag publishes a signed auto-update, so a tag waits for the owner; ask, not never, because tags are how Arbor releases)"
   - "2026-12-11: python check timeout 900s -> 1800s (run r20261210-a01557, conductor default under hands-off): the suite took ~870s on base, P14 adds ~60 worker tests, and the P14 gate hit exit 124 at 900s twice, once with nothing else running; no test skipped, no package installed"
+  - "2026-12-23: checks run on the owner's Mac now (owner approved, run r20261222-2d3612): npm test gets TZ=UTC, since one test fails outside UTC; pytest deselects 2 tests and the desktop cargo test skips 2 whose file names macOS refuses or folds together (non-UTF-8, case, Unicode form). Nothing else is skipped, and test.yml still runs all of them on Ubuntu"
+  - "2026-12-23: test_setup and test_one set to null while rune/ is being built (owner approved, run r20261222-2d3612): the red and mutation checks only run vitest, so they can't judge Rust tests, and they make a git worktree, which this work forbids. When the rune/ work is done they go back to test_setup 'cd desktop && npm ci' and test_one 'cd desktop && npx vitest run ../{file} -t {pattern}'"
