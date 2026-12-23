@@ -50,7 +50,7 @@ cat > "$SETTINGS_DIR/settings.json" <<EOF
   "knowledge_roots": [{"path": "$SCRATCH/library", "kind": "personal", "name": "Live run"}],
   "active_root": "$SCRATCH/library",
   "provider_id": "claude",
-  "model_id": "claude-haiku-5-5"
+  "model_id": "claude-sonnet-5-5"
 }
 EOF
 ```
