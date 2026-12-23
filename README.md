@@ -329,6 +329,7 @@ Arbor/
 ├── scripts/            # sidecar bundle helper for the macOS DMG
 ├── python/             # arbor-worker CLI and pipeline
 ├── desktop/            # Tauri v2 shell + UI
+├── rune/               # the Rust-only app being built on Rune (Cargo workspace)
 └── docs/               # design specs and historical implementation plans
 ```
 
@@ -336,6 +337,7 @@ Component READMEs:
 
 - [`python/README.md`](python/README.md) — worker commands and event schema
 - [`desktop/README.md`](desktop/README.md) — dev run, manual test checklist
+- [`rune/README.md`](rune/README.md) — the Rust-only Arbor being built; `desktop/` is still the app people use
 
 ---
 

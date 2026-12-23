@@ -91,7 +91,7 @@ mkdir "$SCRATCH/pre-check"
   TERM=xterm-256color LANG=en_US.UTF-8 claude -p ok --output-format json </dev/null) | grep -o '"is_error":[a-z]*'
 ```
 
-It must print `"is_error":false`. It makes one short request on your Claude plan and leaves one session record in `~/.claude`: leave that there, and change nothing else in that folder. If it prints `true` or nothing, Claude Code isn't usable on this Mac.
+It must print `"is_error":false`. It makes one short request on your Claude plan and leaves Claude Code's own record of the session in your Claude Code files (`~/.claude` and `~/.claude.json`): leave both alone, and don't open or edit them. If it prints `true` or nothing, Claude Code isn't usable on this Mac.
 
 A pass says nothing about the scratch `HOME`: the app still can't use Claude Code there.
 
@@ -135,5 +135,5 @@ unset GIT_CONFIG_GLOBAL
 ## Ways to hurt yourself
 
 - **Opening a window.** `arbor-rune` with no `--snap`, `--script` or `--tree` opens one. So does `open Arbor.app`.
-- **Your real Claude Code login.** The pre-check is the only command that uses it. Never edit or clean up `~/.claude`, never run `claude auth logout`, never read or copy the Keychain item or a credentials file.
+- **Your real Claude Code login.** The pre-check is the only command that uses it. Never open, edit or clean up `~/.claude` or `~/.claude.json`, never run `claude auth logout`, never read or copy the Keychain item or a credentials file.
 - **Your real settings and libraries.** The scratch `HOME` is the only thing that keeps a run off `~/Library/Application Support/com.arbor.app`: never run `arbor-rune` outside `"${LIVE[@]}"`.

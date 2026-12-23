@@ -4,7 +4,7 @@
 #[path = "snap/settle.rs"]
 mod settle;
 
-use settle::{settle, Settled, CPU_FALLBACK};
+use settle::{judge, Settled, CPU_FALLBACK};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -46,8 +46,9 @@ fn snap_draws_the_empty_window_or_skips_with_rune_s_line() {
     let png = out_png("snap-smoke.png");
     let allow = rune::gpu::allow_no_gpu_tests();
     let run = run(&["--snap", png.to_str().unwrap()]);
-    if settle(&run, &png, allow) == Settled::Skipped {
-        eprintln!("(this host has no GPU adapter, so the snap was skipped)");
+    if let Settled::NoAdapter(error) = judge(&run, &png, allow) {
+        // Rune's own skip line, the one the CI job lists; only this test prints it
+        rune::gpu::skip_test_without_gpu_with(allow, &error);
     }
 }
 
@@ -55,17 +56,45 @@ fn snap_draws_the_empty_window_or_skips_with_rune_s_line() {
 fn a_missing_adapter_skips_only_under_the_allow_switch() {
     let png = out_png("snap-no-adapter.png");
     let no_adapter = failed("arbor-rune: no GPU adapter: No suitable graphics adapter found\n");
-    assert_eq!(settle(&no_adapter, &png, true), Settled::Skipped);
-    let without_switch = std::panic::catch_unwind(|| settle(&no_adapter, &png, false));
+    assert_eq!(
+        judge(&no_adapter, &png, true),
+        Settled::NoAdapter("no GPU adapter: No suitable graphics adapter found".to_string())
+    );
+    let without_switch = std::panic::catch_unwind(|| judge(&no_adapter, &png, false));
     assert!(
         without_switch.is_err(),
         "without RUNE_ALLOW_NO_GPU=1 a missing adapter fails the test"
     );
     let other = failed("arbor-rune: Read-only file system (os error 30)\n");
     assert!(
-        std::panic::catch_unwind(|| settle(&other, &png, true)).is_err(),
+        std::panic::catch_unwind(|| judge(&other, &png, true)).is_err(),
         "any other failure fails even with the switch"
     );
+}
+
+/// The CI job lists the skip lines it finds in the test output, so a test that only judges a made-up
+/// failure must print none: on a Mac with a GPU the list would show a skip that never happened.
+#[test]
+fn judging_a_made_up_failure_prints_no_skip_line() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "a_missing_adapter_skips_only_under_the_allow_switch",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        said.contains("test a_missing_adapter_skips_only_under_the_allow_switch ... ok"),
+        "the fake test ran and passed: {said}"
+    );
+    assert!(!said.contains("skipped: "), "{said}");
 }
 
 /// Every run here starts with `RUNE_CPU_FIRST` cleared, whatever the shell exports.
@@ -89,12 +118,12 @@ fn a_run_that_fell_back_to_the_cpu_painter_is_not_a_drawn_snap() {
     let fell_back = exited(0, &line);
     for allow in [false, true] {
         assert!(
-            std::panic::catch_unwind(|| settle(&fell_back, &png, allow)).is_err(),
+            std::panic::catch_unwind(|| judge(&fell_back, &png, allow)).is_err(),
             "a CPU fallback fails the smoke test (allow = {allow})"
         );
     }
     assert_eq!(
-        settle(&exited(0, "rune: 1 frames at 60 fps\n"), &png, false),
+        judge(&exited(0, "rune: 1 frames at 60 fps\n"), &png, false),
         Settled::Drawn,
         "a run with no fallback line that left a PNG drew"
     );

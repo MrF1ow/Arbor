@@ -157,7 +157,7 @@ fn the_pre_check_uses_the_normal_home_and_nothing_else_of_the_session() {
         let bin = scratch.0.join("bin");
         fs::write(
             bin.join("claude"),
-            "#!/bin/sh\n{ echo \"args=$*\"; echo \"files=$(ls -A)\"; env; } > \"$HOME/seen\"\necho '{\"is_error\":false,\"result\":\"ok\"}'\n",
+            "#!/bin/sh\n{ echo \"args=$*\"; echo \"files=$(ls -A)\"; IFS= read -r line; echo \"stdin=$line\"; env; } > \"$HOME/seen\"\necho '{\"is_error\":false,\"result\":\"ok\"}'\n",
         )
         .unwrap();
         Command::new("/bin/chmod")
@@ -169,7 +169,9 @@ fn the_pre_check_uses_the_normal_home_and_nothing_else_of_the_session() {
         if shell.ends_with("zsh") {
             command.arg("-f");
         }
-        let out = command
+        // The shell's own stdin is a pipe with a marker in it, closed after the marker, so a `claude`
+        // that reads stdin gets the marker and then the end of the file: it can't hang the test.
+        let mut child = command
             .arg("-c")
             .arg(blocks("4").remove(0))
             .env_clear()
@@ -180,8 +182,17 @@ fn the_pre_check_uses_the_normal_home_and_nothing_else_of_the_session() {
             .env("CLAUDECODE", "1")
             .env("CLAUDE_CODE_SESSION", "leak")
             .env("ANTHROPIC_API_KEY", "leak")
-            .output()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            let _ = stdin.write_all(b"MARKER-FROM-THE-SESSION\n");
+        }
+        let out = child.wait_with_output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
@@ -192,6 +203,10 @@ fn the_pre_check_uses_the_normal_home_and_nothing_else_of_the_session() {
         let has = |line: &str| seen.lines().any(|l| l == line);
         assert!(has("args=-p ok --output-format json"), "{shell}: {seen}");
         assert!(has("files="), "{shell}: not an empty folder: {seen}");
+        assert!(
+            has("stdin=") && !seen.contains("MARKER-FROM-THE-SESSION"),
+            "{shell}: claude read the session's stdin: {seen}"
+        );
         assert!(
             has(&format!("HOME={}", scratch.0.display())),
             "{shell}: {seen}"
