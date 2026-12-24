@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arbor_core::events::{CoreEvent, EventSink};
-use arbor_core::{EventBacklog, Level, LogWriter};
+use arbor_core::{EventBacklog, Level, LogWriter, SaveSettingsArgs, SettingsStore};
 
 use common::{child_root, run_in_child, Scratch};
 
@@ -88,6 +88,54 @@ fn a_log_file_that_cannot_be_opened_leaves_one_stderr_line_and_the_app_runs() {
     );
     assert!(found[0].contains("arbor-rune.log"));
     scratch.assert_decoy_empty();
+}
+
+/// Settings read and saved through every path that writes a file: the first save, the copy made
+/// before it, and the setting aside of a file that can't be read.
+#[test]
+fn scenario_settings() {
+    let Some(root) = child_root() else { return };
+    let dirs = rune_core::dirs::AppDirs::rooted(&root, common::APP_ID);
+    let log = LogWriter::open(&dirs, Level::Info, common::fixed_clock());
+    let store = SettingsStore::new(&dirs, log);
+    let save = |model: &str| {
+        let loaded = store.current();
+        let mut edited = loaded.clone();
+        edited.model_id = Some(model.to_string());
+        store
+            .save(&SaveSettingsArgs { loaded, edited }, |_| {})
+            .unwrap();
+    };
+    assert_eq!(store.get().unwrap().model_id, None);
+    save("first");
+    save("second");
+    assert_eq!(store.get().unwrap().model_id.as_deref(), Some("second"));
+    fs::write(store.path(), "{ broken").unwrap();
+    assert!(store.get().is_err());
+    save("third");
+    println!("scenario alive");
+}
+
+#[test]
+fn the_settings_and_their_copies_land_where_dirs_says_and_the_decoy_home_stays_empty() {
+    let scratch = Scratch::new();
+    let out = run_in_child("scenario_settings", &scratch, &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("scenario alive"));
+    // First, so that a file made under the decoy is what gets reported.
+    scratch.assert_decoy_empty();
+
+    let folder = scratch.root.join("config").join(common::APP_ID);
+    let settings = common::read(&folder.join("settings.json"));
+    assert!(settings.contains(r#""model_id": "third""#), "{settings}");
+    let before = common::read(&folder.join("settings.json.before-rune"));
+    assert!(before.contains(r#""model_id": "first""#), "{before}");
+    assert_eq!(common::read(&folder.join("settings.json.bad")), "{ broken");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3, "no temp file");
 }
 
 /// The part of `line` that is code: everything before a `//` that is not inside a string or a

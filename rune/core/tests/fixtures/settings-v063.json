@@ -1,0 +1,82 @@
+{
+  "knowledge_root": "/srv/example/Knowledge",
+  "knowledge_roots": [
+    {
+      "path": "/srv/example/Knowledge",
+      "kind": "personal",
+      "name": "Knowledge",
+      "worker_id": null,
+      "colour_from_a_later_build": "teal"
+    },
+    {
+      "path": "/srv/example/Study group",
+      "kind": "shared",
+      "name": "Study group",
+      "worker_id": "dev",
+      "pinned_from_a_later_build": {
+        "since": "2027-01-05",
+        "weight": 1.0
+      }
+    }
+  ],
+  "active_root": "/srv/example/Knowledge",
+  "added_between_known_keys": {
+    "zeta": 1,
+    "alpha": 1.0,
+    "mu": [],
+    "deeper": {
+      "big": 123456789012345678901234567890,
+      "long": 0.1000000000000000055511151231257827,
+      "exponent": 1E5,
+      "negative_zero": -0,
+      "text": "caf\u00e9 \/ path",
+      "list": [
+        {
+          "also_big": 18446744073709551616
+        }
+      ]
+    }
+  },
+  "model_id": "example-model",
+  "provider_id": "codex",
+  "appearance": "dark",
+  "ollama_base_url": "http://127.0.0.1:11434",
+  "lmstudio_base_url": null,
+  "openai_base_url": null,
+  "anthropic_base_url": null,
+  "skill_index_source": "https://index.example/arbor",
+  "skill_index_ref": "main",
+  "skill_grants": [
+    {
+      "id": "demo-skill",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "permissions": [
+        "read_course"
+      ],
+      "granted_from_a_later_build": true
+    }
+  ],
+  "provider_overrides": [
+    {
+      "path": "/srv/example/Study group",
+      "provider_id": "claude",
+      "model_id": null,
+      "effort_from_a_later_build": "high"
+    }
+  ],
+  "workers": [
+    {
+      "id": "dev",
+      "label": "Dev box",
+      "host": "worker.example",
+      "port": 22222,
+      "user": null,
+      "identity_file": null,
+      "worker_cmd": "arbor-worker",
+      "remote_root": "/srv/example/remote",
+      "region_from_a_later_build": "north"
+    }
+  ],
+  "max_running_jobs": 4,
+  "last_key_from_a_later_build": null
+}

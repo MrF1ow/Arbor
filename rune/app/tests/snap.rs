@@ -1,6 +1,7 @@
 //! W2, W4: `arbor-rune --snap` draws the empty window headless, or skips visibly without a GPU.
 //! The B56 risk: CI without Metal skips only under `RUNE_ALLOW_NO_GPU=1`, with Rune's own skip line.
 
+mod common;
 #[path = "snap/settle.rs"]
 mod settle;
 
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn command(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_arbor-rune"));
+    let mut command = common::arbor_rune();
     command
         .args(args)
         // RUNE_CPU_FIRST overrides the app's CpuFirst::Off: a value inherited from the shell would bring

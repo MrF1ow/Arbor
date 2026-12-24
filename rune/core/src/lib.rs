@@ -2,6 +2,7 @@
 //! them, and the log file. Core takes every folder from the [`CoreConfig`] it is started with and
 //! never looks for a home folder itself.
 
+pub mod auth_cache;
 pub mod backlog;
 pub mod clock;
 pub mod config;
@@ -10,7 +11,11 @@ pub mod events;
 pub mod log;
 pub mod redact;
 pub mod secrets;
+pub mod settings;
+pub mod usage_cache;
+pub mod worker_env;
 
+pub use auth_cache::AuthCache;
 pub use backlog::EventBacklog;
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use config::{CoreConfig, MainThread, Notifier, PythonBridge, Timings};
@@ -18,6 +23,12 @@ pub use error::{ApiError, ErrorKind};
 pub use events::{CoreEvent, EventSink};
 pub use log::{Level, LogWriter};
 pub use secrets::{MemorySecretStore, SecretError, SecretStore};
+pub use settings::{
+    Appearance, KnowledgeKind, KnowledgeRootEntry, ProviderOverride, SaveSettingsArgs, Saved,
+    Settings, SettingsStore,
+};
+pub use usage_cache::UsageCache;
+pub use worker_env::{KeyAccess, WorkerEnv};
 
 /// Starts the unit tests with a scratch `HOME`, as every integration test binary does.
 #[cfg(test)]

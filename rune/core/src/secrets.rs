@@ -4,6 +4,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Mutex;
 
+use crate::error::ApiError;
+use crate::log::LogWriter;
+use crate::redact::redact;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretError {
     /// The user refused the Keychain prompt.
@@ -42,6 +46,58 @@ pub fn validate_secret(secret: &str) -> Result<(), SecretError> {
     } else {
         Ok(())
     }
+}
+
+/// The account that holds the key of `provider_id`.
+pub fn account_for_provider(provider_id: &str) -> Result<&'static str, ApiError> {
+    match provider_id {
+        "openai_api" => Ok("openai_api"),
+        "anthropic_api" => Ok("anthropic_api"),
+        _ => Err(ApiError::invalid(format!(
+            "unknown provider for secrets: {provider_id}"
+        ))),
+    }
+}
+
+/// Keeps `secret` as the key of `provider_id`. The key is hidden from the log before the store
+/// sees it, and from the error if the store fails.
+pub fn set_provider_secret(
+    store: &dyn SecretStore,
+    log: &LogWriter,
+    provider_id: &str,
+    secret: &str,
+) -> Result<(), ApiError> {
+    let account = account_for_provider(provider_id)?;
+    validate_secret(secret).map_err(|e| ApiError::invalid(e.to_string()))?;
+    log.register_secret(secret);
+    store
+        .set(account, secret)
+        .map_err(|e| ApiError::auth(redact(&e.to_string(), &[secret.trim().to_string()])))
+}
+
+pub fn clear_provider_secret(store: &dyn SecretStore, provider_id: &str) -> Result<(), ApiError> {
+    let account = account_for_provider(provider_id)?;
+    store.delete(account).map_err(sign_in_error)
+}
+
+/// `"ready"` when a key is kept for `provider_id`, else `"missing"`. Never the key.
+pub fn provider_secret_status(
+    store: &dyn SecretStore,
+    log: &LogWriter,
+    provider_id: &str,
+) -> Result<String, ApiError> {
+    let account = account_for_provider(provider_id)?;
+    match store.get(account).map_err(sign_in_error)? {
+        Some(value) if !value.trim().is_empty() => {
+            log.register_secret(&value);
+            Ok("ready".to_string())
+        }
+        _ => Ok("missing".to_string()),
+    }
+}
+
+fn sign_in_error(error: SecretError) -> ApiError {
+    ApiError::auth(error.to_string())
 }
 
 /// A store that keeps keys in memory, for tests and tools. [`MemorySecretStore::deny`] makes it
