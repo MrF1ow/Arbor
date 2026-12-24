@@ -1,0 +1,200 @@
+//! Shared by Core's integration tests (and the rows that extend them).
+//!
+//! A test never touches the real home folder: [`Scratch`] makes a folder tree of its own, and
+//! [`run_in_child`] runs a scenario in a child process of the test binary whose `HOME` is an
+//! empty decoy folder, so a Core that found its files through `HOME` instead of its
+//! [`AppDirs`] leaves them in the decoy, where [`Scratch::assert_decoy_empty`] sees them.
+#![allow(dead_code)]
+
+pub mod scratch_home;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use arbor_core::events::{CoreEvent, EventSink};
+use arbor_core::{
+    CoreConfig, FixedClock, MainThread, MemorySecretStore, Notifier, PythonBridge, Timings,
+};
+use chrono::{DateTime, TimeZone, Utc};
+use rune_core::dirs::AppDirs;
+use tempfile::TempDir;
+
+pub const APP_ID: &str = "com.arbor.app";
+/// Set in the child process of [`run_in_child`]: the scratch folder it works in.
+pub const CHILD_ROOT_ENV: &str = "ARBOR_CORE_TEST_CHILD_ROOT";
+
+/// A scratch folder with the pieces of a Core run in it. Dropping it deletes everything.
+pub struct Scratch {
+    pub dir: TempDir,
+    /// The folder `AppDirs` puts everything under.
+    pub root: PathBuf,
+    /// An empty folder a child process gets as its `HOME`.
+    pub decoy_home: PathBuf,
+}
+
+impl Scratch {
+    pub fn new() -> Scratch {
+        let dir = tempfile::tempdir().expect("a scratch folder");
+        let root = dir.path().join("app-root");
+        let decoy_home = dir.path().join("decoy-home");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&decoy_home).unwrap();
+        Scratch {
+            dir,
+            root,
+            decoy_home,
+        }
+    }
+
+    pub fn dirs(&self) -> AppDirs {
+        AppDirs::rooted(&self.root, APP_ID)
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.dirs().logs().join("arbor-rune.log")
+    }
+
+    pub fn assert_decoy_empty(&self) {
+        let found: Vec<_> = fs::read_dir(&self.decoy_home)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert!(found.is_empty(), "the decoy HOME was written to: {found:?}");
+    }
+}
+
+/// A time the tests agree on.
+pub fn fixed_time() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 23, 10, 11, 12).unwrap() + chrono::Duration::milliseconds(345)
+}
+
+pub fn fixed_clock() -> Arc<FixedClock> {
+    Arc::new(FixedClock(fixed_time()))
+}
+
+/// Keeps every event it is sent.
+#[derive(Default)]
+pub struct CollectSink(Mutex<Vec<CoreEvent>>);
+
+impl CollectSink {
+    pub fn events(&self) -> Vec<CoreEvent> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl EventSink for CollectSink {
+    fn send(&self, ev: CoreEvent) {
+        self.0.lock().unwrap().push(ev);
+    }
+}
+
+/// Keeps every notification it is asked to show.
+#[derive(Default)]
+pub struct RecordingNotifier(pub Mutex<Vec<(String, String)>>);
+
+impl Notifier for RecordingNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push((title.to_string(), body.to_string()));
+    }
+}
+
+/// A `CoreConfig` made only of test pieces, with every folder under `scratch`.
+pub fn test_config(scratch: &Scratch, sink: Arc<dyn EventSink>) -> CoreConfig {
+    CoreConfig {
+        dirs: scratch.dirs(),
+        secrets: Arc::new(MemorySecretStore::new()),
+        sink,
+        notifier: Arc::new(RecordingNotifier::default()),
+        main: MainThread::inline(),
+        python: PythonBridge::for_test(&scratch.decoy_home),
+        quit_grace: Duration::from_millis(100),
+        timings: Timings::fast(),
+        clock: fixed_clock(),
+        block_remote_api: true,
+    }
+}
+
+/// The scratch folder a child process works in, or `None` in the parent. A scenario test starts
+/// with `let Some(root) = child_root() else { return };`.
+pub fn child_root() -> Option<PathBuf> {
+    std::env::var_os(CHILD_ROOT_ENV).map(PathBuf::from)
+}
+
+/// Runs the test named `test` of this binary in a child process whose `HOME` is the scratch's
+/// decoy folder and whose scratch root is `scratch.root`.
+pub fn run_in_child(test: &str, scratch: &Scratch, extra_env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(std::env::current_exe().expect("the test binary"));
+    cmd.args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env("HOME", &scratch.decoy_home)
+        .env(CHILD_ROOT_ENV, &scratch.root)
+        .env_remove("RUNE_DIRS_ROOT");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("the child process starts")
+}
+
+pub fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// How a child ended: `status` is `None` when it was still running after `limit` and was killed.
+pub struct ChildEnd {
+    pub status: Option<ExitStatus>,
+    pub stdout: String,
+}
+
+/// Like [`run_in_child`], but the reader of the child's stderr is closed, so every write of the
+/// child to stderr fails. The child waits for [`wait_for_go`] before it starts, so none of its
+/// writes can land before the pipe is closed.
+pub fn run_in_child_with_stderr_closed(test: &str, scratch: &Scratch, limit: Duration) -> ChildEnd {
+    let mut child = Command::new(std::env::current_exe().expect("the test binary"))
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env("HOME", &scratch.decoy_home)
+        .env(CHILD_ROOT_ENV, &scratch.root)
+        .env_remove("RUNE_DIRS_ROOT")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the child process starts");
+    drop(child.stderr.take());
+    fs::write(scratch.root.join(GO_FILE), "").unwrap();
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if start.elapsed() > limit {
+            // Our own child, by handle.
+            child.kill().unwrap();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        std::io::Read::read_to_string(&mut out, &mut stdout).unwrap();
+    }
+    ChildEnd { status, stdout }
+}
+
+const GO_FILE: &str = "go";
+
+/// In a child of [`run_in_child_with_stderr_closed`]: waits until its stderr is closed.
+pub fn wait_for_go(root: &Path) {
+    let start = Instant::now();
+    while !root.join(GO_FILE).exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "no go from the parent"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
