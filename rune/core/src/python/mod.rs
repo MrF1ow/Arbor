@@ -1,0 +1,836 @@
+//! The bridge to the Python worker, until each of its commands is ported to Rust.
+//!
+//! Every call runs `uv run --project <repo>/python arbor-worker <command>` as a plain argument
+//! list (no shell), through [`crate::process`], so each call starts in a session of its own with
+//! the same safe environment as any other child. Around that it keeps what v0.6.3 did:
+//!
+//! * v0.6.3's `PATH`, deadlines (see [`rules::worker_deadline`]) and error texts;
+//! * the persistent `serve` worker for the six commands it answers ([`serve`]);
+//! * at most three one-shot workers at once ([`slots`]);
+//! * `--now <Core's clock>` for the commands that take it, so a fixed clock reaches Python too.
+//!
+//! Before its first call of an app run the bridge runs `uv sync --project <repo>/python`, once,
+//! with 300 seconds allowed; callers that arrive meanwhile wait for it. If `uv` or `python/` is
+//! missing, or the sync fails, the call fails as `The Python worker is needed until the port
+//! finishes: <cause>`; a failed sync isn't remembered, so the next call that arrives afterwards
+//! tries again, and the calls that were waiting for the failed one get its error. The sync runs on
+//! a thread of its own, so it belongs to no call: a streamed call that is cancelled while it waits
+//! comes back as `Cancelled` and the sync goes on for the others. [`PythonBridge::shutdown`] stops
+//! it, and so does dropping the last handle.
+//!
+//! What a worker or `uv sync` prints is kept to be parsed or quoted, so it is bounded: past
+//! [`OUTPUT_LIMIT`] (for a streamed call, one line that long without an end) the group is killed
+//! and the call fails with a message that names the command. A cut-off output is never passed on
+//! as the whole.
+//!
+//! The variables `ARBOR_WORKER_CMD`, `ARBOR_WORKER_NO_SERVE`, `ARBOR_WORKER_NO_SIDECAR`,
+//! `ARBOR_PYTHON_DIR` and `ARBOR_PERF`, which v0.6.3 read, are not read: the worker is always
+//! `uv run --project <repo>/python arbor-worker`, with the repository found from
+//! `ARBOR_REPO_DIR` or the repository the build came from, and there is no packaged worker. A
+//! test that needs another worker builds the bridge with [`PythonBridge::with_worker_command`]
+//! instead of setting a variable the whole process would see.
+//!
+//! This module goes away when the last command is ported.
+
+pub mod children;
+pub mod parse;
+pub mod repo;
+pub mod rules;
+pub mod serve;
+pub mod slots;
+pub mod sync;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use crate::clock::{Clock, SystemClock};
+use crate::error::ApiError;
+use crate::events::WorkerEvent;
+use crate::log::LogWriter;
+use crate::process::path::ToolPath;
+use crate::process::{
+    run, size_text, CancelToken, Command, End, RunOptions, SpawnError, Started, OUTPUT_LIMIT,
+};
+use crate::redact::redact;
+use crate::secrets::SecretStore;
+use crate::settings::Settings;
+use crate::worker_env::{worker_env_for_sub_args, KeyAccess, WorkerEnv};
+
+use children::Children;
+use parse::{parse_worker_json_output, stderr_tail, ResultLine, STDERR_TAIL_BYTES};
+use repo::{project_dir, project_missing, repo_dir};
+use rules::{serve_eligible, sub_command, with_now};
+use serve::{Reply, WorkerPool};
+use slots::{SlotCounts, Slots, MAX_ONE_SHOT};
+
+/// What an error says when `uv` or `python/` is missing or the sync fails.
+pub const WORKER_NEEDED: &str = "The Python worker is needed until the port finishes: ";
+
+/// How long `uv sync` may take.
+pub const SYNC_DEADLINE: Duration = Duration::from_secs(300);
+
+/// How long [`PythonBridge::shutdown`] waits for the children it told to stop to be gone.
+pub const STOP_WAIT: Duration = Duration::from_millis(500);
+
+/// The variable that gives a child its home folder. This one line is the only place Core names
+/// it: a bridge made for a test gives its children the test's folder.
+const CHILD_HOME_VAR: &str = "HOME";
+const TEST_REAL_HOME_VAR: &str = "ARBOR_TEST_REAL_HOME";
+
+/// The provider tools the real worker looks for on its `PATH`.
+const PROVIDER_TOOLS: [&str; 3] = ["claude", "codex", "grok"];
+
+const PATH_VAR: &str = "PATH";
+
+/// Where, under a test's home, its stand-ins for the provider tools are.
+const STAND_IN_FOLDER: &str = ".local/bin";
+
+/// `path` with `folder` first and nowhere else, and no empty entry (which would mean the folder
+/// the child runs in).
+fn stand_ins_first(folder: &Path, path: &std::ffi::OsStr) -> OsString {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let mut joined = folder.as_os_str().as_bytes().to_vec();
+    for entry in path.as_bytes().split(|b| *b == b':') {
+        if !entry.is_empty() && entry != folder.as_os_str().as_bytes() {
+            joined.push(b':');
+            joined.extend_from_slice(entry);
+        }
+    }
+    OsString::from_vec(joined)
+}
+
+/// What the bridge needs from the running app to decide the variables of a call and to say when
+/// it is. Without it the bridge passes no key and no address, and uses the system clock.
+pub struct Links {
+    pub secrets: Arc<dyn SecretStore>,
+    pub log: Arc<LogWriter>,
+    /// The settings as they are now; asked for on every call.
+    pub settings: Arc<dyn Fn() -> Settings + Send + Sync>,
+    pub clock: Arc<dyn Clock>,
+    /// True in tests and the golden tool: no key is read or passed.
+    pub block_remote_api: bool,
+}
+
+/// What a call came to, and what the caller must know besides the answer.
+#[derive(Debug)]
+pub struct Call {
+    pub result: Result<Value, ApiError>,
+    /// The providers whose Keychain read was refused, so the call went without their key. A
+    /// check that depends on a key reports this (`Check::keychain_denied`) instead of a bare
+    /// failure.
+    pub denied: Vec<&'static str>,
+}
+
+#[derive(Clone)]
+enum Worker {
+    /// `uv run --project <repo>/python arbor-worker`.
+    Uv,
+    /// A program a test puts in its place; no `uv` is involved.
+    Command { program: PathBuf, args: Vec<String> },
+}
+
+#[derive(Clone)]
+struct Config {
+    worker: Worker,
+    tool_path: ToolPath,
+    repo: Option<PathBuf>,
+    child_env: Vec<(OsString, OsString)>,
+    clock: Arc<dyn Clock>,
+    serve: bool,
+    sync_deadline: Duration,
+    output_limit: usize,
+    test_home: Option<PathBuf>,
+}
+
+/// What needs only the settings, so the `uv sync` thread can do it without the bridge.
+impl Config {
+    /// A command with the bridge's `PATH` and variables for a test or the app.
+    fn base(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let mut path = self.tool_path.value();
+        let mut command = Command::new(program);
+        for (name, value) in &self.child_env {
+            if self.test_home.is_some() && name == PATH_VAR {
+                // The last `PATH` set is the one the stand-ins are put before, below.
+                path = value.clone();
+            } else {
+                command = command.env(name, value);
+            }
+        }
+        if let Some(home) = &self.test_home {
+            // Whatever `PATH` a test set, the home's own folder is the first on it, so the
+            // `claude`, `codex` and `grok` a child finds are the stand-ins the check looked for.
+            path = stand_ins_first(&home.join(STAND_IN_FOLDER), &path);
+            // Last, so a variable a test sets by name can't change which home its children have.
+            command = command.env(CHILD_HOME_VAR, home);
+        }
+        command.path(path)
+    }
+
+    /// The error for a worker that couldn't be started or waited for.
+    fn spawn_error(&self, error: SpawnError, what: &str) -> ApiError {
+        match error {
+            SpawnError::Refused(message) => ApiError::invalid(message),
+            SpawnError::Start(e) => self.needed(format!("{what}: {e}")),
+            SpawnError::Io(e) => ApiError::io(format!("failed waiting on worker: {e}")),
+        }
+    }
+
+    /// `cause`, as the error for a worker that the port hasn't made unnecessary yet. A stand-in
+    /// worker of a test says it as it is.
+    fn needed(&self, cause: String) -> ApiError {
+        match self.worker {
+            Worker::Uv => ApiError::io(format!("{WORKER_NEEDED}{cause}")),
+            Worker::Command { .. } => ApiError::io(cause),
+        }
+    }
+
+    /// Runs `uv sync` to its end. It takes what it needs and not the bridge.
+    fn uv_sync(
+        &self,
+        project: &Path,
+        children: &Children,
+        quit: &CancelToken,
+    ) -> Result<(), ApiError> {
+        let command = self.base("uv").arg("sync").arg("--project").arg(project);
+        let options = RunOptions::new()
+            .deadline(self.sync_deadline)
+            .output_limit(self.output_limit)
+            .cancel(quit);
+        let _counted = children.count();
+        let finished = run(command, options).map_err(|e| match e {
+            SpawnError::Start(e) => self.needed(format!("failed to launch uv sync: {e}")),
+            other => self.spawn_error(other, "failed to launch uv sync"),
+        })?;
+        match finished.end {
+            End::Deadline => Err(self.needed(format!(
+                "uv sync timed out after {}s",
+                self.sync_deadline.as_secs()
+            ))),
+            End::OutputLimit => Err(self.needed(format!(
+                "uv sync printed more than {} of output",
+                size_text(self.output_limit)
+            ))),
+            End::Cancelled => Err(ApiError::busy("worker pool shut down")),
+            End::Exited(status) if status.success() => Ok(()),
+            End::Exited(status) => {
+                let stderr = String::from_utf8_lossy(&finished.stderr);
+                let tail = stderr_tail(stderr.trim(), STDERR_TAIL_BYTES);
+                let code = status
+                    .code()
+                    .map_or_else(|| "a signal".to_string(), |c| c.to_string());
+                Err(self.needed(format!("uv sync failed (exit {code}): {tail}")))
+            }
+        }
+    }
+}
+
+struct Inner {
+    /// Shared with the thread that runs `uv sync`, which must not hold the bridge itself: it can
+    /// outlive every call, and dropping the last handle is to stop it.
+    cfg: Arc<Config>,
+    links: Mutex<Option<Arc<Links>>>,
+    sync: sync::Once,
+    slots: Slots,
+    pool: WorkerPool,
+    children: Arc<Children>,
+    /// Set by [`PythonBridge::shutdown`], and when the last handle goes: every child the bridge
+    /// started is killed.
+    quit: CancelToken,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.quit.cancel();
+    }
+}
+
+/// The handle for running the Python worker. Clones share one worker, one `uv sync`, one set of
+/// slots, one quit and one set of links. A bridge a builder (`with_*`) makes shares none of them
+/// with the one it came from.
+#[derive(Clone)]
+pub struct PythonBridge {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for PythonBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PythonBridge")
+            .field("test_home", &self.inner.cfg.test_home)
+            .field("serve", &self.inner.cfg.serve)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PythonBridge {
+    fn build(cfg: Config) -> PythonBridge {
+        PythonBridge {
+            inner: Arc::new(Inner {
+                cfg: Arc::new(cfg),
+                links: Mutex::new(None),
+                sync: sync::Once::default(),
+                slots: Slots::new(MAX_ONE_SHOT),
+                pool: WorkerPool::new(),
+                children: Arc::default(),
+                quit: CancelToken::new(),
+            }),
+        }
+    }
+
+    /// The bridge the app uses: the login shell's `PATH` first (see [`ToolPath`]). The app gives
+    /// the home folder its tool folders are under with [`PythonBridge::with_home`].
+    ///
+    /// There is no `Default` for the bridge: it would be a second way to build the app's bridge,
+    /// one that asks the login shell for a `PATH` with the owner's own tools in it, in a place a
+    /// test's checks for the name `PythonBridge` don't see.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> PythonBridge {
+        Self::build(Config {
+            worker: Worker::Uv,
+            tool_path: ToolPath::app(None),
+            repo: None,
+            child_env: Vec::new(),
+            clock: Arc::new(SystemClock),
+            serve: true,
+            sync_deadline: SYNC_DEADLINE,
+            output_limit: OUTPUT_LIMIT,
+            test_home: None,
+        })
+    }
+
+    /// A bridge for tests: its children get `home` as their `HOME`, the real `uv` cache and
+    /// Python folders (found from `ARBOR_TEST_REAL_HOME`, which the test harness sets), and a
+    /// `PATH` that starts with `<home>/.local/bin`, where a test puts stand-ins for `claude`,
+    /// `codex` and `grok`. It never asks the login shell for its `PATH`, which holds the
+    /// owner's own tools, and no call made after it (not [`PythonBridge::with_home`], not
+    /// [`PythonBridge::with_env`] of `HOME`) changes that or its home. It passes no key until it
+    /// is [connected](PythonBridge::connect) with a store, and then only if remote APIs aren't
+    /// blocked.
+    ///
+    /// The `PATH` of its children still ends with the one the test was started with, which may
+    /// hold the owner's own `claude`, `codex` and `grok`. So a bridge made for a test that would
+    /// start the real worker (that is, one without [`PythonBridge::with_worker_command`])
+    /// refuses to, with an error, unless `<home>/.local/bin` holds an executable of each of the
+    /// three names. That folder is always the first on the `PATH` every child gets, the worker,
+    /// `uv sync` and `serve` alike, whatever [`PythonBridge::with_env`] sets as `PATH`, so they
+    /// are what the worker finds.
+    pub fn for_test(home: impl Into<PathBuf>) -> PythonBridge {
+        let home = home.into();
+        let mut child_env = Vec::new();
+        if let Some(real) = std::env::var_os(TEST_REAL_HOME_VAR) {
+            let real = PathBuf::from(real);
+            child_env.push((
+                "UV_CACHE_DIR".into(),
+                real.join(".cache/uv").into_os_string(),
+            ));
+            child_env.push((
+                "UV_PYTHON_INSTALL_DIR".into(),
+                real.join(".local/share/uv/python").into_os_string(),
+            ));
+        }
+        Self::build(Config {
+            worker: Worker::Uv,
+            tool_path: ToolPath::without_login_shell(home.clone()),
+            repo: None,
+            child_env,
+            clock: Arc::new(SystemClock),
+            serve: true,
+            sync_deadline: SYNC_DEADLINE,
+            output_limit: OUTPUT_LIMIT,
+            test_home: Some(home),
+        })
+    }
+
+    /// A new bridge with the settings of this one, changed by `change`. The builders below
+    /// (`with_*` and [`PythonBridge::without_serve`]) all come through here, and each one makes
+    /// a separate bridge, unlike [`Clone`]: its own quit token, `uv sync`, slots, `serve` worker
+    /// and links. So a call on the derived bridge is not stopped by the original's
+    /// [`PythonBridge::shutdown`], does not count against the original's three slots, and has no
+    /// links until it is [connected](PythonBridge::connect). They are for building a bridge
+    /// before it is used, and not for changing one that is.
+    fn edit(&self, change: impl FnOnce(&mut Config)) -> PythonBridge {
+        let mut cfg = Config::clone(&self.inner.cfg);
+        change(&mut cfg);
+        Self::build(cfg)
+    }
+
+    pub fn test_home(&self) -> Option<&Path> {
+        self.inner.cfg.test_home.as_deref()
+    }
+
+    // --- builders -----------------------------------------------------------------------------
+    //
+    // Each `with_*` below, and `without_serve`, builds a separate bridge from this one's settings:
+    // unlike `clone`, the new bridge has its own quit token, `uv sync`, slots, `serve` worker and
+    // links. A call on it is not stopped by this bridge's `shutdown`, does not count against its
+    // three slots, and has no links until it is connected. Build the bridge before using it.
+
+    /// The folder the tool folders (`~/.local/bin`, …) are under. For the app, from its dirs.
+    ///
+    /// On a bridge made for a test it does not turn the bridge into the app's: the new folder
+    /// replaces the test's home, and the bridge still never asks the login shell and still gives
+    /// its children this folder as their `HOME`, whatever is called after.
+    pub fn with_home(&self, home: PathBuf) -> PythonBridge {
+        self.edit(|cfg| {
+            if cfg.test_home.is_some() {
+                cfg.tool_path = ToolPath::without_login_shell(home.clone());
+                cfg.test_home = Some(home);
+            } else {
+                cfg.tool_path = ToolPath::app(Some(home));
+            }
+        })
+    }
+
+    /// Runs this program, then the command's own arguments, in place of
+    /// `uv run --project … arbor-worker`. For a test; no `uv sync` happens.
+    pub fn with_worker_command(
+        &self,
+        program: impl Into<PathBuf>,
+        args: Vec<String>,
+    ) -> PythonBridge {
+        let program = program.into();
+        self.edit(|cfg| cfg.worker = Worker::Command { program, args })
+    }
+
+    /// The repository folder, instead of `ARBOR_REPO_DIR` or the repository the build came from.
+    pub fn with_repo_dir(&self, repo: impl Into<PathBuf>) -> PythonBridge {
+        let repo = repo.into();
+        self.edit(|cfg| cfg.repo = Some(repo))
+    }
+
+    /// The clock `--now` comes from, until the bridge is connected (which brings its own).
+    pub fn with_clock(&self, clock: Arc<dyn Clock>) -> PythonBridge {
+        self.edit(|cfg| cfg.clock = clock)
+    }
+
+    /// Sets a variable on every child, for a test. A name that no child may have is refused when
+    /// the child starts. On a bridge made for a test `HOME` stays the test's home, whatever is
+    /// set here, and a `PATH` set here has the home's `.local/bin` put before it (and taken out
+    /// of the rest, with the empty entries), so the stand-ins found first are the test's own.
+    pub fn with_env(&self, name: &str, value: &str) -> PythonBridge {
+        let (name, value) = (name.to_string(), value.to_string());
+        self.edit(|cfg| cfg.child_env.push((name.into(), value.into())))
+    }
+
+    /// Turns the persistent `serve` worker off: every call is a one-shot process.
+    pub fn without_serve(&self) -> PythonBridge {
+        self.edit(|cfg| cfg.serve = false)
+    }
+
+    /// How long `uv sync` may take, instead of [`SYNC_DEADLINE`].
+    pub fn with_sync_deadline(&self, deadline: Duration) -> PythonBridge {
+        self.edit(|cfg| cfg.sync_deadline = deadline)
+    }
+
+    /// How much output a worker or `uv sync` may print (or, for a streamed call, how long one
+    /// line may be) instead of [`OUTPUT_LIMIT`].
+    pub fn with_output_limit(&self, bytes: usize) -> PythonBridge {
+        self.edit(|cfg| cfg.output_limit = bytes)
+    }
+
+    /// Connects the running app: from now on a call gets the provider's address and key (unless
+    /// blocked) and `--now` is the app's clock. Connecting again replaces the links.
+    pub fn connect(&self, links: Links) {
+        *self.inner.links.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(links));
+    }
+
+    fn links(&self) -> Option<Arc<Links>> {
+        self.inner
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        match self.links() {
+            Some(links) => links.clock.now(),
+            None => self.inner.cfg.clock.now(),
+        }
+    }
+
+    /// How many one-shot workers run, wait for a slot, and ran at most at once.
+    pub fn slot_counts(&self) -> SlotCounts {
+        self.inner.slots.counts()
+    }
+
+    /// Whether the `serve` worker is held.
+    pub fn has_serve_worker(&self) -> bool {
+        self.inner.pool.has_server()
+    }
+
+    /// Whether `uv sync` has worked.
+    pub fn is_synced(&self) -> bool {
+        self.inner.sync.is_done()
+    }
+
+    /// Stops everything the bridge started: the `serve` worker, a `uv sync` in progress, and
+    /// every one-shot or streamed worker. Later calls fail as `Busy`. Meant for the last step of
+    /// a quit, after the jobs have been given their grace.
+    ///
+    /// The app may exit as soon as this returns, so it waits until they are gone: their groups are
+    /// killed within a few milliseconds. It gives up after [`STOP_WAIT`], which it reaches only
+    /// when a caller is still busy with a line it was given, or the system is very slow. With
+    /// nothing running it waits for nothing.
+    pub fn shutdown(&self) {
+        self.inner.quit.cancel();
+        self.inner.pool.shutdown();
+        self.inner.children.wait_none(STOP_WAIT);
+    }
+
+    /// Starts the `serve` worker in the background, so the first short call doesn't wait for
+    /// Python.
+    pub fn prewarm(&self) {
+        if !self.inner.cfg.serve {
+            return;
+        }
+        let bridge = self.clone();
+        std::thread::spawn(move || {
+            if bridge.ready(&CancelToken::new(), "serve").is_ok() {
+                let launch = || bridge.launch_serve();
+                let _ = bridge.inner.pool.warm(&launch);
+            }
+        });
+    }
+
+    // --- calls ---------------------------------------------------------------------------
+
+    /// Runs one worker command and returns its JSON answer. `deadline` is how long it may take;
+    /// [`rules::worker_deadline`] has v0.6.3's for each command.
+    pub fn run_json(&self, sub_args: &[String], deadline: Duration) -> Result<Value, ApiError> {
+        self.call_json(sub_args, deadline).result
+    }
+
+    /// Like [`PythonBridge::run_json`], and also says which providers' keys the Keychain refused.
+    pub fn call_json(&self, sub_args: &[String], deadline: Duration) -> Call {
+        self.call(sub_args, None, deadline)
+    }
+
+    /// Like [`PythonBridge::run_json`] for a command that reads its request from standard input.
+    pub fn run_json_with_stdin(
+        &self,
+        sub_args: &[String],
+        stdin: &str,
+        deadline: Duration,
+    ) -> Result<Value, ApiError> {
+        self.call(sub_args, Some(stdin.as_bytes()), deadline).result
+    }
+
+    /// Runs one worker command that prints a line of JSON per event, calls `on_line` for each as
+    /// it arrives and returns the last JSON line, as [`PythonBridge::run_json`] would. There is
+    /// no deadline, as in v0.6.3. See [`PythonBridge::run_stream_lines`] to keep the raw lines
+    /// and to stop the run.
+    pub fn run_stream(
+        &self,
+        sub_args: &[String],
+        on_line: &dyn Fn(WorkerEvent),
+    ) -> Result<Value, ApiError> {
+        self.run_stream_lines(sub_args, None, &CancelToken::new(), &mut |_, event| {
+            on_line(event)
+        })
+        .result
+    }
+
+    /// The streamed run in full: `on_line` gets each line as the worker printed it and as an
+    /// event; `cancel` ends the call as `Cancelled` and kills the worker's whole group if it is
+    /// running (a token set before the call starts nothing, `uv sync` included, and one set while
+    /// the call waits for `uv sync` ends the wait within about 50 ms and leaves the sync running
+    /// for the others); `stdin` is what the worker reads, for `chat`.
+    pub fn run_stream_lines(
+        &self,
+        sub_args: &[String],
+        stdin: Option<&[u8]>,
+        cancel: &CancelToken,
+        on_line: &mut dyn FnMut(&str, WorkerEvent),
+    ) -> Call {
+        let (env, denied) = self.env_for(sub_args);
+        let result = self
+            .stream_with_env(sub_args, &env, stdin, cancel, on_line)
+            .map_err(|e| hide_keys(e, &env));
+        Call { result, denied }
+    }
+
+    fn env_for(&self, sub_args: &[String]) -> (WorkerEnv, Vec<&'static str>) {
+        let env = match self.links() {
+            None => WorkerEnv::default(),
+            Some(links) => {
+                let refs: Vec<&str> = sub_args.iter().map(String::as_str).collect();
+                let settings = (links.settings)();
+                let keys = KeyAccess {
+                    store: &*links.secrets,
+                    log: &links.log,
+                    block_remote_api: links.block_remote_api,
+                };
+                worker_env_for_sub_args(&refs, &keys, &settings)
+            }
+        };
+        let denied = env.denied().to_vec();
+        (env, denied)
+    }
+
+    fn call(&self, sub_args: &[String], stdin: Option<&[u8]>, deadline: Duration) -> Call {
+        let (env, denied) = self.env_for(sub_args);
+        let result = self
+            .json_with_env(sub_args, &env, stdin, deadline)
+            .map_err(|e| hide_keys(e, &env));
+        Call { result, denied }
+    }
+
+    fn json_with_env(
+        &self,
+        sub_args: &[String],
+        env: &WorkerEnv,
+        stdin: Option<&[u8]>,
+        deadline: Duration,
+    ) -> Result<Value, ApiError> {
+        self.check_open()?;
+        let args = with_now(sub_args, self.now());
+        // A call with a deadline has no token of its own: it waits for the sync outside its
+        // deadline.
+        self.ready(&CancelToken::new(), sub_command(&args))?;
+        if self.inner.cfg.serve && stdin.is_none() && serve_eligible(&args) {
+            let request_env: HashMap<String, String> = env.pairs().iter().cloned().collect();
+            let launch = || self.launch_serve();
+            match self
+                .inner
+                .pool
+                .request(&launch, &args, &request_env, deadline)
+            {
+                Ok(Reply::Json(value)) => return Ok(value),
+                Ok(Reply::NotServed) => {}
+                Err(message) => return Err(self.pool_error(message)),
+            }
+        }
+        self.one_shot(&args, env, stdin, deadline)
+    }
+
+    fn check_open(&self) -> Result<(), ApiError> {
+        if self.inner.quit.is_cancelled() {
+            return Err(ApiError::busy("worker pool shut down"));
+        }
+        Ok(())
+    }
+
+    fn pool_error(&self, message: String) -> ApiError {
+        if message == "worker pool shut down" {
+            ApiError::busy(message)
+        } else {
+            ApiError::io(message)
+        }
+    }
+
+    /// One worker process, run to its end. It waits for one of three slots first, and that wait
+    /// is not part of `deadline`.
+    fn one_shot(
+        &self,
+        args: &[String],
+        env: &WorkerEnv,
+        stdin: Option<&[u8]>,
+        deadline: Duration,
+    ) -> Result<Value, ApiError> {
+        let _slot = self.inner.slots.acquire();
+        self.check_open()?;
+        let cfg = &self.inner.cfg;
+        let mut command = self.worker_command(args).worker_env(env);
+        if let Some(bytes) = stdin {
+            command = command.stdin_bytes(bytes);
+        }
+        let options = RunOptions::new()
+            .deadline(deadline)
+            .output_limit(self.inner.cfg.output_limit)
+            .cancel(&self.inner.quit);
+        let finished = {
+            let _counted = self.inner.children.count();
+            run(command, options).map_err(|e| cfg.spawn_error(e, "failed to launch worker"))?
+        };
+        match finished.end {
+            End::Deadline => Err(ApiError::io(format!(
+                "worker timed out after {}s: {}",
+                deadline.as_secs(),
+                sub_command(args)
+            ))),
+            End::OutputLimit => Err(ApiError::io(format!(
+                "worker printed more than {} of output: {}",
+                size_text(self.inner.cfg.output_limit),
+                sub_command(args)
+            ))),
+            End::Cancelled => Err(ApiError::busy("worker pool shut down")),
+            End::Exited(status) => parse_worker_json_output(
+                &String::from_utf8_lossy(&finished.stdout),
+                &String::from_utf8_lossy(&finished.stderr),
+                status.code(),
+            )
+            .map_err(ApiError::io),
+        }
+    }
+
+    fn stream_with_env(
+        &self,
+        sub_args: &[String],
+        env: &WorkerEnv,
+        stdin: Option<&[u8]>,
+        cancel: &CancelToken,
+        on_line: &mut dyn FnMut(&str, WorkerEvent),
+    ) -> Result<Value, ApiError> {
+        self.check_open()?;
+        let args = with_now(sub_args, self.now());
+        if cancel.is_cancelled() {
+            // Nothing is started for a call that was cancelled before it began, `uv sync` included.
+            return Err(ApiError::cancelled(format!(
+                "worker cancelled: {}",
+                sub_command(&args)
+            )));
+        }
+        // The wait for `uv sync` ends when this call's own token is cancelled; the sync goes on.
+        self.ready(cancel, sub_command(&args))?;
+        let cfg = &self.inner.cfg;
+        let mut command = self.worker_command(&args).worker_env(env);
+        if let Some(bytes) = stdin {
+            command = command.stdin_bytes(bytes);
+        }
+        let mut result = ResultLine::default();
+        let mut each = |bytes: &[u8]| {
+            let line = String::from_utf8_lossy(bytes);
+            result.feed(&line);
+            on_line(&line, WorkerEvent::parse(&line));
+        };
+        let options = RunOptions::new()
+            .cancel(cancel)
+            .cancel(&self.inner.quit)
+            .output_limit(self.inner.cfg.output_limit)
+            .on_line(&mut each);
+        let finished = {
+            let _counted = self.inner.children.count();
+            run(command, options).map_err(|e| cfg.spawn_error(e, "failed to launch worker"))?
+        };
+        match finished.end {
+            End::Cancelled if cancel.is_cancelled() => Err(ApiError::cancelled(format!(
+                "worker cancelled: {}",
+                sub_command(&args)
+            ))),
+            End::Cancelled | End::Deadline => Err(ApiError::busy("worker pool shut down")),
+            End::OutputLimit => Err(ApiError::io(format!(
+                "worker printed a line of more than {} without ending it: {}",
+                size_text(self.inner.cfg.output_limit),
+                sub_command(&args)
+            ))),
+            End::Exited(status) => result
+                .finish(&String::from_utf8_lossy(&finished.stderr), status.code())
+                .map_err(ApiError::io),
+        }
+    }
+
+    // --- starting the worker ---------------------------------------------------------------
+
+    fn worker_command(&self, tail: &[String]) -> Command {
+        match &self.inner.cfg.worker {
+            Worker::Uv => {
+                let project = project_dir(&repo_dir(self.inner.cfg.repo.as_deref()));
+                self.inner
+                    .cfg
+                    .base("uv")
+                    .args(["run", "--project"])
+                    .arg(project)
+                    .arg("arbor-worker")
+                    .args(tail)
+            }
+            Worker::Command { program, args } => self.inner.cfg.base(program).args(args).args(tail),
+        }
+    }
+
+    fn launch_serve(&self) -> Result<Started, String> {
+        self.ready(&CancelToken::new(), "serve")
+            .map_err(|e| e.message)?;
+        self.worker_command(&["serve".to_string()])
+            .stdin_pipe()
+            .start()
+            .map_err(|e| {
+                self.inner
+                    .cfg
+                    .spawn_error(e, "failed to launch worker serve")
+                    .message
+            })
+    }
+
+    /// Before the first call of the run: the project is there and `uv sync` has worked. The wait
+    /// for the sync ends, as `Cancelled` with `command` in its text, when `cancel` is cancelled;
+    /// the sync itself is not stopped by it.
+    fn ready(&self, cancel: &CancelToken, command: &str) -> Result<(), ApiError> {
+        let cfg = &self.inner.cfg;
+        if !matches!(cfg.worker, Worker::Uv) {
+            return Ok(());
+        }
+        // Before anything starts, `uv sync` included, and asked again on every call: a test that
+        // puts the stand-ins in place later gets a bridge that works.
+        self.check_stand_in_tools()?;
+        let project = project_dir(&repo_dir(self.inner.cfg.repo.as_deref()));
+        if let Some(cause) = project_missing(&project) {
+            return Err(cfg.needed(cause));
+        }
+        let (cfg, children) = (Arc::clone(cfg), Arc::clone(&self.inner.children));
+        let quit = self.inner.quit.clone();
+        self.inner
+            .sync
+            .ensure(cancel, move || cfg.uv_sync(&project, &children, &quit))
+            .map_err(|stop| match stop {
+                sync::Stop::Failed(error) => error,
+                sync::Stop::Cancelled => {
+                    ApiError::cancelled(format!("worker cancelled: {command}"))
+                }
+            })
+    }
+
+    /// For a bridge made for a test: the real worker starts only when the test's home holds an
+    /// executable `claude`, `codex` and `grok` in `.local/bin`, the first folder of the `PATH`
+    /// the worker gets. Without them the worker would find the owner's own, further along that
+    /// path, and could start them.
+    fn check_stand_in_tools(&self) -> Result<(), ApiError> {
+        let Some(home) = &self.inner.cfg.test_home else {
+            return Ok(());
+        };
+        let bin = home.join(STAND_IN_FOLDER);
+        let missing: Vec<&str> = PROVIDER_TOOLS
+            .into_iter()
+            .filter(|name| !is_executable_file(&bin.join(name)))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError::invalid(format!(
+            "a bridge made for a test starts the real worker only when {} holds a stand-in \
+             (an executable file) for each of claude, codex and grok; missing: {}",
+            bin.display(),
+            missing.join(", ")
+        )))
+    }
+}
+
+/// Whether `path` is a file (or a link to one) that someone may execute.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// `error` with every key the call carried replaced by `***`. No error text holds a key, even
+/// when the worker echoes one in its own message.
+fn hide_keys(error: ApiError, env: &WorkerEnv) -> ApiError {
+    let keys: Vec<String> = env
+        .pairs()
+        .iter()
+        .filter(|(name, _)| name.ends_with("_API_KEY"))
+        .map(|(_, value)| value.clone())
+        .collect();
+    if keys.is_empty() {
+        return error;
+    }
+    ApiError {
+        kind: error.kind,
+        message: redact(&error.message, &keys),
+    }
+}

@@ -16,6 +16,7 @@ name = "arbor-core"
 version = "0.6.3"
 dependencies = [
  "chrono",
+ "libc",
  "rune-core",
  "serde",
  "serde_json",

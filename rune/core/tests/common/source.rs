@@ -1,0 +1,257 @@
+//! Reading Rust sources as text, for the tests that scan them.
+#![allow(dead_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `source` with comments, and the insides of string and character literals, turned into spaces
+/// (line breaks stay), so what is left is code and its byte positions and line numbers are the
+/// ones of the original. Handles nested block comments, raw strings (`r#"…"#`, `br"…"`), escapes
+/// and lifetimes (`'a` is not a literal).
+/// What takes the place of `c`: a line break stays, anything else becomes as many spaces as it
+/// has bytes, so every byte position is still the one of the original.
+fn blank(c: char) -> String {
+    if c == '\n' {
+        "\n".to_string()
+    } else {
+        " ".repeat(c.len_utf8())
+    }
+}
+
+pub fn code_only(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        let before = if i == 0 { None } else { Some(chars[i - 1]) };
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                out.push_str(&blank(chars[i]));
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let mut depth = 0;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    out.push_str("  ");
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    out.push_str("  ");
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    out.push_str(&blank(chars[i]));
+                    i += 1;
+                }
+            }
+        } else if (c == 'r' || (c == 'b' && next == Some('r')))
+            && !before.is_some_and(is_ident)
+            && raw_string_opening(&chars, i).is_some()
+        {
+            let (opening, hashes) = raw_string_opening(&chars, i).unwrap();
+            for ch in &chars[i..i + opening] {
+                out.push(*ch);
+            }
+            i += opening;
+            let closing: Vec<char> = std::iter::once('"')
+                .chain(std::iter::repeat_n('#', hashes))
+                .collect();
+            while i < chars.len() && !chars[i..].starts_with(&closing) {
+                out.push_str(&blank(chars[i]));
+                i += 1;
+            }
+            for ch in chars.iter().skip(i).take(closing.len()) {
+                out.push(*ch);
+            }
+            i += closing.len();
+        } else if c == '"' {
+            out.push('"');
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(' ');
+                    out.push_str(&blank(chars[i + 1]));
+                    i += 2;
+                } else {
+                    out.push_str(&blank(chars[i]));
+                    i += 1;
+                }
+            }
+            out.push('"');
+            i += 1;
+        } else if c == '\'' {
+            // A character literal is `'x'` or `'\…'`; anything else is a lifetime or a label.
+            let escaped = next == Some('\\');
+            let end = if escaped {
+                (i + 2..chars.len().min(i + 12)).find(|&j| {
+                    chars[j] == '\'' && chars[j - 1] != '\\' || (j == i + 3 && chars[j] == '\'')
+                })
+            } else if chars.get(i + 2) == Some(&'\'') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            match end {
+                Some(end) => {
+                    out.push('\'');
+                    for ch in &chars[i + 1..end] {
+                        out.push_str(&blank(*ch));
+                    }
+                    out.push('\'');
+                    i = end + 1;
+                }
+                None => {
+                    out.push('\'');
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// For `r"`, `r#"`, `br"` at `at`: how many characters the opening takes and how many `#`.
+fn raw_string_opening(chars: &[char], at: usize) -> Option<(usize, usize)> {
+    let mut j = at;
+    if chars.get(j) == Some(&'b') {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0;
+    while chars.get(j) == Some(&'#') {
+        hashes += 1;
+        j += 1;
+    }
+    (chars.get(j) == Some(&'"')).then_some((j + 1 - at, hashes))
+}
+
+/// Where `word` stands in `code` as a whole word.
+pub fn word_positions(code: &str, word: &str) -> Vec<usize> {
+    code.match_indices(word)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let before = code[..at].chars().next_back();
+            let after = code[at + word.len()..].chars().next();
+            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+        })
+        .collect()
+}
+
+/// The identifier that starts `text`, if one does.
+pub fn identifier(text: &str) -> &str {
+    let end = text.find(|c: char| !is_ident(c)).unwrap_or(text.len());
+    &text[..end]
+}
+
+/// The statement or item `at` is in, up to `at`: from just after the `;`, `{` or `}` before it.
+pub fn statement_before(code: &str, at: usize) -> &str {
+    let start = code[..at]
+        .rfind([';', '{', '}'])
+        .map_or(0, |found| found + 1);
+    &code[start..at]
+}
+
+pub fn rust_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if name != "target" && !name.starts_with('.') {
+                rust_files_under(&path, out);
+            }
+        } else if name.ends_with(".rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// Every Rust file of the workspace (the folder above this crate) with its path under `rune/`
+/// and its text.
+pub fn workspace_sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut found = Vec::new();
+    rust_files_under(root, &mut found);
+    found.sort();
+    found
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            (name, fs::read_to_string(&path).unwrap())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `n` blanks, which is what `code_only` leaves where `n` characters of comment or literal were.
+    fn gap(n: usize) -> String {
+        " ".repeat(n)
+    }
+
+    #[test]
+    fn code_only_keeps_code_and_blanks_comments_and_literals() {
+        let cases = [
+            (
+                "let a = 1; // AppDirs::new",
+                format!("let a = 1; {}", gap(15)),
+            ),
+            ("a /* b */ c", format!("a {} c", gap(7))),
+            ("a /* b /* c */ d */ e", format!("a {} e", gap(17))),
+            (
+                "let s = \"AppDirs::new\";",
+                format!("let s = \"{}\";", gap(12)),
+            ),
+            ("let s = \"a \\\" b\";", format!("let s = \"{}\";", gap(6))),
+            (
+                "let s = r#\"a \" b\"#;",
+                format!("let s = r#\"{}\"#;", gap(5)),
+            ),
+            ("let s = br\"x\";", format!("let s = br\"{}\";", gap(1))),
+            ("let c = 'x'; f()", format!("let c = '{}'; f()", gap(1))),
+            ("let c = '\\''; f()", format!("let c = '{}'; f()", gap(2))),
+            (
+                "let c = '\"'; f(\"y\")",
+                format!("let c = '{}'; f(\"{}\")", gap(1), gap(1)),
+            ),
+            (
+                "fn f<'a>(x: &'a str) {}",
+                "fn f<'a>(x: &'a str) {}".to_string(),
+            ),
+            ("for_x(\"y\")", format!("for_x(\"{}\")", gap(1))),
+            (
+                "let s = \"é…\"; // ü",
+                format!("let s = \"{}\"; {}", gap(5), gap(5)),
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(code_only(source), expected, "{source}");
+            assert_eq!(code_only(source).len(), source.len());
+        }
+        assert_eq!(code_only("a\n// b\nc").lines().count(), 3);
+    }
+}

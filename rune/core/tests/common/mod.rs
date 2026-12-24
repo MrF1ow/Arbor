@@ -6,7 +6,11 @@
 //! [`AppDirs`] leaves them in the decoy, where [`Scratch::assert_decoy_empty`] sees them.
 #![allow(dead_code)]
 
+pub mod awkward;
+pub mod real;
 pub mod scratch_home;
+pub mod source;
+pub mod standin;
 
 use std::fs;
 use std::path::{Path, PathBuf};

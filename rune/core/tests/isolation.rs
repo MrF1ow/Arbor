@@ -1,0 +1,633 @@
+//! A test must never reach the owner's real settings, Keychain or provider accounts. Most of that
+//! is kept by other tests, which this file points to rather than repeats:
+//!
+//! * `real_home.rs` reads every source of `arbor-core` for a way to a home folder, makes every
+//!   test binary start with a scratch `HOME` (and drop the variables that lead past it), and
+//!   refuses doc tests and extra targets that would start without one.
+//! * `app/tests/keychain.rs` reads every source and manifest of the workspace for the crate that
+//!   reaches the Keychain (`arbor-core` has no such dependency) and checks that its one entry
+//!   point panics in a test build.
+//!
+//! What this file adds beyond those: no way to the real folders in a test
+//! file, the bridge built only through `PythonBridge::for_test`, a test that builds the Keychain
+//! store ignored, the one variable that carries the real home named only where it is read, and
+//! one real `list_providers` call that is shown to reach only the stand-in CLIs.
+//!
+//! The scans read code only (comments and the insides of strings are blanked), so a sample of
+//! a bad form in a string, as the tables below have, is not itself a finding.
+
+mod common;
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arbor_core::python::{Links, PythonBridge};
+use arbor_core::{Level, LogWriter, MemorySecretStore, Settings};
+use common::real::Home;
+use common::source::{code_only, identifier, statement_before, word_positions, workspace_sources};
+use serde_json::Value;
+
+// --- what a file may name -----------------------------------------------------------------------
+
+/// Ways to a real folder that a test file or any file of `arbor-core` names: an `AppDirs` that
+/// is not the one that takes a folder (`rooted`), the type under another name, or the lookups a
+/// home folder is found with.
+fn real_folder_problems(code: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for at in word_positions(code, "AppDirs") {
+        let after = code[at + "AppDirs".len()..].trim_start();
+        let before = statement_before(code, at);
+        if let Some(rest) = after.strip_prefix("::") {
+            let name = identifier(rest.trim_start());
+            if name != "rooted" {
+                problems.push(format!("AppDirs::{name}"));
+            }
+        } else if after.starts_with('>') {
+            problems.push("AppDirs in a qualified path".to_string());
+        } else if after.starts_with("as ")
+            || after.starts_with("as\n")
+            || (before.contains("type ") && before.trim_end().ends_with('='))
+        {
+            problems.push("AppDirs under another name".to_string());
+        }
+    }
+    for lookup in ["home_dir", "downloads", "getpwuid", "NSHomeDirectory"] {
+        if !word_positions(code, lookup).is_empty() {
+            problems.push(lookup.to_string());
+        }
+    }
+    problems
+}
+
+/// How the Python bridge may be named in a test: through `for_test`, or as a type.
+fn bridge_problems(code: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    for at in word_positions(code, "PythonBridge") {
+        let before = statement_before(code, at);
+        let after = code[at + "PythonBridge".len()..].trim_start();
+        if before.trim_start().starts_with("use ") || before.trim_start().starts_with("pub use ") {
+            // Naming the type is fine; naming it under another name hides it from this check.
+            if after.starts_with("as ") {
+                problems.push("PythonBridge imported under another name".to_string());
+            }
+            continue;
+        }
+        // `type Bridge = PythonBridge;`, with or without the path before the name.
+        let head = before.trim_end_matches(|c: char| {
+            c.is_alphanumeric() || c == '_' || c == ':' || c.is_whitespace()
+        });
+        if before.contains("type ") && head.ends_with('=') {
+            problems.push("PythonBridge under another name by a type alias".to_string());
+        }
+        if let Some(rest) = after.strip_prefix("::") {
+            let name = identifier(rest.trim_start());
+            if name != "for_test" {
+                problems.push(format!("PythonBridge::{name}"));
+            }
+        } else if after.starts_with('>') || after.starts_with("as ") {
+            problems.push("PythonBridge in a qualified path or under another name".to_string());
+        }
+    }
+    problems
+}
+
+/// Each `#[test]` function of `code`: its name, whether it is `#[ignore]`d, and its text from the
+/// attributes to the closing brace.
+fn test_functions(code: &str) -> Vec<(String, bool, std::ops::Range<usize>)> {
+    let mut found = Vec::new();
+    for at in code.match_indices("#[test]").map(|(at, _)| at) {
+        let Some(fn_at) = code[at..].find("fn ").map(|n| at + n) else {
+            continue;
+        };
+        let name = identifier(code[fn_at + 3..].trim_start()).to_string();
+        let attributes = &code[at..fn_at];
+        let Some(open) = code[fn_at..].find('{').map(|n| fn_at + n) else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let mut end = code.len();
+        for (offset, c) in code[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        found.push((name, attributes.contains("#[ignore"), at..end));
+    }
+    found
+}
+
+/// Where the store that reaches the Keychain is named outside an `#[ignore]`d test. In a file of
+/// `tests/` any mention counts; elsewhere only a mention inside a test function does.
+fn keychain_store_problems(path: &str, code: &str) -> Vec<String> {
+    let tests = test_functions(code);
+    let in_tests_folder = path.contains("/tests/");
+    word_positions(code, "KeychainStore")
+        .into_iter()
+        .filter_map(|at| {
+            let inside = tests.iter().find(|(_, _, span)| span.contains(&at));
+            match inside {
+                Some((_, true, _)) => None,
+                Some((name, false, _)) => Some(format!("{name} builds KeychainStore, not ignored")),
+                None if in_tests_folder => {
+                    Some("KeychainStore named outside an ignored test".into())
+                }
+                None => None,
+            }
+        })
+        .collect()
+}
+
+/// A manifest that names the crate that reaches the Keychain, however it is spelled.
+fn keychain_dependency_problems(manifest: &str) -> Vec<String> {
+    manifest
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .filter(|line| {
+            ["keyring", "security-framework"]
+                .iter()
+                .any(|name| line.contains(name))
+        })
+        .map(|line| line.trim().to_string())
+        .collect()
+}
+
+/// The variable that carries the real home to the one place that needs it.
+const REAL_HOME_VAR: &str = "ARBOR_TEST_REAL_HOME";
+/// Files that may name it: the initialiser that sets it, the bridge's test constructor that
+/// reads it, and this file, whose samples spell it.
+const MAY_NAME_THE_REAL_HOME: [&str; 3] = [
+    "core/tests/common/scratch_home.rs",
+    "core/src/python/mod.rs",
+    "core/tests/isolation.rs",
+];
+
+fn names_the_real_home(path: &str, source: &str) -> bool {
+    source.contains(REAL_HOME_VAR) && !MAY_NAME_THE_REAL_HOME.contains(&path)
+}
+
+/// The files each rule reads. `core` is read whole; the app and the tools only in their tests,
+/// since their programs use the real folders on purpose.
+fn is_test_code(path: &str) -> bool {
+    path.starts_with("core/") || path.contains("/tests/")
+}
+
+#[test]
+fn no_file_of_core_or_a_test_names_a_way_to_a_real_folder() {
+    let sources = workspace_sources();
+    assert!(sources.len() > 30, "found the sources");
+    let mut found = Vec::new();
+    for (path, source) in sources.iter().filter(|(p, _)| is_test_code(p)) {
+        for problem in real_folder_problems(&code_only(source)) {
+            found.push(format!("{path}: {problem}"));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
+
+#[test]
+fn the_real_folder_check_flags_each_listed_form_and_passes_ordinary_lines() {
+    let bad = [
+        "let d = AppDirs::new(\"x\");",
+        "let d = AppDirs::from_env(id, f);",
+        "let d = AppDirs :: new(id);",
+        "let d = AppDirs::\n    new(id);",
+        "let d = rune_core::dirs::AppDirs::new(id);",
+        "let d = <AppDirs>::new(id);",
+        "let d = <AppDirs as Make>::new(id);",
+        "use rune_core::dirs::AppDirs as Dirs;",
+        "type Dirs = AppDirs;",
+        "xs.map(AppDirs::from_env)",
+        "let h = std::env::home_dir();",
+        "let d = dirs.downloads();",
+        "let pw = unsafe { libc::getpwuid(0) };",
+        "let h = NSHomeDirectory();",
+    ];
+    for sample in bad {
+        assert!(
+            !real_folder_problems(&code_only(sample)).is_empty(),
+            "missed: {sample}"
+        );
+    }
+    let fine = [
+        "let d = AppDirs::rooted(&root, id);",
+        "let d = rune_core::dirs::AppDirs::rooted(&root, id);",
+        "use rune_core::dirs::AppDirs;",
+        "fn dirs(&self) -> AppDirs { AppDirs::rooted(&self.root, APP_ID) }",
+        "// AppDirs::new is not used here",
+        "let s = \"AppDirs::new\";",
+        "let downloads_total = 3;",
+        "let dirs: AppDirs = x;",
+    ];
+    for sample in fine {
+        assert_eq!(
+            real_folder_problems(&code_only(sample)),
+            Vec::<String>::new(),
+            "{sample}"
+        );
+    }
+}
+
+#[test]
+fn no_test_builds_the_python_bridge_except_through_for_test() {
+    let sources = workspace_sources();
+    let mut found = Vec::new();
+    // Core's own sources outside the bridge's module are read too: a unit test there is a test.
+    for (path, source) in sources.iter().filter(|(p, _)| {
+        p.contains("/tests/") || (p.starts_with("core/src/") && !p.starts_with("core/src/python/"))
+    }) {
+        for problem in bridge_problems(&code_only(source)) {
+            found.push(format!("{path}: {problem}"));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
+
+#[test]
+fn the_bridge_check_flags_each_other_way_to_build_one_and_passes_for_test_and_the_type() {
+    let bad = [
+        "let b = PythonBridge::new();",
+        "let b = PythonBridge::default();",
+        "let b = PythonBridge :: new();",
+        "let b = <PythonBridge as Default>::default();",
+        "let b = <PythonBridge>::new();",
+        "use arbor_core::PythonBridge as Bridge;\nlet b = Bridge::new();\nlet c = PythonBridge::new();",
+        "let b = arbor_core::PythonBridge::new();",
+        "let b = arbor_core::python::PythonBridge::default();",
+        "let b = PythonBridge::build(c);",
+        "use arbor_core::PythonBridge as Bridge;",
+        "use arbor_core::python::{Links, PythonBridge as Bridge};",
+        "pub use arbor_core::PythonBridge as Bridge;",
+        "type Bridge = PythonBridge;",
+        "type Bridge = arbor_core::PythonBridge;",
+    ];
+    for sample in bad {
+        assert!(
+            !bridge_problems(&code_only(sample)).is_empty(),
+            "missed: {sample}"
+        );
+    }
+    let fine = [
+        "let b = PythonBridge::for_test(&home);",
+        "let b = arbor_core::PythonBridge::for_test(&home).without_serve();",
+        "use arbor_core::{ApiError, PythonBridge};",
+        "use arbor_core::python::{Links, PythonBridge};",
+        "fn world(home: &Path) -> PythonBridge { todo!() }",
+        "fn use_it(bridge: &PythonBridge) {}",
+        "// PythonBridge::new() is for the app",
+        "let s = \"PythonBridge::new()\";",
+        "type Made = Result<PythonBridge, ApiError>;",
+    ];
+    for sample in fine {
+        assert_eq!(
+            bridge_problems(&code_only(sample)),
+            Vec::<String>::new(),
+            "{sample}"
+        );
+    }
+}
+
+/// Whether the type of a value can be made with `Default::default()`: the inherent method of
+/// `Probe` is the one that is called when `T: Default`, the trait's when it is not.
+struct Probe<T>(std::marker::PhantomData<T>);
+
+fn probe<T>(_value: &T) -> Probe<T> {
+    Probe(std::marker::PhantomData)
+}
+
+trait WithoutDefault {
+    fn has_default(&self) -> bool {
+        false
+    }
+}
+
+impl<T> WithoutDefault for Probe<T> {}
+
+impl<T: Default> Probe<T> {
+    fn has_default(&self) -> bool {
+        true
+    }
+}
+
+/// A test could otherwise make a bridge that asks the login shell, and so finds the owner's own
+/// tools, with `Default::default()`, in a place no scan of the name `PythonBridge` would see.
+#[test]
+fn the_python_bridge_cannot_be_made_with_default() {
+    assert!(probe(&String::new()).has_default());
+    // No process starts: a bridge only holds its settings until it is used.
+    let bridge = PythonBridge::for_test("/nonexistent-folder-of-a-test");
+    assert!(!probe(&bridge).has_default());
+}
+
+#[test]
+fn a_test_that_builds_the_keychain_store_is_ignored() {
+    let sources = workspace_sources();
+    let mut found = Vec::new();
+    for (path, source) in &sources {
+        for problem in keychain_store_problems(path, &code_only(source)) {
+            found.push(format!("{path}: {problem}"));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
+
+#[test]
+fn the_keychain_store_check_flags_a_test_that_is_not_ignored_and_passes_the_rest() {
+    let bad = [
+        ("app/tests/x.rs", "#[test]\nfn t() { let s = KeychainStore; }"),
+        ("app/tests/x.rs", "#[test]\n#[should_panic]\nfn t() { KeychainStore.get(a); }"),
+        ("app/tests/x.rs", "fn helper() -> KeychainStore { KeychainStore }"),
+        ("app/tests/x.rs", "use crate::KeychainStore;\n#[test]\n#[ignore]\nfn a() {}\n#[test]\nfn b() { KeychainStore; }"),
+        ("app/src/x.rs", "#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let s = KeychainStore; }\n}"),
+        ("app/tests/x.rs", "#[test]\n#[ignore = \"reads the Keychain\"]\nfn a() { KeychainStore; }\nfn b() { KeychainStore; }"),
+    ];
+    for (path, sample) in bad {
+        assert!(
+            !keychain_store_problems(path, &code_only(sample)).is_empty(),
+            "missed: {sample}"
+        );
+    }
+    let fine = [
+        (
+            "app/tests/x.rs",
+            "#[test]\n#[ignore]\nfn t() { let s = KeychainStore; }",
+        ),
+        (
+            "app/tests/x.rs",
+            "#[test]\n#[ignore = \"asks the Keychain\"]\nfn t() { KeychainStore.get(a); }",
+        ),
+        ("app/src/main.rs", "fn main() { let s = KeychainStore; }"),
+        (
+            "app/src/keychain.rs",
+            "pub struct KeychainStore;\nimpl SecretStore for KeychainStore {}",
+        ),
+        (
+            "app/tests/x.rs",
+            "// KeychainStore\n#[test]\nfn t() { let s = \"KeychainStore\"; }",
+        ),
+        (
+            "app/tests/x.rs",
+            "#[test]\nfn t() { let s = MemorySecretStore::new(); }",
+        ),
+    ];
+    for (path, sample) in fine {
+        assert_eq!(
+            keychain_store_problems(path, &code_only(sample)),
+            Vec::<String>::new(),
+            "{sample}"
+        );
+    }
+}
+
+#[test]
+fn core_has_no_dependency_that_reaches_the_keychain() {
+    let manifest = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+    assert_eq!(
+        keychain_dependency_problems(&manifest),
+        Vec::<String>::new()
+    );
+    // Equivalent spellings, which `app/tests/keychain.rs` also refuses everywhere but the app.
+    let bad = [
+        "keyring = \"3\"",
+        "keyring.workspace = true",
+        "[dependencies.keyring]",
+        "kr = { package = \"keyring\", version = \"3\" }",
+        "[target.'cfg(target_os = \"macos\")'.dependencies]\nkeyring = { version = \"3\" }",
+        "security-framework = \"3\"",
+        "[dev-dependencies]\nkeyring = \"3\"",
+    ];
+    for sample in bad {
+        assert!(
+            !keychain_dependency_problems(sample).is_empty(),
+            "missed: {sample}"
+        );
+    }
+    let fine = [
+        "[dependencies]\nlibc = \"0.2\"\nserde = \"1\"",
+        "# keyring is not used here\nserde = \"1\"",
+        "name = \"arbor-core\"",
+    ];
+    for sample in fine {
+        assert_eq!(
+            keychain_dependency_problems(sample),
+            Vec::<String>::new(),
+            "{sample}"
+        );
+    }
+}
+
+#[test]
+fn only_the_scratch_initialiser_and_the_bridges_test_constructor_name_the_real_home_variable() {
+    let sources = workspace_sources();
+    let found: Vec<_> = sources
+        .iter()
+        .filter(|(path, source)| names_the_real_home(path, source))
+        .map(|(path, _)| path.as_str())
+        .collect();
+    assert_eq!(found, Vec::<&str>::new());
+    // The two that may are really there, so a rename of the variable can't make this pass empty.
+    for allowed in &MAY_NAME_THE_REAL_HOME[..2] {
+        let source = &sources.iter().find(|(p, _)| p == allowed).unwrap().1;
+        assert!(source.contains(REAL_HOME_VAR), "{allowed}");
+    }
+    assert!(names_the_real_home(
+        "core/tests/other.rs",
+        "let h = env::var_os(\"ARBOR_TEST_REAL_HOME\");"
+    ));
+    assert!(names_the_real_home(
+        "app/tests/other.rs",
+        "const V: &str = \"ARBOR_TEST_REAL_HOME\";"
+    ));
+    assert!(!names_the_real_home(
+        "core/tests/other.rs",
+        "let h = scratch.home();"
+    ));
+}
+
+// --- the one real call --------------------------------------------------------------------------
+
+/// A server on a port of this machine that answers every request with "not found", and the first
+/// line of each request it got.
+struct LocalServer {
+    port: u16,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl LocalServer {
+    fn start() -> LocalServer {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let seen = Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 2048];
+                    let n = stream.read(&mut head).unwrap_or(0);
+                    let text = String::from_utf8_lossy(&head[..n]).into_owned();
+                    let line = text.lines().next().unwrap_or("").to_string();
+                    seen.lock().unwrap().push(line);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                });
+            }
+        });
+        LocalServer { port, requests }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// Every file under `dir`, relative to it, sorted.
+fn files_under(dir: &std::path::Path) -> Vec<String> {
+    fn walk(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, base, out);
+            } else {
+                out.push(path.strip_prefix(base).unwrap().display().to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// The checkout's files that git sees as changed or new (`rune/core` is inside it).
+fn checkout_changes() -> String {
+    let out = std::process::Command::new("git")
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_real_list_providers_call_reaches_only_the_stand_in_clis_and_the_servers_of_the_test() {
+    let world = Home::new();
+    let server = LocalServer::start();
+    let settings = Settings {
+        ollama_base_url: Some(server.url()),
+        lmstudio_base_url: Some(format!("{}/v1", server.url())),
+        ..Settings::default()
+    };
+    let bridge = PythonBridge::for_test(&world.home);
+    let log = LogWriter::open(&world.scratch.dirs(), Level::Info, common::fixed_clock());
+    bridge.connect(Links {
+        secrets: Arc::new(MemorySecretStore::new()),
+        log,
+        settings: Arc::new(move || settings.clone()),
+        clock: common::fixed_clock(),
+        // No key is read or passed, so the two providers that talk to a company's servers have
+        // none to talk with.
+        block_remote_api: true,
+    });
+    let before = checkout_changes();
+
+    let call = bridge.call_json(&["list-providers".to_string()], Duration::from_secs(120));
+    let providers = call.result.expect("the worker answered");
+    assert!(call.denied.is_empty());
+
+    // The real worker answered for every provider.
+    let summary: Vec<(String, bool, String)> = providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["id"].as_str().unwrap().to_string(),
+                p["available"].as_bool().unwrap(),
+                p["reason"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let ids: Vec<&str> = summary.iter().map(|(id, _, _)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "codex",
+            "claude",
+            "grok",
+            "ollama",
+            "lmstudio",
+            "openai_api",
+            "anthropic_api",
+            "fake"
+        ]
+    );
+    for (id, available, reason) in &summary {
+        match id.as_str() {
+            "fake" => assert!(available),
+            "openai_api" | "anthropic_api" => assert_eq!(reason, "key missing", "{id}"),
+            "ollama" | "lmstudio" => assert!(reason.contains(&server.url()) || !available, "{id}"),
+            _ => assert!(!available, "{id}: a stand-in that fails is not signed in"),
+        }
+    }
+
+    // Every CLI the worker ran was a stand-in, from the scratch home, and these are all of them.
+    let calls = world.cli_calls();
+    let home = world.home.display().to_string();
+    let commands: Vec<&str> = calls
+        .iter()
+        .map(|c| c.split(" | ").next().unwrap())
+        .collect();
+    assert_eq!(
+        commands,
+        ["codex login status", "claude auth status", "grok models"],
+        "{calls:?}"
+    );
+    for call in &calls {
+        assert!(call.contains(&format!("HOME={home} ")), "{call}");
+    }
+
+    // The two providers that talk over HTTP reached the server of this test and nobody else:
+    // each was asked what it has, and nothing else was.
+    let requests = server.requests();
+    assert!(!requests.is_empty(), "the providers were asked");
+    for request in &requests {
+        assert!(request.starts_with("GET "), "{request}");
+        assert!(!request.contains("api.openai.com") && !request.contains("api.anthropic.com"));
+    }
+
+    // Nothing was written but the stand-ins' notes: not in the scratch home, and not in the
+    // checkout. (The environment `uv` keeps in the checkout is ignored by git.)
+    assert_eq!(
+        files_under(&world.home),
+        [
+            ".local/bin/claude",
+            ".local/bin/codex",
+            ".local/bin/grok",
+            "cli-calls"
+        ]
+    );
+    assert_eq!(checkout_changes(), before);
+    let value: &Value = &providers;
+    assert!(
+        !value.to_string().contains("sk-"),
+        "no key anywhere in the answer"
+    );
+    bridge.shutdown();
+}

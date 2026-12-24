@@ -8,7 +8,10 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod events;
+pub mod git;
 pub mod log;
+pub mod process;
+pub mod python;
 pub mod redact;
 pub mod secrets;
 pub mod settings;
@@ -21,6 +24,7 @@ pub use clock::{Clock, FixedClock, SystemClock};
 pub use config::{CoreConfig, MainThread, Notifier, PythonBridge, Timings};
 pub use error::{ApiError, ErrorKind};
 pub use events::{CoreEvent, EventSink};
+pub use git::{Git, GitOutput};
 pub use log::{Level, LogWriter};
 pub use secrets::{MemorySecretStore, SecretError, SecretStore};
 pub use settings::{

@@ -196,13 +196,17 @@ fn code_of(line: &str) -> String {
 const THE_IMPORT: &str = "use rune_core::dirs::AppDirs;";
 /// The one line that may include a file from outside `src/`: the initialiser, for the unit tests.
 const THE_TEST_INCLUDE: &str = "#[path = \"../tests/common/scratch_home.rs\"]";
+/// The one line that may spell the name of the variable a home folder is found by. The bridge's
+/// test constructor sets it on the worker it starts, to the scratch home; nothing reads it, and
+/// the banned forms below include a read of that constant.
+const THE_CHILD_HOME: &str = "const CHILD_HOME_VAR: &str = \"HOME\";";
 
 /// What in `source` asks for a home folder, by line, and what reaches Rune by any way but
 /// [`THE_IMPORT`]. Comments are skipped. Only single lines are read: a line that
 /// continues a string from the line before it isn't handled.
 fn home_lookups(source: &str) -> Vec<(usize, String)> {
     // What asks for a home folder without naming Rune.
-    const BANNED: [&str; 17] = [
+    const BANNED: [&str; 19] = [
         // Even `rooted` looks up the home folder, and `AppDirs::home` can be passed as a value.
         "AppDirs::",
         "AppDirs>::",
@@ -217,6 +221,9 @@ fn home_lookups(source: &str) -> Vec<(usize, String)> {
         "NSHomeDirectory",
         "NSSearchPath",
         "\"HOME\"",
+        // The name of the variable that line holds, read instead of set.
+        "var(CHILD_HOME_VAR",
+        "var_os(CHILD_HOME_VAR",
         "env::vars",
         "$HOME",
         "\"~",
@@ -231,7 +238,7 @@ fn home_lookups(source: &str) -> Vec<(usize, String)> {
             if code.trim().is_empty() {
                 return None;
             }
-            if line == THE_TEST_INCLUDE {
+            if line == THE_TEST_INCLUDE || line == THE_CHILD_HOME {
                 return None;
             }
             if line != THE_IMPORT && code.contains("rune_core") {
@@ -291,6 +298,11 @@ fn the_source_check_flags_each_listed_form_and_passes_ordinary_lines() {
         "let h = dirs.home().unwrap();",
         "let h = std::env::home_dir();",
         "let h = std::env::var(\"HOME\");",
+        "const OTHER_VAR: &str = \"HOME\";",
+        "    const CHILD_HOME_VAR: &str = \"HOME\";",
+        "const CHILD_HOME_VAR: &str = \"HOME\"; // set",
+        "let h = std::env::var_os(CHILD_HOME_VAR);",
+        "let h = std::env::var(CHILD_HOME_VAR);",
         "for (k, v) in std::env::vars() {}",
         "Command::new(\"ls\").arg(\"$HOME\");",
         "    foo();\n    let h = x.home();",
@@ -347,6 +359,8 @@ fn the_source_check_flags_each_listed_form_and_passes_ordinary_lines() {
         "let url = \"https://example.com\"; // AppDirs::new is banned here",
         "let ok = \"a // b\"; let x = '\"'; // .home()",
         "use rune_core::dirs::AppDirs;",
+        "const CHILD_HOME_VAR: &str = \"HOME\";",
+        "let env = vec![(OsString::from(CHILD_HOME_VAR), home.into_os_string())];",
         "use rune_core::dirs::AppDirs;\nuse crate::clock::Clock;",
         "let as_text = \"has as in it\";",
         r##"let u = r#"a " b"#; // AppDirs::new"##,

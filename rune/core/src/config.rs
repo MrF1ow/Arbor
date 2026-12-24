@@ -1,6 +1,5 @@
 //! What the app hands Core when it starts it.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +7,7 @@ use rune_core::dirs::AppDirs;
 
 use crate::clock::Clock;
 use crate::events::EventSink;
+pub use crate::python::PythonBridge;
 use crate::secrets::SecretStore;
 
 /// Shows the user a notification (a system banner in the app, a recorder in tests).
@@ -38,30 +38,6 @@ impl MainThread {
 
     pub fn run(&self, f: Box<dyn FnOnce() + Send>) {
         (self.runner)(f)
-    }
-}
-
-/// The handle for running the Python worker. It holds no process yet: the code that starts the
-/// worker is added to this type.
-#[derive(Clone, Debug, Default)]
-pub struct PythonBridge {
-    test_home: Option<PathBuf>,
-}
-
-impl PythonBridge {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A bridge for tests: its children get `home` as their `HOME`, never the real one.
-    pub fn for_test(home: impl Into<PathBuf>) -> Self {
-        PythonBridge {
-            test_home: Some(home.into()),
-        }
-    }
-
-    pub fn test_home(&self) -> Option<&Path> {
-        self.test_home.as_deref()
     }
 }
 
