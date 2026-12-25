@@ -798,3 +798,67 @@ fn a_reconcile_whose_commit_fails_is_an_error_and_ends_nothing() {
         assert_eq!(job_by_id(&rows, &root, id).status, "running");
     }
 }
+
+#[test]
+fn a_write_that_waits_out_another_writer_says_it_was_locked_and_one_a_read_only_file_refuses_does_not(
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    let root = library_in(&scratch, "append-why");
+    let (rows, _log) = rows();
+    let id = rows
+        .create(&root, JobTrigger::Manual, "m", PLAN, RowStatus::Running)
+        .unwrap();
+    let lock = WriteLock::take(&scratch, &root);
+    let locked = rows
+        .try_append_events(&root, id.as_str(), &["a"])
+        .unwrap_err();
+    lock.release();
+    assert!(locked.locked, "{:?}", locked.error);
+    assert!(
+        locked.error.message.contains("locked"),
+        "{:?}",
+        locked.error
+    );
+    // The same call is the plain one's too, with the error alone.
+    rows.append_events(&root, id.as_str(), &["a"]).unwrap();
+
+    for entry in std::fs::read_dir(root.join(".arbor")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let refused = rows
+        .try_append_events(&root, id.as_str(), &["b"])
+        .unwrap_err();
+    for entry in std::fs::read_dir(root.join(".arbor")).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert!(!refused.locked, "{:?}", refused.error);
+    assert!(
+        refused.error.message.contains("readonly"),
+        "{:?}",
+        refused.error
+    );
+}
+
+#[test]
+fn a_write_whose_connection_meets_the_lock_while_it_opens_says_it_was_locked() {
+    let scratch = Scratch::new();
+    let root = library_in(&scratch, "append-open-locked");
+    let (rows, log) = rows();
+    let id = rows
+        .create(&root, JobTrigger::Manual, "m", PLAN, RowStatus::Running)
+        .unwrap();
+    // Without WAL an exclusive lock keeps readers out too, and opening a connection reads.
+    let failure = with_connection(&root, &log, |conn| {
+        conn.execute_batch("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE")
+            .map_err(|e| ApiError::io(e.to_string()))?;
+        Ok(rows.try_append_events(&root, id.as_str(), &["a"]))
+    })
+    .unwrap()
+    .unwrap_err();
+
+    assert!(failure.locked, "{:?}", failure.error);
+    rows.append_events(&root, id.as_str(), &["a"]).unwrap();
+}

@@ -11,11 +11,23 @@ pub const MASK: &str = "***";
 /// (`abcd` and `cdef` in `abcdef`) leave nothing of either behind. A key that is empty or only
 /// whitespace never matches, or every gap in the text would turn into a mask.
 pub fn redact(text: &str, keys: &[String]) -> String {
+    mask(text, keys, true)
+}
+
+/// `text` with every occurrence of a key replaced by [`MASK`], and nothing else changed: a line a
+/// worker printed keeps its URLs as they are.
+pub fn redact_keys(text: &str, keys: &[String]) -> String {
+    mask(text, keys, false)
+}
+
+fn mask(text: &str, keys: &[String], urls: bool) -> String {
     let mut spans: Vec<Range<usize>> = Vec::new();
     for key in keys.iter().filter(|k| !k.trim().is_empty()) {
         key_spans(text, key, &mut spans);
     }
-    url_user_info_spans(text, &mut spans);
+    if urls {
+        url_user_info_spans(text, &mut spans);
+    }
     if spans.is_empty() {
         return text.to_string();
     }

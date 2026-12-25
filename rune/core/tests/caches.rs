@@ -58,6 +58,27 @@ fn an_answer_that_does_not_say_whether_it_is_signed_in_is_not_kept() {
 }
 
 #[test]
+fn invalidate_drops_the_answer_of_one_provider_and_a_check_that_began_before_cannot_bring_it_back()
+{
+    let t0 = Instant::now();
+    let cache = cached("claude", t0);
+    cache.check("grok").finish(t0, signed_in());
+    // A check that is under way when the worker says the provider is not signed in answers for
+    // what that report has just replaced.
+    let late = cache.check("claude");
+    cache.invalidate("claude");
+    assert_eq!(cache.get("claude", t0, false), None);
+    assert_eq!(cache.get("grok", t0, false), Some(signed_in()));
+    late.finish(t0, signed_in());
+    assert_eq!(cache.get("claude", t0, false), None);
+    // Unlike a key change, it does not stop the next check from being kept, and asking for
+    // a provider the cache never saw is no error.
+    cache.check("claude").finish(t0, signed_in());
+    assert_eq!(cache.get("claude", t0, false), Some(signed_in()));
+    cache.invalidate("never-seen");
+}
+
+#[test]
 fn only_a_sign_in_failure_drops_the_answer() {
     let t0 = Instant::now();
     let cache = cached("grok", t0);

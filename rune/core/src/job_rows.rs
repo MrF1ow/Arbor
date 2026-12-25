@@ -15,6 +15,7 @@
 //! A row takes the end written to it by id, as in v0.6.3; which end is a job's own is the job
 //! hub's to decide.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -180,9 +181,28 @@ impl JobRows {
     /// Adds lines to the job's output, in order, on one connection and in one transaction: the
     /// lines all land or none does.
     pub fn append_events(&self, root: &Path, job_id: &str, lines: &[&str]) -> Result<(), ApiError> {
+        self.try_append_events(root, job_id, lines)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`JobRows::append_events`], saying whether the write failed because another connection
+    /// holds the database, which lets go by itself. A write says so with SQLite's busy or locked
+    /// code. A connection can meet the lock while it opens, when the library isn't in WAL mode;
+    /// that error has only SQLite's text by the time it is here.
+    pub fn try_append_events(
+        &self,
+        root: &Path,
+        job_id: &str,
+        lines: &[&str],
+    ) -> Result<(), AppendFailure> {
+        let locked = Cell::new(false);
+        let failed = |error: rusqlite::Error| {
+            locked.set(is_locked(&error));
+            io(error)
+        };
         with_connection(root, &self.log, |conn| {
             let at = self.stamp();
-            conn.execute_batch("BEGIN IMMEDIATE").map_err(io)?;
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(failed)?;
             let written = lines.iter().try_for_each(|line| {
                 conn.execute(
                     "INSERT INTO job_events (job_id, line, created_at) VALUES (?1, ?2, ?3)",
@@ -191,12 +211,16 @@ impl JobRows {
                 .map(|_| ())
             });
             match written {
-                Ok(()) => conn.execute_batch("COMMIT").map_err(io),
+                Ok(()) => conn.execute_batch("COMMIT").map_err(failed),
                 Err(error) => {
                     let _ = conn.execute_batch("ROLLBACK");
-                    Err(io(error))
+                    Err(failed(error))
                 }
             }
+        })
+        .map_err(|error| AppendFailure {
+            locked: locked.get() || error.message == LOCKED_TEXT,
+            error,
         })
     }
 
@@ -354,6 +378,26 @@ fn stale_rows(conn: &Connection, spared: &Spared<'_>) -> Result<Vec<(String, Str
 
 fn io(error: rusqlite::Error) -> ApiError {
     ApiError::io(error.to_string())
+}
+
+/// Why [`JobRows::try_append_events`] failed.
+#[derive(Debug)]
+pub struct AppendFailure {
+    pub error: ApiError,
+    /// Another connection held the database for longer than the busy timeout: writing again
+    /// later can work.
+    pub locked: bool,
+}
+
+/// SQLite's text for its busy code.
+const LOCKED_TEXT: &str = "database is locked";
+
+/// Whether SQLite refused because another connection holds the database.
+fn is_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
 }
 
 /// A job id: `job-` and the time in nanoseconds in hex, as v0.6.3 makes it. The time is the

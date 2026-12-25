@@ -297,6 +297,59 @@ fn the_bridge_check_flags_each_other_way_to_build_one_and_passes_for_test_and_th
     }
 }
 
+/// Whether `source` runs the job runner without a bridge from `for_test`: it names `JobRunner`
+/// and does not name `PythonBridge::for_test` (a runner is given its bridge, and a bridge made
+/// any other way would start the real worker with the owner's tools).
+fn runner_without_a_test_bridge(source: &str) -> bool {
+    let code = code_only(source);
+    let squeezed: String = code.split_whitespace().collect();
+    !word_positions(&code, "JobRunner").is_empty() && !squeezed.contains("PythonBridge::for_test")
+}
+
+#[test]
+fn every_test_that_runs_the_job_runner_makes_its_bridge_with_for_test() {
+    let mut runs_it = Vec::new();
+    let mut found = Vec::new();
+    for (path, source) in workspace_sources() {
+        if !path.contains("/tests/") || path.contains("/tests/common/") {
+            continue;
+        }
+        if word_positions(&code_only(&source), "JobRunner").is_empty() {
+            continue;
+        }
+        runs_it.push(path.clone());
+        if runner_without_a_test_bridge(&source) {
+            found.push(path);
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+    // The scan reads the tests of the runner, so one that stopped being read is noticed.
+    for expected in ["core/tests/job_runner.rs", "core/tests/job_runner_real.rs"] {
+        assert!(
+            runs_it.iter().any(|path| path == expected),
+            "the scan does not read {expected}: {runs_it:?}"
+        );
+    }
+}
+
+#[test]
+fn the_runner_check_flags_a_test_that_runs_it_with_a_bridge_made_any_other_way() {
+    let bypass = [
+        "let bridge = PythonBridge::new();\nlet runner = JobRunner::new(RunnerConfig { bridge, ..c });",
+        "let runner = JobRunner::new(RunnerConfig { bridge: PythonBridge::default(), ..c });",
+        "fn make(bridge: PythonBridge) -> JobRunner { JobRunner::new(config(bridge)) }",
+    ];
+    for sample in bypass {
+        assert!(runner_without_a_test_bridge(sample), "missed: {sample}");
+    }
+    assert!(!runner_without_a_test_bridge(
+        "let bridge = PythonBridge::for_test(&home).without_serve();\nlet runner = JobRunner::new(config(bridge));"
+    ));
+    assert!(!runner_without_a_test_bridge(
+        "let x = 1; // JobRunner is not used"
+    ));
+}
+
 /// Whether the type of a value can be made with `Default::default()`: the inherent method of
 /// `Probe` is the one that is called when `T: Default`, the trait's when it is not.
 struct Probe<T>(std::marker::PhantomData<T>);

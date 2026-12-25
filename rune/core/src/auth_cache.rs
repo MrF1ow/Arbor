@@ -120,6 +120,12 @@ impl AuthCache {
         Self::forget(&mut state, to);
     }
 
+    /// Drops the answer kept for `provider`, whatever it was: its worker said it is not signed in.
+    pub fn invalidate(&self, provider: &str) {
+        let mut state = self.state();
+        Self::drop_answer(&mut state, provider);
+    }
+
     /// Drops the answer of a provider whose job or chat failed for want of a sign-in.
     pub fn invalidate_if_auth_failure(&self, summary: Option<&str>, provider: &str) {
         if summary.is_some_and(|text| text.contains("is not authenticated")) {

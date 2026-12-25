@@ -77,6 +77,16 @@ impl Once {
         cancel: &CancelToken,
         step: impl FnOnce() -> Result<(), ApiError> + Send + 'static,
     ) -> Result<(), Stop> {
+        self.ensure_unless(&|| cancel.is_cancelled(), step)
+    }
+
+    /// [`Once::ensure`] for a caller whose reason to stop waiting is not a token: `stop` is asked
+    /// every [`LOOK`] while the step runs.
+    pub fn ensure_unless(
+        &self,
+        stop: &dyn Fn() -> bool,
+        step: impl FnOnce() -> Result<(), ApiError> + Send + 'static,
+    ) -> Result<(), Stop> {
         let mut state = self.shared.lock();
         if state.done {
             return Ok(());
@@ -95,7 +105,7 @@ impl Once {
             if let Some(result) = attempt.get() {
                 break result.clone().map_err(Stop::Failed);
             }
-            if cancel.is_cancelled() {
+            if stop() {
                 break Err(Stop::Cancelled);
             }
             state = self

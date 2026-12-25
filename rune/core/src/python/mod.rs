@@ -58,7 +58,7 @@ use crate::process::path::ToolPath;
 use crate::process::{
     run, size_text, CancelToken, Command, End, RunOptions, SpawnError, Started, OUTPUT_LIMIT,
 };
-use crate::redact::redact;
+use crate::redact::{redact, redact_keys};
 use crate::secrets::SecretStore;
 use crate::settings::Settings;
 use crate::worker_env::{worker_env_for_sub_args, KeyAccess, WorkerEnv};
@@ -126,6 +126,18 @@ pub struct Call {
     /// check that depends on a key reports this (`Check::keychain_denied`) instead of a bare
     /// failure.
     pub denied: Vec<&'static str>,
+}
+
+/// How a streamed worker ended, whatever it printed: for a caller that needs the exit code and
+/// the last line themselves, such as a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamEnd {
+    /// The worker's own exit code; `None` when a signal ended it.
+    pub code: Option<i32>,
+    /// The last line it printed, blank ones and spaces included; empty when it printed none.
+    pub last_line: String,
+    /// The end of what it wrote to standard error.
+    pub stderr: String,
 }
 
 #[derive(Clone)]
@@ -484,6 +496,12 @@ impl PythonBridge {
         self.inner.children.wait_none(STOP_WAIT);
     }
 
+    /// Whether [`PythonBridge::shutdown`] has been called: no call starts, and one that was
+    /// running was cut short.
+    pub fn is_shut_down(&self) -> bool {
+        self.inner.quit.is_cancelled()
+    }
+
     /// Starts the `serve` worker in the background, so the first short call doesn't wait for
     /// Python.
     pub fn prewarm(&self) {
@@ -554,6 +572,45 @@ impl PythonBridge {
             .stream_with_env(sub_args, &env, stdin, cancel, on_line)
             .map_err(|e| hide_keys(e, &env));
         Call { result, denied }
+    }
+
+    /// A streamed run for a caller that ends it itself, as a job's worker is: no deadline, and the
+    /// worker is never killed by the caller. `on_line` gets each line as the worker printed it,
+    /// with this call's keys hidden, and `stop_waiting` ends the wait for `uv sync` when it says
+    /// so (asked about every 50 ms; the wait ends as `Cancelled`, the sync goes on for the others)
+    /// and, before anything starts, prevents the start. Once the worker runs, `stop_waiting`
+    /// does nothing: a job's worker is stopped by its own cancel file, so it can end gently and
+    /// what it wrote is kept. The call's answer is how the worker ended; a worker that couldn't be
+    /// started, or was stopped by the bridge's [`PythonBridge::shutdown`], is an error. Its text
+    /// has this call's keys hidden, as does the standard error in the answer.
+    pub fn run_job_stream(
+        &self,
+        sub_args: &[String],
+        stop_waiting: &dyn Fn() -> bool,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<StreamEnd, ApiError> {
+        let (env, _) = self.env_for(sub_args);
+        let hide = |text: &str| hide_in_text(text, &env);
+        let mut last_line = String::new();
+        let ended = self
+            .stream_ended(
+                sub_args,
+                &env,
+                None,
+                stop_waiting,
+                &CancelToken::new(),
+                &mut |line, _| {
+                    let line = hide(line);
+                    on_line(&line);
+                    last_line = line;
+                },
+            )
+            .map_err(|e| hide_keys(e, &env))?;
+        Ok(StreamEnd {
+            code: ended.code,
+            last_line,
+            stderr: hide(&ended.stderr),
+        })
     }
 
     fn env_for(&self, sub_args: &[String]) -> (WorkerEnv, Vec<&'static str>) {
@@ -678,17 +735,43 @@ impl PythonBridge {
         cancel: &CancelToken,
         on_line: &mut dyn FnMut(&str, WorkerEvent),
     ) -> Result<Value, ApiError> {
+        let ended = self.stream_ended(
+            sub_args,
+            env,
+            stdin,
+            &|| cancel.is_cancelled(),
+            cancel,
+            on_line,
+        )?;
+        ended
+            .result
+            .finish(&ended.stderr, ended.code)
+            .map_err(ApiError::io)
+    }
+
+    /// Runs a streamed call to the worker's end. `wait_stop` ends the wait for `uv sync` and, when
+    /// it says so before anything starts, stops the call from starting a worker; `kill` kills the
+    /// worker's group once it is cancelled, as the bridge's own quit does.
+    fn stream_ended(
+        &self,
+        sub_args: &[String],
+        env: &WorkerEnv,
+        stdin: Option<&[u8]>,
+        wait_stop: &dyn Fn() -> bool,
+        kill: &CancelToken,
+        on_line: &mut dyn FnMut(&str, WorkerEvent),
+    ) -> Result<Ended, ApiError> {
         self.check_open()?;
         let args = with_now(sub_args, self.now());
-        if cancel.is_cancelled() {
+        if wait_stop() {
             // Nothing is started for a call that was cancelled before it began, `uv sync` included.
             return Err(ApiError::cancelled(format!(
                 "worker cancelled: {}",
                 sub_command(&args)
             )));
         }
-        // The wait for `uv sync` ends when this call's own token is cancelled; the sync goes on.
-        self.ready(cancel, sub_command(&args))?;
+        // The wait for `uv sync` ends when the caller says so; the sync goes on.
+        self.ready_unless(wait_stop, sub_command(&args))?;
         let cfg = &self.inner.cfg;
         let mut command = self.worker_command(&args).worker_env(env);
         if let Some(bytes) = stdin {
@@ -701,7 +784,7 @@ impl PythonBridge {
             on_line(&line, WorkerEvent::parse(&line));
         };
         let options = RunOptions::new()
-            .cancel(cancel)
+            .cancel(kill)
             .cancel(&self.inner.quit)
             .output_limit(self.inner.cfg.output_limit)
             .on_line(&mut each);
@@ -710,7 +793,7 @@ impl PythonBridge {
             run(command, options).map_err(|e| cfg.spawn_error(e, "failed to launch worker"))?
         };
         match finished.end {
-            End::Cancelled if cancel.is_cancelled() => Err(ApiError::cancelled(format!(
+            End::Cancelled if kill.is_cancelled() => Err(ApiError::cancelled(format!(
                 "worker cancelled: {}",
                 sub_command(&args)
             ))),
@@ -720,9 +803,11 @@ impl PythonBridge {
                 size_text(self.inner.cfg.output_limit),
                 sub_command(&args)
             ))),
-            End::Exited(status) => result
-                .finish(&String::from_utf8_lossy(&finished.stderr), status.code())
-                .map_err(ApiError::io),
+            End::Exited(status) => Ok(Ended {
+                result,
+                stderr: String::from_utf8_lossy(&finished.stderr).into_owned(),
+                code: status.code(),
+            }),
         }
     }
 
@@ -762,6 +847,12 @@ impl PythonBridge {
     /// for the sync ends, as `Cancelled` with `command` in its text, when `cancel` is cancelled;
     /// the sync itself is not stopped by it.
     fn ready(&self, cancel: &CancelToken, command: &str) -> Result<(), ApiError> {
+        self.ready_unless(&|| cancel.is_cancelled(), command)
+    }
+
+    /// [`PythonBridge::ready`] for a caller whose reason to stop waiting is a question, not a
+    /// token.
+    fn ready_unless(&self, stop: &dyn Fn() -> bool, command: &str) -> Result<(), ApiError> {
         let cfg = &self.inner.cfg;
         if !matches!(cfg.worker, Worker::Uv) {
             return Ok(());
@@ -777,7 +868,7 @@ impl PythonBridge {
         let quit = self.inner.quit.clone();
         self.inner
             .sync
-            .ensure(cancel, move || cfg.uv_sync(&project, &children, &quit))
+            .ensure_unless(stop, move || cfg.uv_sync(&project, &children, &quit))
             .map_err(|stop| match stop {
                 sync::Stop::Failed(error) => error,
                 sync::Stop::Cancelled => {
@@ -817,15 +908,35 @@ fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// `error` with every key the call carried replaced by `***`. No error text holds a key, even
-/// when the worker echoes one in its own message.
-fn hide_keys(error: ApiError, env: &WorkerEnv) -> ApiError {
-    let keys: Vec<String> = env
-        .pairs()
+/// What a streamed call found once the worker ended.
+struct Ended {
+    result: ResultLine,
+    stderr: String,
+    code: Option<i32>,
+}
+
+/// The keys `env` carries, in the order it has them.
+fn key_values(env: &WorkerEnv) -> Vec<String> {
+    env.pairs()
         .iter()
         .filter(|(name, _)| name.ends_with("_API_KEY"))
         .map(|(_, value)| value.clone())
-        .collect();
+        .collect()
+}
+
+/// `text` with every key the call carried replaced by `***`, and nothing else changed.
+fn hide_in_text(text: &str, env: &WorkerEnv) -> String {
+    let keys = key_values(env);
+    if keys.is_empty() {
+        return text.to_string();
+    }
+    redact_keys(text, &keys)
+}
+
+/// `error` with every key the call carried replaced by `***`. No error text holds a key, even
+/// when the worker echoes one in its own message.
+fn hide_keys(error: ApiError, env: &WorkerEnv) -> ApiError {
+    let keys = key_values(env);
     if keys.is_empty() {
         return error;
     }

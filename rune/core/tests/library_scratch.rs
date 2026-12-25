@@ -137,14 +137,19 @@ const LIBRARY_WORDS: [&str; 4] = [
     "rusqlite",
 ];
 
-/// Words that show a source uses the jobs module: the hub, the rows, and the three lock files in a
-/// library's `.git` (written by the hub, read by the worker).
-const JOBS_WORDS: [&str; 10] = [
+/// Words that show a source uses the jobs module: the hub, the rows, the runner and its line
+/// writer, and the three lock files in a library's `.git` (written by the hub, read by the worker).
+const JOBS_WORDS: [&str; 15] = [
     "job_hub",
     "job_rows",
+    "job_runner",
+    "job_lines",
     "repo_locks",
     "JobHub",
     "JobRows",
+    "JobRunner",
+    "RunnerConfig",
+    "LineWriter",
     "acquire_repo_lock",
     "wait_for_repo_lock_unless",
     "jobs_running_marker_path",
@@ -454,9 +459,14 @@ fn sources_that_use_the_jobs_module_make_their_libraries_with_the_helper() {
     for expected in [
         "src/job_hub.rs",
         "src/job_rows.rs",
+        "src/job_runner.rs",
+        "src/job_lines.rs",
         "src/repo_locks.rs",
         "tests/job_hub.rs",
         "tests/job_rows.rs",
+        "tests/job_runner.rs",
+        "tests/job_runner_real.rs",
+        "tests/job_lines.rs",
         "tests/repo_locks.rs",
     ] {
         assert!(
@@ -465,6 +475,21 @@ fn sources_that_use_the_jobs_module_make_their_libraries_with_the_helper() {
         );
     }
 }
+
+/// A test of the job runner that names a library of its own, as someone could write it by
+/// accident: the folder is not one `library_in` made.
+const BYPASS_RUNNER: &str = r#"
+mod common;
+use arbor_core::job_runner::{JobRunner, RunnerConfig};
+fn by_accident(config: RunnerConfig) {
+    let s = common::Scratch::new();
+    let _ok = common::library_in(&s, "fine");
+    let runner = JobRunner::new(config);
+    let elsewhere = std::path::PathBuf::from("/Users/someone/Documents/Arbor");
+    runner.cancel("job");
+    let _ = elsewhere;
+}
+"#;
 
 /// A test of the lock files or the hub that names a library of its own, as someone could write
 /// it by accident.
@@ -479,6 +504,38 @@ fn by_accident(log: &LogWriter) {
     let _ = acquire_repo_lock(owner, log, || true);
 }
 "#;
+
+#[test]
+fn the_scan_reads_a_test_of_the_job_runner_and_refuses_a_library_of_its_own() {
+    for word in [
+        "JobRunner",
+        "RunnerConfig",
+        "LineWriter",
+        "job_runner",
+        "job_lines",
+    ] {
+        let source = format!("fn f() {{ let _ = {word}; }}");
+        assert!(works_on_libraries(&source), "not read: {source}");
+    }
+    assert!(works_on_libraries(BYPASS_RUNNER));
+    let found = problems("tests/bypass_runner.rs", BYPASS_RUNNER);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("makes a path with PathBuf::from")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("has the path \"/Users/someone")),
+        "{found:?}"
+    );
+    // A runner test with its library from the helper passes.
+    let helper = "let root = library_in(&scratch, \"a\"); let runner = JobRunner::new(config); \
+                  runner.cancel(\"job\");";
+    assert_eq!(problems("tests/a.rs", helper), Vec::<String>::new());
+}
 
 #[test]
 fn the_scan_reads_a_source_that_names_the_jobs_module_and_refuses_a_library_of_its_own() {
