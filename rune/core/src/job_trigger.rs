@@ -28,6 +28,16 @@ impl JobTrigger {
     }
 }
 
+impl From<JobTrigger> for crate::events::JobTrigger {
+    fn from(trigger: JobTrigger) -> Self {
+        match trigger {
+            JobTrigger::Manual => crate::events::JobTrigger::Manual,
+            JobTrigger::Watch => crate::events::JobTrigger::Watch,
+            JobTrigger::Study => crate::events::JobTrigger::Study,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,10 @@
 //! temporary folder of a test's own. A test that gives the Python worker a `--root` may name no
 //! folder under the home or the temp folders either; for a stand-in worker, `/r` is only a word.
 //!
+//! The jobs module is read by the same scan: the job hub, the job rows and the lock files write into
+//! a library's `.git` and its database, so a source that names one of them must get its libraries
+//! from the helper too (`sources_that_use_the_jobs_module_make_their_libraries_with_the_helper`).
+//!
 //! No source outside `db.rs` names the database file: opened with `std::fs` in the app's process,
 //! closing it would let go of the locks of every connection the app has open on it.
 //!
@@ -132,6 +136,35 @@ const LIBRARY_WORDS: [&str; 4] = [
     "search_documents",
     "rusqlite",
 ];
+
+/// Words that show a source uses the jobs module: the hub, the rows, and the three lock files in a
+/// library's `.git` (written by the hub, read by the worker).
+const JOBS_WORDS: [&str; 10] = [
+    "job_hub",
+    "job_rows",
+    "repo_locks",
+    "JobHub",
+    "JobRows",
+    "acquire_repo_lock",
+    "wait_for_repo_lock_unless",
+    "jobs_running_marker_path",
+    "sync_owed_marker_path",
+    "repo_lock_path",
+];
+
+/// Whether `source` names the jobs module or one of its lock files. `lib.rs` only declares the
+/// module (`pub mod`) and re-exports its types (`pub use`): that is no use of it.
+fn uses_the_jobs_module(source: &str) -> bool {
+    let code = code_only(source);
+    JOBS_WORDS.iter().any(|word| {
+        word_positions(&code, word).into_iter().any(|at| {
+            let before = &code[..at];
+            let statement =
+                before[before.rfind([';', '{', '}']).map_or(0, |i| i + 1)..].trim_start();
+            !before.trim_end().ends_with("mod") && !statement.starts_with("pub use")
+        })
+    })
+}
 
 /// What `source`, a file of this crate called `name`, does that a source that works on libraries
 /// must not. `name` is relative to the crate: `src/...` or `tests/...`.
@@ -297,6 +330,7 @@ fn works_on_libraries(source: &str) -> bool {
         .iter()
         .any(|&at| !code[..at].trim_end().ends_with("mod"));
     names_the_database_module(&code)
+        || uses_the_jobs_module(source)
         || uses_second_process
         || LIBRARY_WORDS
             .iter()
@@ -396,6 +430,88 @@ fn sources_that_use_the_library_database_make_their_libraries_with_the_helper() 
     }
     assert!(found.is_empty(), "{found:#?}");
     assert!(users >= 3, "found the sources that use libraries: {users}");
+}
+
+#[test]
+fn sources_that_use_the_jobs_module_make_their_libraries_with_the_helper() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files_under(&manifest.join("tests"), &mut files);
+    rust_files_under(&manifest.join("src"), &mut files);
+    let mut users = Vec::new();
+    let mut found = Vec::new();
+    for file in files {
+        let name = file.strip_prefix(manifest).unwrap().display().to_string();
+        let source = fs::read_to_string(&file).unwrap();
+        if !uses_the_jobs_module(&source) {
+            continue;
+        }
+        found.extend(problems(&name, &source));
+        users.push(name);
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    // The scan reads the sources that matter, so a source that stopped being read is noticed.
+    for expected in [
+        "src/job_hub.rs",
+        "src/job_rows.rs",
+        "src/repo_locks.rs",
+        "tests/job_hub.rs",
+        "tests/job_rows.rs",
+        "tests/repo_locks.rs",
+    ] {
+        assert!(
+            users.iter().any(|user| user == expected),
+            "the scan does not read {expected}: {users:?}"
+        );
+    }
+}
+
+/// A test of the lock files or the hub that names a library of its own, as someone could write
+/// it by accident.
+const BYPASS_JOBS: &str = r#"
+mod common;
+use arbor_core::job_hub::JobHub;
+use arbor_core::repo_locks::acquire_repo_lock;
+fn by_accident(log: &LogWriter) {
+    let s = common::Scratch::new();
+    let _ok = common::library_in(&s, "fine");
+    let owner = std::path::Path::new("/Users/someone/Documents/Arbor");
+    let _ = acquire_repo_lock(owner, log, || true);
+}
+"#;
+
+#[test]
+fn the_scan_reads_a_source_that_names_the_jobs_module_and_refuses_a_library_of_its_own() {
+    for word in JOBS_WORDS {
+        let source = format!("fn f() {{ let _ = {word}; }}");
+        assert!(works_on_libraries(&source), "not read: {source}");
+    }
+    for not_read in [
+        "// JobHub and acquire_repo_lock\nlet s = \"job_hub repo_locks\";",
+        "let job_hubs = 1; let my_repo_lock_path = 2;",
+        "pub mod job_hub; pub mod repo_locks;",
+        "pub use job_hub::JobHub; pub use job_rows::JobRows;",
+    ] {
+        assert!(!works_on_libraries(not_read), "read: {not_read}");
+    }
+    assert!(works_on_libraries(BYPASS_JOBS));
+    let found = problems("tests/bypass.rs", BYPASS_JOBS);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("makes a path with Path::new")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("has the path \"/Users/someone")),
+        "{found:?}"
+    );
+    // The helper alone passes.
+    let helper = "let log = capture_log().0; let root = library_in(&scratch, \"a\"); \
+                  let _ = acquire_repo_lock(&root, &log, || true); let _ = JobHub::new;";
+    assert_eq!(problems("tests/a.rs", helper), Vec::<String>::new());
 }
 
 /// A test that never ran and only named a library of its own, as someone could write it by

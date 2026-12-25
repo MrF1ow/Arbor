@@ -13,6 +13,7 @@ pub mod scratch_home;
 pub mod second_process;
 pub mod source;
 pub mod standin;
+pub mod write_lock;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -214,6 +215,17 @@ pub fn run_in_child(test: &str, scratch: &Scratch, extra_env: &[(&str, &str)]) -
         cmd.env(k, v);
     }
     cmd.output().expect("the child process starts")
+}
+
+/// The command that runs the test named `test` of this binary in a child process of its own,
+/// started through the spawner, with the decoy folder as its `HOME` and `scratch.root` as its
+/// scratch root: for a test that runs a scenario in the child while the parent does something else.
+pub fn child_command(test: &str, scratch: &Scratch) -> arbor_core::process::Command {
+    arbor_core::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env("HOME", &scratch.decoy_home)
+        .env(CHILD_ROOT_ENV, &scratch.root)
+        .env_remove("RUNE_DIRS_ROOT")
 }
 
 pub fn read(path: &Path) -> String {
