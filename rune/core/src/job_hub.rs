@@ -146,7 +146,7 @@ fn shown_state(state: SyncState) -> ShownState {
 }
 
 /// Whether `root` has an open sync conflict session (`.arbor/sync-conflict.json`).
-fn conflict_session_exists(root: &str) -> bool {
+pub fn conflict_session_exists(root: &str) -> bool {
     Path::new(root)
         .join(".arbor")
         .join("sync-conflict.json")

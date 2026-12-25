@@ -67,3 +67,63 @@ pub fn validate_digest_path(digest: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
+
+/// A folder listing's test for a class folder: any name that isn't empty or internal.
+pub fn is_course_dir_name(name: &str) -> bool {
+    !name.is_empty() && !is_internal_folder_name(name)
+}
+
+/// The chat scope of the whole library: Ask across every class. It starts with a dot, so no class
+/// folder can take it (dot folders are internal and never listed as classes).
+pub const LIBRARY_CHAT_SCOPE: &str = ".library";
+
+/// A class a chat may belong to, or the scope of the whole library.
+pub fn validate_chat_course(course: &str) -> Result<(), ApiError> {
+    if course == LIBRARY_CHAT_SCOPE {
+        return Ok(());
+    }
+    validate_path_component(course, "course name")?;
+    if is_reserved_course_name(course) {
+        return Err(ApiError::invalid(format!(
+            "{course} is a reserved name and cannot be used as a class"
+        )));
+    }
+    Ok(())
+}
+
+/// A chat line is the user's or the assistant's; nothing else is saved in a thread.
+pub fn validate_chat_line_role(line: &serde_json::Value) -> Result<(), ApiError> {
+    let role = line
+        .get("role")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| ApiError::invalid("Chat line must have a role"))?;
+    if role == "user" || role == "assistant" {
+        Ok(())
+    } else {
+        Err(ApiError::invalid(format!("Invalid chat line role: {role}")))
+    }
+}
+
+pub fn validate_chat_mode(mode: &str) -> Result<(), ApiError> {
+    if mode == "ask" || mode == "explain" {
+        Ok(())
+    } else {
+        Err(ApiError::invalid(format!("Invalid chat mode: {mode}")))
+    }
+}
+
+/// Ticked lectures and "Ask about this" passages belong to one class: a library-wide question
+/// carrying either is refused, so it never turns into a class question by accident.
+pub fn validate_library_chat_scope(
+    course: &str,
+    digests: Option<&[String]>,
+    has_focus: bool,
+) -> Result<(), ApiError> {
+    if course == LIBRARY_CHAT_SCOPE && (digests.is_some_and(|forms| !forms.is_empty()) || has_focus)
+    {
+        return Err(ApiError::invalid(
+            "A library-wide question takes no lectures or passage; ask it in the class.",
+        ));
+    }
+    Ok(())
+}

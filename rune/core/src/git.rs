@@ -148,6 +148,13 @@ impl Git {
         git
     }
 
+    /// Sets `name` for every call, for a test that gives git its own configuration file.
+    pub fn with_env(mut self, name: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> Git {
+        self.env
+            .push((name.as_ref().to_os_string(), value.as_ref().to_os_string()));
+        self
+    }
+
     /// Runs this program in place of `git`: a stand-in in a test.
     pub fn with_program(mut self, program: impl AsRef<OsStr>) -> Git {
         self.program = program.as_ref().to_os_string();

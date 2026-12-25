@@ -8,6 +8,7 @@
 
 pub mod awkward;
 pub mod fds;
+pub mod files;
 pub mod real;
 pub mod scratch_home;
 pub mod second_process;

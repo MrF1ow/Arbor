@@ -157,11 +157,11 @@ const JOBS_WORDS: [&str; 15] = [
     "repo_lock_path",
 ];
 
-/// Whether `source` names the jobs module or one of its lock files. `lib.rs` only declares the
-/// module (`pub mod`) and re-exports its types (`pub use`): that is no use of it.
-fn uses_the_jobs_module(source: &str) -> bool {
+/// Whether `source` names one of `words`, other than to declare or re-export a module: `lib.rs`
+/// only declares the modules (`pub mod`) and re-exports their types (`pub use`), which is no use.
+fn names_any(source: &str, words: &[&str]) -> bool {
     let code = code_only(source);
-    JOBS_WORDS.iter().any(|word| {
+    words.iter().any(|word| {
         word_positions(&code, word).into_iter().any(|at| {
             let before = &code[..at];
             let statement =
@@ -169,6 +169,43 @@ fn uses_the_jobs_module(source: &str) -> bool {
             !before.trim_end().ends_with("mod") && !statement.starts_with("pub use")
         })
     })
+}
+
+/// Whether `source` names the jobs module or one of its lock files.
+fn uses_the_jobs_module(source: &str) -> bool {
+    names_any(source, &JOBS_WORDS)
+}
+
+/// Words that show a source uses the files a library keeps for its members: the chat threads, the
+/// reading state, the class settings, the usage log, the paths they are reached by, the atomic
+/// writes under them, and the command a lecture job runs in.
+const MEMBER_FILE_WORDS: [&str; 21] = [
+    "chat_threads",
+    "reading_state",
+    "course_meta",
+    "usage_log",
+    "library_paths",
+    "lecture_env",
+    "atomic_file",
+    "ChatThreads",
+    "ReadingState",
+    "UserArea",
+    "LectureEnv",
+    "LibraryCommand",
+    "read_course_meta",
+    "usage_summary_at",
+    "resolve_in_root",
+    "resolve_for_write",
+    "resolve_entry",
+    "git_user_dirname",
+    "migrate_derived_file",
+    "summarize_calls",
+    "withdraw_queued_command",
+];
+
+/// Whether `source` names a module of the member files.
+fn uses_the_member_files(source: &str) -> bool {
+    names_any(source, &MEMBER_FILE_WORDS)
 }
 
 /// What `source`, a file of this crate called `name`, does that a source that works on libraries
@@ -336,6 +373,7 @@ fn works_on_libraries(source: &str) -> bool {
         .any(|&at| !code[..at].trim_end().ends_with("mod"));
     names_the_database_module(&code)
         || uses_the_jobs_module(source)
+        || uses_the_member_files(source)
         || uses_second_process
         || LIBRARY_WORDS
             .iter()
@@ -1016,4 +1054,114 @@ fn the_scan_refuses_the_environment_a_way_up_and_a_temporary_folder_with_its_own
          let environment = 1; let _ = search_documents(&a, &log, \"q\", 20); }}"
     );
     assert_eq!(problems("tests/a.rs", &passed), Vec::<String>::new());
+}
+
+#[test]
+fn sources_that_use_the_member_files_make_their_libraries_with_the_helper() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files_under(&manifest.join("tests"), &mut files);
+    rust_files_under(&manifest.join("src"), &mut files);
+    let mut users = Vec::new();
+    let mut found = Vec::new();
+    for file in files {
+        let name = file.strip_prefix(manifest).unwrap().display().to_string();
+        let source = fs::read_to_string(&file).unwrap();
+        if !uses_the_member_files(&source) {
+            continue;
+        }
+        found.extend(problems(&name, &source));
+        users.push(name);
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    // The scan reads the sources that matter, so a source that stopped being read is noticed.
+    for expected in [
+        "src/chat_threads.rs",
+        "src/reading_state.rs",
+        "src/course_meta.rs",
+        "src/usage_log.rs",
+        "src/library_paths.rs",
+        "src/lecture_env.rs",
+        "tests/chat_threads.rs",
+        "tests/reading_state.rs",
+        "tests/course_meta.rs",
+        "tests/usage_log.rs",
+        "tests/library_paths.rs",
+        "tests/lecture_env.rs",
+        "tests/library_write_failures.rs",
+        "tests/tauri_files.rs",
+    ] {
+        assert!(
+            users.iter().any(|user| user == expected),
+            "the scan does not read {expected}: {users:?}"
+        );
+    }
+}
+
+/// A test of the chat threads that names a library of its own, as someone could write it by
+/// accident: the folder is not one `library_in` made.
+const BYPASS_MEMBER_FILES: &str = r#"
+mod common;
+use arbor_core::chat_threads::ChatThreads;
+fn by_accident(threads: &ChatThreads) {
+    let s = common::Scratch::new();
+    let _ok = common::library_in(&s, "fine");
+    let mine = std::env::temp_dir().join("my-library");
+    let _ = threads.list(&mine, "Biology");
+    let elsewhere = std::path::PathBuf::from("/Users/someone/Documents/Arbor");
+    let _ = threads.create(&elsewhere, "Biology", "ask");
+}
+"#;
+
+#[test]
+fn the_scan_reads_a_test_of_the_member_files_and_refuses_a_library_of_its_own() {
+    for word in MEMBER_FILE_WORDS {
+        let source = format!("fn f() {{ let _ = {word}; }}");
+        assert!(works_on_libraries(&source), "not read: {source}");
+    }
+    // The modules and what they are reached by, named here on their own, so that a word dropped
+    // from the list above is noticed.
+    for word in [
+        "chat_threads",
+        "reading_state",
+        "course_meta",
+        "usage_log",
+        "library_paths",
+        "lecture_env",
+        "atomic_file",
+        "ChatThreads",
+        "ReadingState",
+        "LectureEnv",
+        "LibraryCommand",
+        "UserArea",
+    ] {
+        let source = format!("fn f() {{ let _ = {word}; }}");
+        assert!(works_on_libraries(&source), "not read: {source}");
+    }
+    for not_read in [
+        "// ChatThreads and read_course_meta\nlet s = \"chat_threads reading_state\";",
+        "let my_chat_threads = 1; let usage_logs = 2;",
+        "pub mod chat_threads; pub mod reading_state; pub mod atomic_file;",
+        "pub use chat_threads::ChatThreads; pub use reading_state::ReadingState;",
+    ] {
+        assert!(!works_on_libraries(not_read), "read: {not_read}");
+    }
+    assert!(works_on_libraries(BYPASS_MEMBER_FILES));
+    let found = problems("tests/bypass_member_files.rs", BYPASS_MEMBER_FILES);
+    for expected in [
+        "names temp_dir",
+        "names env",
+        "makes a path with PathBuf::from",
+        "has the path \"/Users/someone",
+    ] {
+        assert!(
+            found.iter().any(|f| f.contains(expected)),
+            "{expected}: {found:?}"
+        );
+    }
+    // A test of the member files with its library from the helper passes.
+    let helper =
+        "let root = library_in(&scratch, \"a\"); let threads = ChatThreads { git, clock }; \
+                  let _ = threads.list(&root, \"Biology\");";
+    assert_eq!(problems("tests/a.rs", helper), Vec::<String>::new());
 }

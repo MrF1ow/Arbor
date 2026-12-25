@@ -15,9 +15,10 @@ use std::time::Duration;
 use rune_core::dirs::AppDirs;
 use serde_json::{Map, Value};
 
-use super::file::{self, OnDisk, Staged, Stamp};
+use super::file::{self, OnDisk, Stamp};
 use super::merge::Document;
 use super::{libraries, normalize_settings, read, Settings};
+use crate::atomic_file::Staged;
 use crate::error::ApiError;
 use crate::log::{Level, LogWriter};
 

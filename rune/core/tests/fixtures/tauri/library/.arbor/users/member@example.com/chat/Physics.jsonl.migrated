@@ -1,0 +1,8 @@
+{"content":"","role":"session","ts":"2026-10-17T10:00:00Z"}
+{"content":"orphan","role":"note","ts":"2026-10-17T10:00:01Z"}
+{"content":"","role":"session","ts":"2026-10-17T11:00:00Z"}
+{"content":"Quiz mode question","mode":"quiz","role":"user","ts":"2026-10-17T11:00:01Z"}
+{"content":"Quiz answer","mode":"quiz","role":"assistant","ts":"2026-10-17T11:00:02Z"}
+{"content":"","role":"session","ts":"2026-10-17T12:00:00Z"}
+{"content":"Normal explain question about covalent bonds and orbitals in detail please","mode":"explain","role":"user","ts":"2026-10-17T12:00:01Z"}
+{"content":"Normal answer","mode":"explain","role":"assistant","sources":[{"a":2,"b":1}],"ts":"2026-10-17T12:00:02Z"}

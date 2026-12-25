@@ -2,10 +2,13 @@
 //! them, and the log file. Core takes every folder from the [`CoreConfig`] it is started with and
 //! never looks for a home folder itself.
 
+pub mod atomic_file;
 pub mod auth_cache;
 pub mod backlog;
+pub mod chat_threads;
 pub mod clock;
 pub mod config;
+pub mod course_meta;
 pub mod db;
 pub mod error;
 pub mod events;
@@ -18,10 +21,14 @@ pub mod job_runner;
 pub mod job_scheduler;
 pub mod job_terminal;
 pub mod job_trigger;
+pub mod json_keys;
+pub mod lecture_env;
+pub mod library_paths;
 pub mod log;
 pub mod names;
 pub mod process;
 pub mod python;
+pub mod reading_state;
 pub mod redact;
 pub mod repo_locks;
 pub mod search;
@@ -29,6 +36,7 @@ pub mod secrets;
 pub mod settings;
 pub mod sync_result;
 pub mod usage_cache;
+pub mod usage_log;
 pub mod worker_env;
 
 pub use auth_cache::AuthCache;

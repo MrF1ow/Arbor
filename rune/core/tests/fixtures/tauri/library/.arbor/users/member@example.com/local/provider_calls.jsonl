@@ -1,0 +1,4 @@
+{"ts": "2026-12-25T13:16:49Z", "provider": "claude", "model": "claude-test", "input_tokens": 1200, "output_tokens": 340, "source": "job"}
+{"ts": "2026-12-25T13:16:49Z", "provider": "claude", "model": "claude-test", "input_tokens": 80, "output_tokens": 12, "source": "chat"}
+{"ts": "2026-12-25T13:16:49Z", "provider": "grok", "model": "claude-test", "input_tokens": 500, "output_tokens": null, "source": "job"}
+{"ts": "2026-12-25T13:16:49Z", "provider": "claude", "model": "claude-test", "input_tokens": null, "output_tokens": null, "source": "job"}
