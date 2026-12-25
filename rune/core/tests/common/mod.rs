@@ -7,8 +7,10 @@
 #![allow(dead_code)]
 
 pub mod awkward;
+pub mod fds;
 pub mod real;
 pub mod scratch_home;
+pub mod second_process;
 pub mod source;
 pub mod standin;
 
@@ -19,8 +21,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arbor_core::events::{CoreEvent, EventSink};
+use arbor_core::log::LogOutput;
 use arbor_core::{
-    CoreConfig, FixedClock, MainThread, MemorySecretStore, Notifier, PythonBridge, Timings,
+    CoreConfig, FixedClock, Level, LogWriter, MainThread, MemorySecretStore, Notifier,
+    PythonBridge, Timings,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use rune_core::dirs::AppDirs;
@@ -68,6 +72,74 @@ impl Scratch {
             .collect();
         assert!(found.is_empty(), "the decoy HOME was written to: {found:?}");
     }
+}
+
+/// A library folder of its own inside the scratch folder. Every test that touches library files
+/// makes its libraries here: the path is checked to be under the scratch folder and nowhere near
+/// the real home, so a mistake in a test can't reach a real library.
+pub fn library_in(scratch: &Scratch, name: &str) -> PathBuf {
+    let path = scratch.dir.path().join("libraries").join(name);
+    fs::create_dir_all(&path).unwrap();
+    assert_library_is_scratch(scratch, &path);
+    path
+}
+
+/// `path` with `suffix` written after its text (`"/"` for a trailing slash): another spelling of
+/// the same folder. Tests that work on libraries make no path of their own; this is how one
+/// gets a spelling that is not what `join` gives.
+pub fn spelled(path: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", path.display()))
+}
+
+/// Fails unless `path` lies inside `scratch`'s folder and outside the real home. Both sides are
+/// resolved, so a link or `..` can't hide a way out.
+pub fn assert_library_is_scratch(scratch: &Scratch, path: &Path) {
+    let inside = fs::canonicalize(scratch.dir.path()).unwrap();
+    let found = fs::canonicalize(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert!(
+        found.starts_with(&inside),
+        "a test library lies outside the scratch folder: {}",
+        found.display()
+    );
+    if let Some(real) = std::env::var_os(scratch_home::REAL_HOME_VAR) {
+        // Compared as written: the real home is never looked at on disk.
+        let real = PathBuf::from(real);
+        assert!(
+            !real.starts_with(&found),
+            "a test library is the real home or a folder above it: {}",
+            found.display()
+        );
+    }
+}
+
+/// A writer that keeps every line it is given.
+#[derive(Clone, Default)]
+pub struct LogLines(pub Arc<Mutex<Vec<String>>>);
+
+impl LogLines {
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl LogOutput for LogLines {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(line.to_string());
+        Ok(())
+    }
+}
+
+/// A log writer that keeps its lines in memory, and the lines.
+pub fn capture_log() -> (Arc<LogWriter>, LogLines) {
+    let lines = LogLines::default();
+    let log = LogWriter::with_output(
+        Ok(Box::new(lines.clone())),
+        "the test log",
+        Level::Debug,
+        fixed_clock(),
+        Box::new(|_| {}),
+    );
+    (log, lines)
 }
 
 /// A time the tests agree on.

@@ -20,6 +20,9 @@ use common::{awkward, child_root, fixed_clock, run_in_child, Scratch};
 use serde_json::{json, Value};
 
 const PROMPT: Duration = Duration::from_secs(20);
+/// How long the kernel may take to finish a child that was killed along with its worker. The
+/// worker itself is waited for by `shutdown`, so it is gone the moment `shutdown` returns.
+const CHILD_GONE: Duration = Duration::from_secs(5);
 const KEY: &str = "sk-test-arbor-not-a-real-key";
 
 fn args(parts: &[&str]) -> Vec<String> {
@@ -791,9 +794,13 @@ fn when_shutdown_returns_a_running_worker_and_its_children_are_gone() {
             })
         };
         started.wait(PROMPT);
-        let pids = ["pid", "child"].map(|name| pid_in(&scratch.root.join(name)).expect("a pid"));
+        let [worker, child] =
+            ["pid", "child"].map(|name| pid_in(&scratch.root.join(name)).expect("a pid"));
         bridge.shutdown();
-        let left = pids.map(|pid| !wait_until_dead(pid, Duration::ZERO));
+        let left = [
+            !wait_until_dead(worker, Duration::ZERO),
+            !wait_until_dead(child, CHILD_GONE),
+        ];
         assert_eq!(
             left,
             [false, false],

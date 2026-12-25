@@ -141,6 +141,22 @@ fn raw_string_opening(chars: &[char], at: usize) -> Option<(usize, usize)> {
     (chars.get(j) == Some(&'"')).then_some((j + 1 - at, hashes))
 }
 
+/// The text of each string literal of `source`, in order, as it stands in the source (escapes
+/// are not resolved). Literals inside comments are not included.
+pub fn string_literals(source: &str) -> Vec<String> {
+    let masked = code_only(source);
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(open) = masked[at..].find('"').map(|n| n + at) {
+        let Some(close) = masked[open + 1..].find('"').map(|n| n + open + 1) else {
+            break;
+        };
+        found.push(source[open + 1..close].to_string());
+        at = close + 1;
+    }
+    found
+}
+
 /// Where `word` stands in `code` as a whole word.
 pub fn word_positions(code: &str, word: &str) -> Vec<usize> {
     code.match_indices(word)
@@ -253,5 +269,11 @@ mod tests {
             assert_eq!(code_only(source).len(), source.len());
         }
         assert_eq!(code_only("a\n// b\nc").lines().count(), 3);
+    }
+
+    #[test]
+    fn string_literals_gives_the_texts_of_literals_and_not_of_comments() {
+        let source = "let a = \"x/y\"; // \"no\"\nlet b = r#\"p \"q\" r\"#; let c = '\"'; f(\"z\")";
+        assert_eq!(string_literals(source), ["x/y", "p \"q\" r", "z"]);
     }
 }

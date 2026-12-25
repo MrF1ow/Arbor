@@ -51,6 +51,8 @@ impl Home {
 
 pub struct Library {
     pub root: PathBuf,
+    /// Keeps a test from writing down a `Library` of its own at any path.
+    _made_here: (),
 }
 
 pub const COURSE: &str = "course";
@@ -58,8 +60,9 @@ pub const DIGEST: &str = "digests/x.md";
 
 impl Library {
     /// A git repository with one course: two flashcards from one lecture, whose source file is
-    /// in the library. Nothing is committed: the worker commits what it writes.
-    pub fn new(root: &Path) -> Library {
+    /// in the library. Nothing is committed: the worker commits what it writes. Private, so that
+    /// [`Home::library`] is the one way to make one and it always lies in the scratch folder.
+    fn new(root: &Path) -> Library {
         fs::create_dir_all(root).unwrap();
         let status = Command::new("git")
             .args(["init", "-q"])
@@ -97,6 +100,7 @@ impl Library {
         .unwrap();
         Library {
             root: root.to_path_buf(),
+            _made_here: (),
         }
     }
 

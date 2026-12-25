@@ -14,6 +14,9 @@ use common::standin::{pid_in, sh, until_written, Fifo};
 use common::Scratch;
 
 const PROMPT: Duration = Duration::from_secs(20);
+/// How long the kernel may take to finish a child that was killed along with its parent. The
+/// parent itself is waited for by `shutdown`, so it is gone the moment `shutdown` returns.
+const CHILD_GONE: Duration = Duration::from_secs(5);
 const NEEDED: &str = "The Python worker is needed until the port finishes: ";
 
 struct World {
@@ -896,42 +899,51 @@ fn after_a_cancelled_caller_and_a_failed_sync_the_next_call_tries_again_and_gets
     assert_eq!(syncs(&world), 2, "{:?}", world.calls());
 }
 
+/// How often the scenario of the next test runs in it. A `shutdown` that does not wait for uv
+/// returns before the thread that kills uv has done it in about half the runs, so one round shows
+/// it only sometimes.
+const SHUTDOWN_ROUNDS: usize = 8;
+
 #[test]
 fn shutdown_returns_only_after_a_sync_nobody_waits_for_has_ended_and_its_children_are_gone() {
-    let held = Scratch::new();
-    let started = Fifo::new(held.dir.path(), "sync-started");
-    // A sync that starts a child of its own and waits for it; the `zz)` line only swallows the
-    // rest of `UV`'s own `sync` branch.
-    let uv = UV.replace(
-        "  sync)\n",
-        &format!(
-            "  sync)\n    sleep 60 &\n    echo $! > \"$home/sync-child\"\n    echo $$ > \"$home/sync-pid\"\n    echo x > '{}'\n    wait\n    exit 0 ;;\n  zz)\n",
-            started.path().display()
-        ),
-    );
-    let world = World::new(&uv);
-    let bridge = world.bridge();
-    let token = arbor_core::process::CancelToken::new();
-    let call = stream_in_thread(&bridge, &token);
-    started.wait(PROMPT);
-    // The only caller leaves; the sync has nobody left.
-    token.cancel();
-    let (result, _) = call.recv_timeout(PROMPT).expect("the call came back");
-    assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
-    let sync = common::standin::pid_in(&world.home.join("sync-pid")).expect("sync pid");
-    let child = common::standin::pid_in(&world.home.join("sync-child")).expect("child pid");
-    assert!(common::standin::pid_exists(sync) && common::standin::pid_exists(child));
-    bridge.shutdown();
-    // Not a moment later: when `shutdown` returns they are gone.
-    assert!(
-        common::standin::wait_until_dead(sync, Duration::ZERO),
-        "uv is still there"
-    );
-    assert!(
-        common::standin::wait_until_dead(child, Duration::ZERO),
-        "its child is still there"
-    );
-    assert!(!bridge.is_synced());
+    for round in 0..SHUTDOWN_ROUNDS {
+        let held = Scratch::new();
+        let started = Fifo::new(held.dir.path(), "sync-started");
+        // A sync that starts a child of its own and waits for it; the `zz)` line only swallows
+        // the rest of `UV`'s own `sync` branch.
+        let uv = UV.replace(
+            "  sync)\n",
+            &format!(
+                "  sync)\n    sleep 60 &\n    echo $! > \"$home/sync-child\"\n    echo $$ > \"$home/sync-pid\"\n    echo x > '{}'\n    wait\n    exit 0 ;;\n  zz)\n",
+                started.path().display()
+            ),
+        );
+        let world = World::new(&uv);
+        let bridge = world.bridge();
+        let token = arbor_core::process::CancelToken::new();
+        let call = stream_in_thread(&bridge, &token);
+        started.wait(PROMPT);
+        // The only caller leaves; the sync has nobody left.
+        token.cancel();
+        let (result, _) = call.recv_timeout(PROMPT).expect("the call came back");
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Cancelled);
+        let sync = common::standin::pid_in(&world.home.join("sync-pid")).expect("sync pid");
+        let child = common::standin::pid_in(&world.home.join("sync-child")).expect("child pid");
+        assert!(common::standin::pid_exists(sync) && common::standin::pid_exists(child));
+        bridge.shutdown();
+        // Not a moment later: when `shutdown` returns uv has been killed and waited for, so even
+        // a process that is dead and not yet collected (which `pid_exists` finds) is not there.
+        // Its child, killed in the same signal, is gone as soon as the kernel has finished it.
+        assert!(
+            !common::standin::pid_exists(sync),
+            "round {round}: uv is still there"
+        );
+        assert!(
+            common::standin::wait_until_dead(child, CHILD_GONE),
+            "round {round}: its child is still there"
+        );
+        assert!(!bridge.is_synced());
+    }
 }
 
 #[test]
