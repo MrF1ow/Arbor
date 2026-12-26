@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::error::ApiError;
@@ -105,6 +106,7 @@ fn sign_in_error(error: SecretError) -> ApiError {
 #[derive(Default)]
 pub struct MemorySecretStore {
     inner: Mutex<MemoryState>,
+    reads: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -120,6 +122,11 @@ impl MemorySecretStore {
 
     pub fn deny(&self, denied: bool) {
         self.state().denied = denied;
+    }
+
+    /// How many times a key was asked for, whether the store answered or refused.
+    pub fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, MemoryState> {
@@ -147,6 +154,7 @@ impl SecretStore for MemorySecretStore {
     }
 
     fn get(&self, account: &str) -> Result<Option<String>, SecretError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.open(account)?.secrets.get(account).cloned())
     }
 

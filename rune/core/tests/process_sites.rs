@@ -334,6 +334,34 @@ fn the_one_call_that_starts_a_child_is_in_the_spawner_beside_the_closure_that_ma
     );
 }
 
+/// The step that makes a `fork` safe on macOS (the crate's `fork_ready` module) is taken in the
+/// function that starts a child, before the call that starts it, and what it does is to finish the
+/// notification library's set-up: a start without it, or a step with no work, is a child that can
+/// be lost inside `fork`. With the one call that starts a child (the test above) this is every
+/// child's start.
+#[test]
+fn the_one_call_that_starts_a_child_comes_after_the_step_that_makes_a_fork_safe() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let code = code_before_tests(&fs::read_to_string(dir.join("process/mod.rs")).unwrap());
+    let call = code.find(".spawn(").unwrap();
+    let function = code[..call]
+        .rfind("fn ")
+        .expect("the call is in a function");
+    assert!(
+        code[function..call].contains("fork_ready::before_fork()"),
+        "the function that starts a child takes the step before the call that starts it"
+    );
+
+    let ready = code_before_tests(&fs::read_to_string(dir.join("fork_ready.rs")).unwrap());
+    let start = ready.find("fn before_fork()").expect("the step is there");
+    let body = &ready[start..];
+    let body = &body[..body.find("\n}").expect("the step's function ends")];
+    assert!(
+        body.contains(".wait(") && body.contains("notify_is_valid_token(-1)"),
+        "the step waits for the call that finishes the set-up: {body}"
+    );
+}
+
 #[test]
 fn the_start_check_flags_each_other_way_to_start_a_process_and_passes_the_spawners_use() {
     let bad = [

@@ -9,7 +9,8 @@
 //!   point panics in a test build.
 //!
 //! What this file adds beyond those: no way to the real folders in a test
-//! file, the bridge built only through `PythonBridge::for_test`, a test that builds the Keychain
+//! file, the bridge built only through `PythonBridge::for_test`, a test that starts a `Core` doing
+//! it on scratch folders with that bridge and the keys in memory, a test that builds the Keychain
 //! store ignored, the one variable that carries the real home named only where it is read, and
 //! one real `list_providers` call that is shown to reach only the stand-in CLIs.
 //!
@@ -27,7 +28,9 @@ use std::time::Duration;
 use arbor_core::python::{Links, PythonBridge};
 use arbor_core::{Level, LogWriter, MemorySecretStore, Settings};
 use common::real::Home;
-use common::source::{code_only, identifier, statement_before, word_positions, workspace_sources};
+use common::source::{
+    code_only, identifier, names_a_core_start, statement_before, word_positions, workspace_sources,
+};
 use serde_json::Value;
 
 // --- what a file may name -----------------------------------------------------------------------
@@ -683,4 +686,182 @@ fn a_real_list_providers_call_reaches_only_the_stand_in_clis_and_the_servers_of_
         "no key anywhere in the answer"
     );
     bridge.shutdown();
+}
+
+// --- a Core is started only on scratch folders, with a test bridge and keys in memory ----------------
+
+/// Why a source that starts a `Core` (see [`names_a_core_start`]) could reach the owner's files,
+/// programs or Keychain: its bridge is not one from `PythonBridge::for_test`, its folders are not
+/// the scratch folder's (it names `AppDirs`, or neither takes `scratch.dirs()` nor `test_config`),
+/// or its keys are not in memory (no `MemorySecretStore`, or the Keychain store or a store of its
+/// own).
+fn core_start_problems(source: &str) -> Vec<String> {
+    let code = code_only(source);
+    let squeezed: String = code.split_whitespace().collect();
+    if !names_a_core_start(&code) {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    if !squeezed.contains("PythonBridge::for_test") {
+        problems.push("its bridge is not made with PythonBridge::for_test".to_string());
+    }
+    if !word_positions(&code, "AppDirs").is_empty() {
+        problems.push("it names AppDirs: the folders come from the scratch folder".to_string());
+    }
+    if !squeezed.contains("scratch.dirs()") && !squeezed.contains("test_config(") {
+        problems.push("its folders are not the scratch folder's".to_string());
+    }
+    if word_positions(&code, "MemorySecretStore").is_empty() {
+        problems.push("its keys are not in a MemorySecretStore".to_string());
+    }
+    if !word_positions(&code, "KeychainStore").is_empty() {
+        problems.push("it names KeychainStore".to_string());
+    }
+    if squeezed.contains("SecretStorefor") {
+        problems.push("it makes a secret store of its own".to_string());
+    }
+    problems
+}
+
+#[test]
+fn every_test_that_starts_a_core_uses_scratch_folders_a_test_bridge_and_memory_keys() {
+    let mut starts = Vec::new();
+    let mut found = Vec::new();
+    for (path, source) in workspace_sources() {
+        if !path.contains("/tests/") {
+            continue;
+        }
+        let problems = core_start_problems(&source);
+        if names_a_core_start(&code_only(&source)) {
+            starts.push(path.clone());
+        }
+        for problem in problems {
+            found.push(format!("{path}: {problem}"));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+    // The scan reads the file that starts the Cores of the tests, so one that stopped being read is
+    // noticed.
+    assert!(
+        starts
+            .iter()
+            .any(|path| path == "core/tests/core_support/mod.rs"),
+        "the scan does not read the file that starts Core: {starts:?}"
+    );
+}
+
+#[test]
+fn the_core_start_check_flags_each_part_left_to_the_real_thing_and_passes_the_right_way() {
+    let right = "let mut config = test_config(&scratch, sink);\n\
+                 config.python = PythonBridge::for_test(&scratch.decoy_home);\n\
+                 config.secrets = Arc::new(MemorySecretStore::new());\n\
+                 let core = Core::start(config);";
+    assert_eq!(core_start_problems(right), Vec::<String>::new());
+    // The start that takes a watcher of its own is held to the same rules.
+    let right_with_a_watch = right.replace(
+        "Core::start(config)",
+        "Core::start_with_watch(config, setup, limit)",
+    );
+    assert_eq!(
+        core_start_problems(&right_with_a_watch),
+        Vec::<String>::new()
+    );
+    assert!(
+        !core_start_problems(
+            "let c = test_config(&s, k);\nlet m = MemorySecretStore::new();\nlet core = Core::start_with_watch(c, setup, limit);"
+        )
+        .is_empty(),
+        "a start with a watcher and no test bridge passed"
+    );
+    // A source that starts no Core has nothing to be refused.
+    assert_eq!(
+        core_start_problems("let b = PythonBridge::new();"),
+        Vec::<String>::new()
+    );
+
+    let wrong: [(&str, &str); 6] = [
+        (
+            "its bridge is not made with PythonBridge::for_test",
+            "let c = test_config(&s, k);\nlet m = MemorySecretStore::new();\nlet core = Core::start(c);",
+        ),
+        (
+            "it names AppDirs",
+            "let d = AppDirs::rooted(&root, ID);\nlet c = CoreConfig { dirs: d, python: PythonBridge::for_test(&h), secrets: Arc::new(MemorySecretStore::new()), scratch.dirs() };\nCore::start(c);",
+        ),
+        (
+            "its folders are not the scratch folder's",
+            "let c = CoreConfig { dirs: dirs_of_mine(), python: PythonBridge::for_test(&h), secrets: Arc::new(MemorySecretStore::new()) };\nCore::start(c);",
+        ),
+        (
+            "its keys are not in a MemorySecretStore",
+            "let c = test_config(&s, k);\nlet b = PythonBridge::for_test(&h);\nCore::start(c);",
+        ),
+        (
+            "it names KeychainStore",
+            "let c = test_config(&s, k);\nlet b = PythonBridge::for_test(&h);\nlet m = MemorySecretStore::new();\nlet k = KeychainStore;\nCore::start(c);",
+        ),
+        (
+            "it makes a secret store of its own",
+            "impl SecretStore for Mine {}\nlet c = test_config(&s, k);\nlet b = PythonBridge::for_test(&h);\nlet m = MemorySecretStore::new();\nCore::start(c);",
+        ),
+    ];
+    for (reason, sample) in wrong {
+        let problems = core_start_problems(sample);
+        assert!(
+            problems.iter().any(|p| p.contains(reason)),
+            "missed {reason:?}: {problems:?}"
+        );
+    }
+    // A mention in a comment or a string is no start, and no fault.
+    assert_eq!(
+        core_start_problems("// Core::start(config)\nlet s = \"Core::start(c) KeychainStore\";"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn the_core_start_check_sees_the_function_named_without_being_called_and_core_under_another_name() {
+    // Each of these starts a Core, or can: the function used as a value, or reached through a name
+    // of the type that the check does not know. Each is held to the rules, and so is refused here
+    // for want of a test bridge and keys in memory.
+    let starts = [
+        "let core = Some(config).map(Core::start);",
+        "let make = Core::start;",
+        "let make = Core::start_with_watch;",
+        "let make = <Core>::start;",
+        "let core = <arbor_core::Core>::start(config);",
+        "let core = arbor_core :: Core :: start (config);",
+        "let core = arbor_core::Core\n    ::start(config);",
+        "use arbor_core::Core as C;\nlet core = C::start(config);",
+        "use arbor_core::{Core as C, Settings};\nlet core = C::start(config);",
+        "use arbor_core::Core as _;\nlet core = other(config);",
+        "type C = Core;\nlet core = C::start(config);",
+        "type C = arbor_core::Core;",
+    ];
+    for sample in starts {
+        assert!(
+            names_a_core_start(&code_only(sample)),
+            "not seen as a start: {sample}"
+        );
+        assert!(
+            !core_start_problems(sample).is_empty(),
+            "a start of Core on the real things passed: {sample}"
+        );
+    }
+    // What is no start: other types, other functions, and mentions in comments and strings.
+    for not_a_start in [
+        "// let make = Core::start;",
+        "let s = \"use arbor_core::Core as C;\";",
+        "let c = MyCore::start(x);",
+        "let c = Core::shutdown(&core);",
+        "let c = core.start();",
+        "fn start(config: CoreConfig) -> Result<Arc<Core>, ApiError> { todo!() }",
+        "use arbor_core::{Core, Settings};",
+        "let n = Core::new();",
+    ] {
+        assert!(
+            !names_a_core_start(&code_only(not_a_start)),
+            "seen as a start: {not_a_start}"
+        );
+    }
 }

@@ -35,7 +35,7 @@ fn lib() -> Lib {
 
 fn chats(lib: &Lib) -> ChatThreads<'_> {
     ChatThreads {
-        git: &lib.git,
+        names: &lib.git,
         clock: &lib.clock,
     }
 }
@@ -197,7 +197,7 @@ fn replay_legacy_chats(lib: &Lib) {
 
 fn replay_reading_state(lib: &Lib) {
     let state = ReadingState {
-        git: &lib.git,
+        names: &lib.git,
         clock: &lib.clock,
     };
     let root = &lib.root;

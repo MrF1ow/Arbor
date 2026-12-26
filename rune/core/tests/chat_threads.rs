@@ -25,7 +25,7 @@ fn lib() -> Lib {
 
 fn chats(lib: &Lib) -> ChatThreads<'_> {
     ChatThreads {
-        git: &lib.git,
+        names: &lib.git,
         clock: &lib.clock,
     }
 }

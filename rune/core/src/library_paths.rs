@@ -174,7 +174,21 @@ pub fn git_user_dirname(git: &Git, root: &Path) -> Result<String, ApiError> {
     })
 }
 
-/// A library and this user's folder in it, asked of git once.
+/// Where the name of this user's folder in a library comes from. [`Git`] asks git every time;
+/// Core's own ([`Core::user_names`](crate::Core::user_names)) remembers the answer for each
+/// library until a save.
+pub trait UserNames {
+    /// The name of this user's folder in the library at `root`, as [`git_user_dirname`] gives it.
+    fn dirname(&self, root: &Path) -> Result<String, ApiError>;
+}
+
+impl UserNames for Git {
+    fn dirname(&self, root: &Path) -> Result<String, ApiError> {
+        git_user_dirname(self, root)
+    }
+}
+
+/// A library and this user's folder in it, asked of `names` once.
 #[derive(Debug, Clone)]
 pub struct UserArea {
     root: PathBuf,
@@ -182,10 +196,10 @@ pub struct UserArea {
 }
 
 impl UserArea {
-    pub fn open(git: &Git, root: &Path) -> Result<UserArea, ApiError> {
+    pub fn open(names: &dyn UserNames, root: &Path) -> Result<UserArea, ApiError> {
         Ok(UserArea {
             root: root.to_path_buf(),
-            dirname: git_user_dirname(git, root)?,
+            dirname: names.dirname(root)?,
         })
     }
 

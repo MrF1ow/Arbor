@@ -21,7 +21,7 @@ fn lib() -> Lib {
 
 fn state(lib: &Lib) -> ReadingState<'_> {
     ReadingState {
-        git: &lib.git,
+        names: &lib.git,
         clock: &lib.clock,
     }
 }

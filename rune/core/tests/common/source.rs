@@ -169,6 +169,30 @@ pub fn word_positions(code: &str, word: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Whether `code` (as [`code_only`] gives it) starts a `Core`, or has the means to: it names the
+/// function `Core::start` or `Core::start_with_watch` (called or not: `.map(Core::start)`,
+/// `let make = Core::start;`, `<Core>::start`), or it gives `Core` another name (`use … Core as C`,
+/// `type C = Core;`), after which `C::start(…)` no longer says what it starts. Where `Core` is
+/// named as a type only, or `shutdown` is called, nothing is started.
+pub fn names_a_core_start(code: &str) -> bool {
+    let compact: String = code.split_whitespace().collect();
+    let by_path = ["Core::start", "Core>::start"].iter().any(|form| {
+        compact
+            .match_indices(form)
+            .any(|(at, _)| !compact[..at].chars().next_back().is_some_and(is_ident))
+    });
+    by_path
+        || word_positions(code, "Core").into_iter().any(|at| {
+            let after = code[at + "Core".len()..].trim_start();
+            let renamed = after
+                .strip_prefix("as")
+                .is_some_and(|rest| !rest.starts_with(is_ident));
+            let aliased = after.starts_with(';')
+                && identifier(statement_before(code, at).trim_start()) == "type";
+            renamed || aliased
+        })
+}
+
 /// The identifier that starts `text`, if one does.
 pub fn identifier(text: &str) -> &str {
     let end = text.find(|c: char| !is_ident(c)).unwrap_or(text.len());

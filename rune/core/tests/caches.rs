@@ -4,6 +4,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
+use arbor_core::auth_cache::Finish;
 use arbor_core::{AuthCache, UsageCache};
 use serde_json::{json, Value};
 
@@ -47,6 +48,122 @@ fn invalidate_drops_matching_provider() {
     cache.key_changed("grok");
     assert_eq!(cache.get("codex", t0, false), Some(signed_in()));
     assert_eq!(cache.get("grok", t0, false), None);
+}
+
+#[test]
+fn finish_says_what_became_of_the_answer() {
+    let t0 = Instant::now();
+    let cache = AuthCache::new();
+    // Kept: nothing came in between.
+    assert_eq!(cache.check("claude").finish(t0, signed_in()), Finish::Kept);
+    // Unusable: it does not say whether the provider is signed in.
+    assert_eq!(
+        cache.check("claude").finish(t0, json!({ "error": "boom" })),
+        Finish::Unusable
+    );
+    // Newer: a check that started later has answered first.
+    let early = cache.check("codex");
+    let late = cache.check("codex");
+    assert_eq!(late.finish(t0, signed_in()), Finish::Kept);
+    assert_eq!(early.finish(t0, signed_in()), Finish::Newer);
+    // Dropped: the key changed, or the worker said it is not signed in, while the check ran.
+    let overtaken = cache.check("grok");
+    cache.key_changed("grok");
+    assert_eq!(overtaken.finish(t0, signed_in()), Finish::Dropped);
+    let refused = cache.check("grok");
+    cache.invalidate("grok");
+    assert_eq!(refused.finish(t0, signed_in()), Finish::Dropped);
+    let switched = cache.check("claude");
+    cache.provider_changed("claude", "codex");
+    assert_eq!(switched.finish(t0, signed_in()), Finish::Dropped);
+    // Dropped too when the answer says nothing: an answer of what was replaced is not news.
+    let silent = cache.check("grok");
+    cache.key_changed("grok");
+    assert_eq!(
+        silent.finish(t0, json!({ "error": "boom" })),
+        Finish::Dropped
+    );
+    // Nothing of the dropped answers was kept, and a check that starts after the change is kept.
+    assert_eq!(cache.get("grok", t0, false), None);
+    assert_eq!(cache.check("grok").finish(t0, signed_in()), Finish::Kept);
+}
+
+#[test]
+fn a_check_says_when_it_ends_that_it_was_overtaken_however_it_ends() {
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let t0 = Instant::now();
+    let cache = AuthCache::new();
+    let told = Cell::new(0);
+    let check = |provider: &str| {
+        let told = &told;
+        cache
+            .check(provider)
+            .when_overtaken(move || told.set(told.get() + 1))
+    };
+    let answers = [signed_in(), json!({ "error": "boom" })];
+
+    // Nothing came in between: no look is asked for, with an answer or without one (a check that
+    // fails by itself is not looked at again at once).
+    for answer in &answers {
+        check("claude").finish(t0, answer.clone());
+    }
+    drop(check("claude"));
+    assert_eq!(
+        told.get(),
+        0,
+        "a check that nothing overtook asked for a look"
+    );
+
+    // A change before the check began is not what the check missed.
+    cache.key_changed("claude");
+    check("claude").finish(t0, signed_in());
+    assert_eq!(told.get(), 0);
+
+    // A change while it ran: asked for when it ends, whichever way it ends.
+    let mut expected = 0;
+    for answer in &answers {
+        let running = check("claude");
+        cache.key_changed("claude");
+        assert_eq!(running.finish(t0, answer.clone()), Finish::Dropped);
+        expected += 1;
+        assert_eq!(told.get(), expected, "ended with {answer}");
+    }
+    let running = check("claude");
+    cache.provider_changed("claude", "codex");
+    drop(running);
+    expected += 1;
+    assert_eq!(told.get(), expected, "ended with no answer");
+    let running = check("claude");
+    cache.invalidate("claude");
+    drop(running);
+    expected += 1;
+    assert_eq!(told.get(), expected, "ended after the answer was dropped");
+    let running = check("claude");
+    cache.key_changed("claude");
+    let ended = catch_unwind(AssertUnwindSafe(move || {
+        let _running = running;
+        panic!("the worker died");
+    }));
+    assert!(ended.is_err());
+    expected += 1;
+    assert_eq!(told.get(), expected, "ended in a panic");
+}
+
+#[test]
+fn what_runs_when_a_check_ends_overtaken_may_ask_the_cache() {
+    let t0 = Instant::now();
+    let cache = AuthCache::new();
+    let asked = std::cell::Cell::new(false);
+    let running = cache.check("claude").when_overtaken(|| {
+        // The cache's own lock is not held: this would wait for ever on it otherwise.
+        cache.check("codex").finish(t0, signed_in());
+        asked.set(true);
+    });
+    cache.key_changed("claude");
+    drop(running);
+    assert!(asked.get());
 }
 
 #[test]

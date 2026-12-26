@@ -749,7 +749,17 @@ impl JobHub {
 
     /// The cap changed (Settings): raising it may start jobs.
     pub fn set_cap(&self, cap: usize) -> Next {
+        self.set_cap_to(|| Some(cap))
+    }
+
+    /// As [`JobHub::set_cap`], with the cap asked for once the hub is held, so that a caller that
+    /// waited for the hub sets what is true when it gets it, and not what was true when it began
+    /// to wait. `None` leaves everything as it is. `cap` must not call the hub.
+    pub fn set_cap_to(&self, cap: impl FnOnce() -> Option<usize>) -> Next {
         let mut inner = self.lock();
+        let Some(cap) = cap() else {
+            return Next::default();
+        };
         Self::hold_open_conflicts(&mut inner, None, None);
         let mut next = Next {
             launch: inner.sched.set_cap(cap),

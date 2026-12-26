@@ -28,8 +28,7 @@ use serde_json::{json, Map, Value};
 use crate::atomic_file;
 use crate::clock::Clock;
 use crate::error::ApiError;
-use crate::git::Git;
-use crate::library_paths::{resolve_entry, resolve_for_write, UserArea};
+use crate::library_paths::{resolve_entry, resolve_for_write, UserArea, UserNames};
 use crate::names::validate_digest_path;
 
 static READING_STATE_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -84,10 +83,10 @@ fn load_state_file(path: &Path) -> ReadingStateFile {
     }
 }
 
-/// How the reading state of one library is read and written, through `git` (whose `user.email`
-/// names the user's folder) and `clock`.
+/// How the reading state of one library is read and written, through `names` (which says what the
+/// user's folder is called: git's `user.email`) and `clock`.
 pub struct ReadingState<'a> {
-    pub git: &'a Git,
+    pub names: &'a dyn UserNames,
     pub clock: &'a dyn Clock,
 }
 
@@ -95,7 +94,7 @@ impl ReadingState<'_> {
     /// Where the state is read from, and the entry a write replaces: the same file, unless that
     /// is a link, which is replaced itself and never written through.
     fn paths(&self, root: &Path) -> Result<(PathBuf, PathBuf), ApiError> {
-        let area = UserArea::open(self.git, root)?;
+        let area = UserArea::open(self.names, root)?;
         let relative = area.relative("local").join("reading.json");
         Ok((
             resolve_for_write(root, &relative)?,

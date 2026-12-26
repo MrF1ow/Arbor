@@ -4,6 +4,7 @@
 
 pub mod atomic_file;
 pub mod auth_cache;
+pub mod backend;
 pub mod backlog;
 pub mod chat_threads;
 pub mod clock;
@@ -12,6 +13,7 @@ pub mod course_meta;
 pub mod db;
 pub mod error;
 pub mod events;
+mod fork_ready;
 pub mod git;
 pub mod job_args;
 pub mod job_hub;
@@ -40,6 +42,7 @@ pub mod usage_log;
 pub mod worker_env;
 
 pub use auth_cache::AuthCache;
+pub use backend::{Core, CoreUserNames, SignInCheck, WatchFeed, WatchSetup};
 pub use backlog::EventBacklog;
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use config::{CoreConfig, MainThread, Notifier, PythonBridge, Timings};

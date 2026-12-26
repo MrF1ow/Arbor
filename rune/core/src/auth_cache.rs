@@ -45,11 +45,26 @@ struct Answer {
     value: Value,
 }
 
+impl State {
+    /// Whether the check numbered `number` of `provider` is overtaken: the answer of the provider
+    /// was dropped after the check started, because its key or the settings' provider changed, or
+    /// its worker said it is not signed in. What the check finds is of what was replaced. This is
+    /// the one place that says it, for the answer that is turned away and for the look that is
+    /// asked for.
+    fn overtaken(&self, provider: &str, number: u64) -> bool {
+        self.providers
+            .get(provider)
+            .is_some_and(|p| number <= p.stale_up_to)
+    }
+}
+
 /// One running sign-in check. Dropping it ends the check, with or without an answer.
 pub struct Check<'a> {
     cache: &'a AuthCache,
     provider: String,
     number: u64,
+    /// Run when the check ends overtaken.
+    overtaken: Option<Box<dyn FnOnce() + 'a>>,
 }
 
 impl AuthCache {
@@ -100,6 +115,7 @@ impl AuthCache {
             cache,
             provider: provider.to_string(),
             number,
+            overtaken: None,
         }
     }
 
@@ -157,25 +173,54 @@ impl AuthCache {
     }
 }
 
-impl Check<'_> {
-    /// Keeps the answer, if it says whether the provider is signed in.
-    pub fn finish(self, now: Instant, value: Value) {
-        if value.get("authenticated").is_none() {
-            return;
-        }
+/// What became of the answer of a check that ended ([`Check::finish`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
+    /// The answer is kept as the provider's.
+    Kept,
+    /// The answer does not say whether the provider is signed in, so nothing is kept. Nothing is
+    /// known about it either, so it is no older than anything.
+    Unusable,
+    /// A check that started later has answered already, and its answer is kept: this one is older.
+    Newer,
+    /// What the check saw is no longer how things are: the provider or its key changed, or its
+    /// worker said it is not signed in, after the check started. The answer is not kept, and a
+    /// caller that tells anybody of answers should not tell of this one.
+    Dropped,
+}
+
+impl<'a> Check<'a> {
+    /// Has `then` run when the check ends overtaken (see [`Check::finish`]): with an answer, with
+    /// an answer that says nothing, with no answer (an error) or in a panic, since it runs when the
+    /// check is dropped. Nothing is run for a check that nothing overtook, so a check that fails
+    /// on its own is not looked at again by it.
+    pub fn when_overtaken(mut self, then: impl FnOnce() + 'a) -> Check<'a> {
+        self.overtaken = Some(Box::new(then));
+        self
+    }
+
+    /// Keeps the answer, if it says whether the provider is signed in and is not out of date, and
+    /// says which it was. The check has ended when this returns.
+    pub fn finish(self, now: Instant, value: Value) -> Finish {
         let mut state = self.cache.state();
+        if state.overtaken(&self.provider, self.number) {
+            return Finish::Dropped;
+        }
+        if value.get("authenticated").is_none() {
+            return Finish::Unusable;
+        }
         let Some(p) = state.providers.get_mut(&self.provider) else {
-            return;
+            return Finish::Dropped;
         };
-        let newer_answer = p.answer.as_ref().is_some_and(|a| a.check > self.number);
-        if self.number <= p.stale_up_to || newer_answer {
-            return;
+        if p.answer.as_ref().is_some_and(|a| a.check > self.number) {
+            return Finish::Newer;
         }
         p.answer = Some(Answer {
             check: self.number,
             at: now,
             value,
         });
+        Finish::Kept
     }
 
     /// The check found that the Keychain read of this provider's key was refused.
@@ -191,8 +236,16 @@ impl Check<'_> {
 
 impl Drop for Check<'_> {
     fn drop(&mut self) {
-        if let Some(p) = self.cache.state().providers.get_mut(&self.provider) {
-            p.running -= 1;
+        let overtaken = {
+            let mut state = self.cache.state();
+            if let Some(p) = state.providers.get_mut(&self.provider) {
+                p.running -= 1;
+            }
+            state.overtaken(&self.provider, self.number)
+        };
+        // With the cache's lock let go: what runs may ask the cache.
+        if let Some(then) = self.overtaken.take().filter(|_| overtaken) {
+            then();
         }
     }
 }

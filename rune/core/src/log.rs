@@ -48,6 +48,11 @@ impl Level {
         }
     }
 
+    /// [`Level::from_setting`] of the `ARBOR_LOG` variable.
+    pub fn from_environment() -> Level {
+        Level::from_setting(std::env::var("ARBOR_LOG").ok().as_deref())
+    }
+
     fn label(self) -> &'static str {
         match self {
             Level::Debug => "DEBUG",

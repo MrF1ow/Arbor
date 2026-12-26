@@ -29,14 +29,14 @@ fn lib() -> Lib {
 
 fn chats(lib: &Lib) -> ChatThreads<'_> {
     ChatThreads {
-        git: &lib.git,
+        names: &lib.git,
         clock: &lib.clock,
     }
 }
 
 fn reading(lib: &Lib) -> ReadingState<'_> {
     ReadingState {
-        git: &lib.git,
+        names: &lib.git,
         clock: &lib.clock,
     }
 }
@@ -333,7 +333,7 @@ fn a_panic_while_a_lock_is_held_does_not_lock_the_files_out() {
         then: StepClock::new(),
     };
     let threads = ChatThreads {
-        git: &lib.git,
+        names: &lib.git,
         clock: &clock,
     };
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -355,7 +355,7 @@ fn a_panic_while_a_lock_is_held_does_not_lock_the_files_out() {
         then: StepClock::new(),
     };
     let state = ReadingState {
-        git: &lib.git,
+        names: &lib.git,
         clock: &clock,
     };
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

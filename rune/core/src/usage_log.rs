@@ -21,8 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ApiError;
-use crate::git::Git;
-use crate::library_paths::{resolve_for_write, UserArea};
+use crate::library_paths::{resolve_for_write, UserArea, UserNames};
 
 /// The days a summary covers when none is asked for.
 pub const DEFAULT_DAYS: u32 = 7;
@@ -87,7 +86,7 @@ pub fn summarize_calls(log: &str, now: DateTime<Utc>, days: u32) -> Vec<Provider
 
 /// The calls of the last `days` days up to `now`, per provider.
 pub fn usage_summary_at(
-    git: &Git,
+    names: &dyn UserNames,
     root: &Path,
     days: u32,
     now: DateTime<Utc>,
@@ -96,7 +95,7 @@ pub fn usage_summary_at(
     if !root.is_dir() {
         return Ok(Vec::new());
     }
-    let area = UserArea::open(git, root)?;
+    let area = UserArea::open(names, root)?;
     let path = resolve_for_write(root, area.relative("local").join("provider_calls.jsonl"))?;
     let log = match fs::read_to_string(&path) {
         Ok(text) => text,

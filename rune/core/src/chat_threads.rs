@@ -41,9 +41,10 @@ use serde_json::Value;
 use crate::atomic_file;
 use crate::clock::Clock;
 use crate::error::ApiError;
-use crate::git::Git;
 use crate::json_keys::sorted_keys;
-use crate::library_paths::{resolve_entry, resolve_for_write, resolve_in_root, UserArea};
+use crate::library_paths::{
+    resolve_entry, resolve_for_write, resolve_in_root, UserArea, UserNames,
+};
 use crate::names::{validate_chat_course, validate_chat_line_role, validate_chat_mode};
 
 static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -264,10 +265,10 @@ fn thread_not_found() -> ApiError {
     ApiError::not_found("Thread not found")
 }
 
-/// The chat threads of a library, read and written through `git` (whose `user.email` names the
-/// user's folder) and `clock`.
+/// The chat threads of a library, read and written through `names` (which says what the user's
+/// folder is called: git's `user.email`) and `clock`.
 pub struct ChatThreads<'a> {
-    pub git: &'a Git,
+    pub names: &'a dyn UserNames,
     pub clock: &'a dyn Clock,
 }
 
@@ -307,7 +308,7 @@ impl ChatThreads<'_> {
 
     fn open<'c>(&self, root: &Path, course: &'c str) -> Result<Chat<'c>, ApiError> {
         validate_chat_course(course)?;
-        let area = UserArea::open(self.git, root)?;
+        let area = UserArea::open(self.names, root)?;
         let relative = area.relative("chat").join(course);
         Ok(Chat {
             area,

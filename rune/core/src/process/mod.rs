@@ -31,6 +31,10 @@
 //! program's start every descriptor above them is marked close-on-exec (see [`Command::start`]),
 //! so a pipe or a socket any thread of the app made, and has not yet marked itself, is closed in
 //! the child when its program starts.
+//!
+//! On macOS the first `fork` of a process waits, on the forking thread, until the system's
+//! notification library has finished its set-up (the crate's `fork_ready` module says why): a
+//! `fork` made while another thread is in that set-up kills its child inside `fork`.
 
 mod drive;
 pub mod env;
@@ -336,6 +340,9 @@ impl Command {
                 Ok(())
             });
         }
+        // A `fork` while another thread is in the first use of the system's notification library
+        // kills the child inside `fork` (see the crate's `fork_ready` module).
+        crate::fork_ready::before_fork();
         let mut child = command.spawn().map_err(SpawnError::Start)?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -368,6 +375,14 @@ pub struct Started {
     pub stderr: ChildStderr,
     /// What [`run`] writes to `stdin` (empty for a child talked to over time).
     input: Vec<u8>,
+}
+
+/// Whether the step every child's start takes before the fork is done in this process: the
+/// system's notification library has finished its set-up. For the test that a start takes it.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn fork_step_done() -> bool {
+    crate::fork_ready::is_done()
 }
 
 /// Starts `command` and runs it to its end, or until the deadline or the cancel in `options`.

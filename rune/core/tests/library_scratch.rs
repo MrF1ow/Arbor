@@ -26,7 +26,8 @@ use std::fs;
 use std::path::Path;
 
 use common::source::{
-    code_only, rust_files_under, string_literals, word_positions, workspace_sources,
+    code_only, names_a_core_start, rust_files_under, string_literals, word_positions,
+    workspace_sources,
 };
 use common::{assert_library_is_scratch, library_in, Scratch};
 
@@ -363,6 +364,13 @@ fn group_names_db(group: &str) -> bool {
     false
 }
 
+/// Whether `source` starts a `Core` (see [`names_a_core_start`]), which opens every library the
+/// settings list, watches the active one and runs jobs in them. A mention in a comment or a string
+/// is no start.
+fn starts_a_core(source: &str) -> bool {
+    names_a_core_start(&code_only(source))
+}
+
 /// Whether `source` works on libraries, and so is held to the rules above.
 fn works_on_libraries(source: &str) -> bool {
     let code = code_only(source);
@@ -372,6 +380,7 @@ fn works_on_libraries(source: &str) -> bool {
         .iter()
         .any(|&at| !code[..at].trim_end().ends_with("mod"));
     names_the_database_module(&code)
+        || starts_a_core(source)
         || uses_the_jobs_module(source)
         || uses_the_member_files(source)
         || uses_second_process
@@ -607,6 +616,80 @@ fn the_scan_reads_a_source_that_names_the_jobs_module_and_refuses_a_library_of_i
     let helper = "let log = capture_log().0; let root = library_in(&scratch, \"a\"); \
                   let _ = acquire_repo_lock(&root, &log, || true); let _ = JobHub::new;";
     assert_eq!(problems("tests/a.rs", helper), Vec::<String>::new());
+}
+
+/// A test that starts a Core and names a library of its own, as someone could write it by accident.
+const BYPASS_CORE: &str = r#"
+mod common;
+fn by_accident(config: CoreConfig) {
+    let s = common::Scratch::new();
+    let _ok = common::library_in(&s, "fine");
+    let core = Core::start(config).unwrap();
+    let elsewhere = std::path::PathBuf::from("/Users/someone/Documents/Arbor");
+    let _ = (core, elsewhere);
+}
+"#;
+
+#[test]
+fn the_scan_reads_a_test_that_starts_a_core_and_refuses_a_library_of_its_own() {
+    assert!(starts_a_core("let core = Core::start(config)?;"));
+    assert!(starts_a_core(
+        "let core = arbor_core :: Core :: start (config)?;"
+    ));
+    assert!(starts_a_core(
+        "let core = Core::start_with_watch(config, setup, limit)?;"
+    ));
+    // The function used as a value, and Core under another name, are starts as well.
+    for form in [
+        "let core = Some(config).map(Core::start);",
+        "let make = Core::start;",
+        "let make = <Core>::start;",
+        "use arbor_core::Core as C;\nlet core = C::start(config);",
+        "type C = Core;",
+    ] {
+        assert!(starts_a_core(form), "not seen as a start: {form}");
+        assert!(works_on_libraries(form), "not held to the rules: {form}");
+    }
+    for not_a_start in [
+        "// Core::start(config) is the app's",
+        "let s = \"Core::start(c)\";",
+        "pub fn start(config: CoreConfig) -> Result<Arc<Core>, ApiError> { todo!() }",
+        "let core = Core::shutdown(&c);",
+    ] {
+        assert!(!starts_a_core(not_a_start), "read: {not_a_start}");
+        assert!(!works_on_libraries(not_a_start), "read: {not_a_start}");
+    }
+    assert!(works_on_libraries(BYPASS_CORE));
+    let found = problems("tests/bypass_core.rs", BYPASS_CORE);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("makes a path with PathBuf::from")),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("has the path \"/Users/someone")),
+        "{found:?}"
+    );
+    // A Core started on a library from the helper passes.
+    let helper = "let root = library_in(&scratch, \"a\"); let core = Core::start(config);";
+    assert_eq!(problems("tests/a.rs", helper), Vec::<String>::new());
+    // The start that takes a watcher of its own is held to the same rule.
+    let found = problems(
+        "tests/bypass_core.rs",
+        &BYPASS_CORE.replace(
+            "Core::start(config)",
+            "Core::start_with_watch(config, s, l)",
+        ),
+    );
+    assert!(
+        found
+            .iter()
+            .any(|f| f.contains("makes a path with PathBuf::from")),
+        "{found:?}"
+    );
 }
 
 /// A test that never ran and only named a library of its own, as someone could write it by
@@ -1161,7 +1244,7 @@ fn the_scan_reads_a_test_of_the_member_files_and_refuses_a_library_of_its_own() 
     }
     // A test of the member files with its library from the helper passes.
     let helper =
-        "let root = library_in(&scratch, \"a\"); let threads = ChatThreads { git, clock }; \
+        "let root = library_in(&scratch, \"a\"); let threads = ChatThreads { names, clock }; \
                   let _ = threads.list(&root, \"Biology\");";
     assert_eq!(problems("tests/a.rs", helper), Vec::<String>::new());
 }
