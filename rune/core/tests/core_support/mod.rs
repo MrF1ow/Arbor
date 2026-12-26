@@ -307,6 +307,13 @@ pub struct Setup {
     pub watcher: Watcher,
     /// How long a watcher may take to start before the window is told it is slow.
     pub setup_limit: Duration,
+    /// What stands in for the system's speech recogniser, microphone and timers, when not the
+    /// system's own (which a test program is refused: it has no bundle).
+    pub dictation: Option<arbor_core::dictation::Parts>,
+    /// The UI thread, when not the calling thread.
+    pub main: Option<arbor_core::MainThread>,
+    /// Core's waits, when not the fast ones.
+    pub timings: Option<arbor_core::Timings>,
 }
 
 impl Setup {
@@ -321,7 +328,28 @@ impl Setup {
             secrets: Arc::new(MemorySecretStore::new()),
             watcher: Watcher::Fake(FakeWatch::new()),
             setup_limit: Duration::from_secs(10),
+            dictation: None,
+            main: None,
+            timings: None,
         }
+    }
+
+    /// Core is given these stand-ins for the system's dictation.
+    pub fn with_dictation(mut self, parts: arbor_core::dictation::Parts) -> Setup {
+        self.dictation = Some(parts);
+        self
+    }
+
+    /// Core is given this UI thread.
+    pub fn with_main(mut self, main: arbor_core::MainThread) -> Setup {
+        self.main = Some(main);
+        self
+    }
+
+    /// Core is given these waits.
+    pub fn with_timings(mut self, timings: arbor_core::Timings) -> Setup {
+        self.timings = Some(timings);
+        self
     }
 
     /// Core is given the system's own folder watcher. Only a test about that watcher does this:
@@ -408,11 +436,23 @@ impl Setup {
         if let Some(grace) = self.quit_grace {
             config.quit_grace = grace;
         }
-        let core = match &self.watcher {
-            Watcher::Fake(watch) => {
+        if let Some(main) = self.main {
+            config.main = main;
+        }
+        if let Some(timings) = self.timings {
+            config.timings = timings;
+        }
+        let core = match (&self.watcher, self.dictation) {
+            (Watcher::Fake(watch), None) => {
                 Core::start_with_watch(config, watch.setup(), self.setup_limit)?
             }
-            Watcher::System => Core::start(config)?,
+            (Watcher::Fake(watch), Some(parts)) => {
+                Core::start_with_dictation(config, watch.setup(), self.setup_limit, parts)?
+            }
+            (Watcher::System, None) => Core::start(config)?,
+            (Watcher::System, Some(_)) => {
+                panic!("a test of dictation uses the fake watcher")
+            }
         };
         Ok((self.scratch, events, secrets, core))
     }

@@ -73,6 +73,7 @@ use watch::{notify_setup, WatchHub, SETUP_LIMIT};
 use crate::auth_cache::AuthCache;
 use crate::config::CoreConfig;
 use crate::db::with_connection;
+use crate::dictation::{self, Dictation, Waits};
 use crate::error::ApiError;
 use crate::events::{CoreEvent, EventSink};
 use crate::git::Git;
@@ -111,6 +112,8 @@ struct Inner {
     watch: WatchHub,
     signin: Arc<SignIn>,
     quit_grace: Duration,
+    /// The speech-to-text session, one at a time.
+    dictation: Dictation,
     /// Whether what a start does has been made for the settings: false while the file was
     /// unreadable at start. Held while the watch of the active library is begun, and never while
     /// the sink is called.
@@ -164,7 +167,12 @@ impl Core {
     /// logged, sent as an event where a window should say so, and leaves Core running without
     /// that part.
     pub fn start(config: CoreConfig) -> Result<Arc<Core>, ApiError> {
-        Core::start_with(config, notify_setup(), SETUP_LIMIT)
+        Core::start_with(
+            config,
+            notify_setup(),
+            SETUP_LIMIT,
+            dictation::system_parts(),
+        )
     }
 
     /// Starts the backend as [`Core::start`] does, with `setup` in place of the system's file
@@ -177,21 +185,35 @@ impl Core {
         setup: WatchSetup,
         setup_limit: Duration,
     ) -> Result<Arc<Core>, ApiError> {
-        Core::start_with(config, setup, setup_limit)
+        Core::start_with(config, setup, setup_limit, dictation::system_parts())
+    }
+
+    /// Starts the backend as [`Core::start_with_watch`] does, with `dictation` in place of the
+    /// system's speech recogniser, microphone and timers. For a test of dictation: the system's
+    /// own looks at its program's bundle before it asks anything (see [`dictation::Platform`]),
+    /// and a test program has none.
+    #[doc(hidden)]
+    pub fn start_with_dictation(
+        config: CoreConfig,
+        setup: WatchSetup,
+        setup_limit: Duration,
+        dictation: dictation::Parts,
+    ) -> Result<Arc<Core>, ApiError> {
+        Core::start_with(config, setup, setup_limit, dictation)
     }
 
     fn start_with(
         config: CoreConfig,
         setup: WatchSetup,
         setup_limit: Duration,
+        dictation_parts: dictation::Parts,
     ) -> Result<Arc<Core>, ApiError> {
         let CoreConfig {
             dirs,
             secrets,
             sink,
             notifier,
-            // Dictation, a later part of Core, runs on the UI thread.
-            main: _,
+            main,
             python,
             quit_grace,
             timings,
@@ -252,6 +274,16 @@ impl Core {
             sink.clone(),
             log.clone(),
         ));
+        let dictation = Dictation::new(
+            main,
+            sink.clone(),
+            log.clone(),
+            dictation_parts,
+            Waits {
+                auto_stop: timings.dictation_auto_stop,
+                final_wait: timings.dictation_final_wait,
+            },
+        );
         let inner = Arc::new(Inner {
             watch: WatchHub::new(
                 sink.clone(),
@@ -273,6 +305,7 @@ impl Core {
             titles,
             signin: signin.clone(),
             quit_grace,
+            dictation,
             started: Mutex::new(false),
             threads: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
@@ -412,6 +445,38 @@ impl Core {
         self.inner.background_running()
     }
 
+    /// Starts listening to the microphone and turning speech into [`CoreEvent::Dictation`]s:
+    /// `Listening`, then `Partial`s, then one terminal `Final` or `Error`. See [`Dictation`].
+    ///
+    /// Errors: `Busy` "Dictation is already running." while a session is, and `Busy` "Arbor is
+    /// quitting." once Core is ending.
+    pub fn start_dictation(&self) -> Result<(), ApiError> {
+        self.inner.dictation.start()
+    }
+
+    /// Asks the session for its final text. Does nothing when none runs.
+    pub fn stop_dictation(&self) {
+        self.inner.dictation.stop();
+    }
+
+    /// Ends the session and sends nothing. Does nothing when none runs.
+    pub fn cancel_dictation(&self) {
+        self.inner.dictation.cancel();
+    }
+
+    /// Opens the System Settings pane named `pane` (`microphone`, `speech` or `dictation`).
+    ///
+    /// Errors: `Invalid` for any other name, `Busy` once Core is ending, `Io` when the pane can't
+    /// be opened.
+    pub fn open_privacy_settings(&self, pane: &str) -> Result<(), ApiError> {
+        self.inner.dictation.open_privacy_settings(pane)
+    }
+
+    /// Whether a dictation session is running.
+    pub fn dictation_running(&self) -> bool {
+        self.inner.dictation.running()
+    }
+
     /// Ends the backend: stops the watch and the refresh, cancels the running jobs and gives them
     /// the grace the app asked for, stops what the Python bridge still runs, and waits up to
     /// [`THREAD_WAIT`] for Core's threads. Safe to call twice, from two threads, and right after
@@ -422,6 +487,9 @@ impl Core {
         if *done {
             return;
         }
+        // Dictation is cancelled first and not waited for: the UI thread that lets go of the
+        // microphone may be the one that waits for this shutdown.
+        inner.dictation.end_for_quit();
         inner.stop_background();
         inner.watch.close();
         inner.runner.stop_for_quit();
@@ -440,6 +508,7 @@ impl Core {
 impl Drop for Core {
     fn drop(&mut self) {
         // Core's threads end by themselves once told; nothing here waits for them.
+        self.inner.dictation.end_for_quit();
         self.inner.stop_background();
         self.inner.watch.close();
     }

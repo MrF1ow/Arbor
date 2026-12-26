@@ -564,6 +564,8 @@ fn timings_default_is_the_old_apps_waits() {
     assert_eq!(t.auth_refresh, s(60));
     assert_eq!(t.git_deadline, s(120));
     assert_eq!(t.quit_ceiling, s(135));
+    assert_eq!(t.dictation_auto_stop, s(120));
+    assert_eq!(t.dictation_final_wait, s(3));
 }
 
 #[test]
@@ -581,6 +583,8 @@ fn fast_timings_are_milliseconds_and_never_zero() {
         f.auth_refresh,
         f.git_deadline,
         f.quit_ceiling,
+        f.dictation_auto_stop,
+        f.dictation_final_wait,
     ];
     for t in all {
         assert!(t > Duration::ZERO && t < Duration::from_secs(2), "{t:?}");
@@ -594,6 +598,8 @@ fn fast_timings_are_milliseconds_and_never_zero() {
         ]
     );
     assert_eq!(f.quit_ceiling, Duration::from_millis(1350));
+    assert_eq!(f.dictation_auto_stop, Duration::from_millis(1200));
+    assert_eq!(f.dictation_final_wait, Duration::from_millis(30));
 }
 
 #[test]

@@ -17,7 +17,10 @@ pub trait Notifier: Send + Sync {
 
 type MainThreadRunner = dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync;
 
-/// Runs a closure on the UI thread, which dictation needs.
+/// Runs a closure on the UI thread, which dictation needs. Closures run one after another in the
+/// order they were given, and `run` does not wait for the closure: the UI thread may be waiting
+/// for the caller. A closure the UI thread drops without running (its window is gone) is dropped
+/// as it is, and what it owned is dropped with it.
 #[derive(Clone)]
 pub struct MainThread {
     runner: Arc<MainThreadRunner>,
@@ -68,6 +71,11 @@ pub struct Timings {
     /// The longest Core lets its quit steps take; `shutdown` returns within it plus the 2 s the
     /// watcher needs to stop.
     pub quit_ceiling: Duration,
+    /// How long a dictation listens before it stops by itself and sends what it has heard.
+    pub dictation_auto_stop: Duration,
+    /// How long a stopped dictation waits for the recogniser's final text before it sends what it
+    /// has heard so far.
+    pub dictation_final_wait: Duration,
 }
 
 impl Default for Timings {
@@ -83,6 +91,8 @@ impl Default for Timings {
             auth_refresh: s(60),
             git_deadline: s(120),
             quit_ceiling: s(135),
+            dictation_auto_stop: s(120),
+            dictation_final_wait: s(3),
         }
     }
 }
@@ -102,6 +112,8 @@ impl Timings {
             auth_refresh: shrink(d.auth_refresh),
             git_deadline: shrink(d.git_deadline),
             quit_ceiling: shrink(d.quit_ceiling),
+            dictation_auto_stop: shrink(d.dictation_auto_stop),
+            dictation_final_wait: shrink(d.dictation_final_wait),
         }
     }
 }

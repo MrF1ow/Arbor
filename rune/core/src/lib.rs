@@ -11,6 +11,7 @@ pub mod clock;
 pub mod config;
 pub mod course_meta;
 pub mod db;
+pub mod dictation;
 pub mod error;
 pub mod events;
 mod fork_ready;

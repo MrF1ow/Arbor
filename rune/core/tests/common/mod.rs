@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub mod awkward;
+pub mod dictation;
 pub mod fds;
 pub mod files;
 pub mod real;
