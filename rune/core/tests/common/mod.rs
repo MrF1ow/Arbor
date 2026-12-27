@@ -10,6 +10,7 @@ pub mod awkward;
 pub mod dictation;
 pub mod fds;
 pub mod files;
+pub mod log_pipe;
 pub mod real;
 pub mod scratch_home;
 pub mod second_process;

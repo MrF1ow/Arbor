@@ -8,9 +8,12 @@ use std::fs;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use arbor_core::process::Fleet;
 use arbor_core::python::PythonBridge;
 use arbor_core::{ApiError, ErrorKind, MemorySecretStore, SecretStore, Settings};
-use common::standin::{python, thread_count, until_written, wait_until_dead, Fifo};
+use common::standin::{
+    is_own_child, python, thread_count, until_written, wait_until_dead, Bridges, Fifo,
+};
 use common::{child_root, run_in_child, Scratch};
 use serde_json::Value;
 
@@ -96,12 +99,16 @@ def serve(handle):
 "#;
 
 struct World {
+    /// Stopped when the test ends; a field is dropped in the order given, so before the scratch
+    /// folder goes.
+    bridges: Bridges,
     scratch: Scratch,
 }
 
 impl World {
     fn new() -> World {
         World {
+            bridges: Bridges::default(),
             scratch: Scratch::new(),
         }
     }
@@ -113,14 +120,18 @@ impl World {
             "worker.py",
             &format!("{PRELUDE}\n{body}"),
         );
-        PythonBridge::for_test(&self.scratch.root).with_worker_command(script, Vec::new())
+        self.bridges.keep(
+            PythonBridge::for_test(&self.scratch.root).with_worker_command(script, Vec::new()),
+        )
     }
 
     /// A bridge whose worker is exactly `script`, with no [`PRELUDE`]: for a server that does
     /// not read the way the prelude does.
     fn bridge_of(&self, script: &str) -> PythonBridge {
         let script = python(&self.scratch.root, "worker.py", script);
-        PythonBridge::for_test(&self.scratch.root).with_worker_command(script, Vec::new())
+        self.bridges.keep(
+            PythonBridge::for_test(&self.scratch.root).with_worker_command(script, Vec::new()),
+        )
     }
 
     fn pipe(&self, name: &str) -> Fifo {
@@ -733,6 +744,30 @@ serve(lambda req: answer(req, '{"ok":true}\n'))
     let child: u32 = world.lines("grandchildren")[0].parse().unwrap();
     assert!(wait_until_dead(server, Duration::from_secs(10)));
     assert!(wait_until_dead(child, Duration::from_secs(10)));
+}
+
+#[test]
+fn a_quit_that_cannot_wait_for_any_thread_ends_the_serve_worker_by_the_fleet_alone() {
+    let world = World::new();
+    let bridge = world.bridge("serve(lambda req: answer(req, json.dumps({'ok': 'serve'})))");
+    let fleet = Fleet::new();
+    bridge.connect_fleet(fleet.clone());
+    assert_eq!(bridge.run_json(&show(), PROMPT).unwrap()["ok"], "serve");
+    let pid = world.servers()[0];
+    assert!(is_own_child(pid), "{pid} is not a child of this test");
+    // Entered, and not spared: only a commit or a sync under way is let run on.
+    assert_eq!(fleet.counts(), (1, 0));
+    // The bridge is told to stop and the fleet is closed; nothing waits for a thread of the
+    // bridge's, which is all a quit that must return at once has.
+    bridge.stop_unspared();
+    assert!(fleet.close(PROMPT));
+    assert!(
+        wait_until_dead(pid, Duration::from_secs(10)),
+        "the serve worker outlived the quit"
+    );
+    let next = bridge.run_json(&show(), PROMPT);
+    bridge.shutdown();
+    assert_eq!(next.unwrap_err().kind, ErrorKind::Busy);
 }
 
 #[test]

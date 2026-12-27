@@ -29,7 +29,7 @@ use arbor_core::python::{Links, PythonBridge};
 use arbor_core::repo_locks::{acquire_repo_lock, sync_owed_marker_path, RepoLockWait};
 use arbor_core::{AuthCache, LogWriter, MemorySecretStore, Notifier, SecretStore, Settings};
 use common::real::{Home, CLIS};
-use common::standin::{sh, Fifo};
+use common::standin::{sh, Bridges, Fifo};
 use common::write_lock::WriteLock;
 use common::{capture_log, fixed_clock, library_in, LogLines, Scratch};
 use serde_json::json;
@@ -206,6 +206,9 @@ struct Fixture {
     log: LogLines,
     auth: Arc<AuthCache>,
     bridge: PythonBridge,
+    /// Stops the bridge when the test ends, so a worker that waits for a byte a failed test never
+    /// sends is not left behind.
+    _stops: Bridges,
 }
 
 impl Fixture {
@@ -293,6 +296,11 @@ impl Fixture {
             runner,
             log: log_lines,
             auth,
+            _stops: {
+                let stops = Bridges::default();
+                stops.keep(bridge.clone());
+                stops
+            },
             bridge,
         }
     }
@@ -2243,7 +2251,10 @@ fn a_job_whose_thread_panics_is_ended_as_failed_and_the_next_job_still_starts() 
     for id in [&first, &second] {
         assert_eq!(
             f.end_of(id),
-            (JobStatus::Failed, "the job ended unexpectedly".to_string())
+            (
+                JobStatus::Failed,
+                "Internal error: the settings could not be read".to_string()
+            )
         );
         let row = f.row(&root, id);
         assert_eq!(row.status, "failed");
@@ -2255,11 +2266,11 @@ fn a_job_whose_thread_panics_is_ended_as_failed_and_the_next_job_still_starts() 
         [
             (
                 "Arbor update failed".to_string(),
-                "the job ended unexpectedly".to_string()
+                "Internal error: the settings could not be read".to_string()
             ),
             (
                 "Arbor update failed".to_string(),
-                "the job ended unexpectedly".to_string()
+                "Internal error: the settings could not be read".to_string()
             ),
         ]
     );

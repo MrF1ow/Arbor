@@ -16,7 +16,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use chrono::SecondsFormat;
 use rune_core::dirs::AppDirs;
@@ -281,10 +281,51 @@ impl LogWriter {
         }));
     }
 
+    /// `text` as the log would write it: every registered key and the user information of every
+    /// URL replaced by `***`. For text that is shown to the user and must hide what the log hides
+    /// (a panic's message).
+    pub fn cleaned(&self, text: &str) -> String {
+        self.redact(text)
+    }
+
     fn redact(&self, text: &str) -> String {
         // The keys are copied so no lock is held while the text is searched.
         let keys = lock(&self.keys).clone();
         redact(text, &keys)
+    }
+
+    /// Logs a line if the writer is free at this moment, and drops it if another thread is inside
+    /// the file. For a path that must return in bounded time whatever the log is waiting for
+    /// (a quit at a logout). Returns whether the line was written.
+    pub fn log_if_free(&self, level: Level, module: &str, message: &str) -> bool {
+        if level < self.min {
+            return false;
+        }
+        let text = self.redact(&format!("{module} {message}"));
+        let time = self
+            .clock
+            .now()
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
+        let line = format!("{time} {} {}", level.label(), escape_newlines(&text));
+        let mut output = match self.output.try_lock() {
+            Ok(output) => output,
+            // A panic inside the output left it so; it is taken back, as `log` takes it.
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        let Some(sink) = output.as_mut() else {
+            return false;
+        };
+        let me = thread_token();
+        self.holder.store(me, Ordering::Release);
+        let held = Holder(&self.holder);
+        let result = sink.write_line(&line);
+        drop(held);
+        if result.is_err() {
+            *output = None;
+            return false;
+        }
+        true
     }
 
     fn write(&self, line: &str, report: bool) {

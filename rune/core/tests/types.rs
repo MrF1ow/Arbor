@@ -12,7 +12,7 @@ use arbor_core::events::{
 use arbor_core::secrets::{validate_account, validate_secret};
 use arbor_core::{
     ApiError, Clock, ErrorKind, MainThread, MemorySecretStore, SecretError, SecretStore,
-    SystemClock, Timings,
+    SystemClock, Timings, QUIT_GRACE,
 };
 use serde_json::{json, Value};
 
@@ -566,6 +566,20 @@ fn timings_default_is_the_old_apps_waits() {
     assert_eq!(t.quit_ceiling, s(135));
     assert_eq!(t.dictation_auto_stop, s(120));
     assert_eq!(t.dictation_final_wait, s(3));
+}
+
+/// What the app gives a quit: ten seconds for jobs and chats to end by themselves, and the whole
+/// quit held to 135 s, which is that grace, the longest `git` call and the time to kill what is
+/// left. A commit that begins as the grace ends must be able to take its whole deadline.
+#[test]
+fn the_apps_quit_is_ten_seconds_of_grace_inside_a_ceiling_of_135_seconds() {
+    assert_eq!(QUIT_GRACE, Duration::from_secs(10));
+    let timings = Timings::default();
+    assert_eq!(timings.quit_ceiling, Duration::from_secs(135));
+    assert!(
+        QUIT_GRACE + timings.git_deadline < timings.quit_ceiling,
+        "a commit that begins when the grace ends must end before the ceiling"
+    );
 }
 
 #[test]

@@ -118,6 +118,12 @@ impl Timings {
     }
 }
 
+/// How long the app lets jobs and chats end by themselves at a quit, as [`CoreConfig::quit_grace`].
+/// A commit or sync that begins just before it is over still gets its own full deadline, inside
+/// [`Timings::quit_ceiling`] (which holds the grace and a `git` call's deadline with time to
+/// spare).
+pub const QUIT_GRACE: Duration = Duration::from_secs(10);
+
 /// Everything Core needs from the app.
 pub struct CoreConfig {
     /// Where Core's files go. Core never looks for a home folder itself.
@@ -127,7 +133,8 @@ pub struct CoreConfig {
     pub notifier: Arc<dyn Notifier>,
     pub main: MainThread,
     pub python: PythonBridge,
-    /// How long a quit waits for jobs and chats before it saves and stops them.
+    /// How long a quit waits for jobs and chats before it saves and stops them: [`QUIT_GRACE`] in
+    /// the app, less in a test.
     pub quit_grace: Duration,
     pub timings: Timings,
     pub clock: Arc<dyn Clock>,

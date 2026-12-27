@@ -47,7 +47,9 @@
 //! [`JobRunner::stop_for_quit`] tells the running jobs to stop and leaves the queue alone: it writes
 //! to no database, so a locked one can't hold up the quit. After it a job that is released ends
 //! cancelled without starting, on its own thread; one that is never released keeps its waiting row,
-//! which the next start closes. And no owed sync starts: a sync that is running goes on, one that has not begun is left for the
+//! which the next start closes. The quit raises that flag itself before it asks anything
+//! ([`JobRunner::refuse_starts`]), so a job that is released while the asking is stuck on a lock
+//! ends the same way. And no owed sync starts: a sync that is running goes on, one that has not begun is left for the
 //! next start. Its `sync-owed` file in the library stays where it is and the hub is not told the
 //! sync was done. The sync a commit owed only in the hub's memory is lost with the quit, as in
 //! v0.6.3; the next commit or Sync now makes it up.
@@ -79,6 +81,7 @@ use crate::auth_cache::AuthCache;
 use crate::config::Notifier;
 use crate::error::{ApiError, ErrorKind};
 use crate::events::{CoreEvent, JobId, JobStatus, WorkerEvent};
+use crate::guard;
 use crate::job_args::{
     cancel_file_path, commit_written_args, effective_provider_id, generate_sub_args,
     owed_sync_args, plan_file_path, update_plan_json, update_sub_args, GenerateArgs,
@@ -282,7 +285,25 @@ impl JobRunner {
         let spawned = std::thread::Builder::new()
             .name(format!("job-{id}"))
             .spawn(move || {
-                runner.run(job);
+                let mut job = job;
+                // A panic fails this job only, as `Io` "Internal error: <message>", and the thread
+                // ends it as it would any other failure.
+                let ran = guard::catch(
+                    &runner.inner.log,
+                    &format!("running job {}", job.ticket.id),
+                    || {
+                        runner.run(&mut job);
+                    },
+                );
+                if let Err(panicked) = ran {
+                    job.finish(
+                        JobStatus::Failed,
+                        -1,
+                        Some(&panicked.into_error().message),
+                        None,
+                    );
+                }
+                drop(job);
                 // After the job's end is done, and so after what it started.
                 drop(live);
             });
@@ -356,6 +377,13 @@ impl JobRunner {
         }
     }
 
+    /// Makes a job that is released from now on end cancelled without starting, as
+    /// [`JobRunner::stop_for_quit`] does, and nothing else: it takes no lock and writes no file,
+    /// so a quit that must return at once can call it whatever the hub and the gate are doing.
+    pub fn refuse_starts(&self) {
+        self.inner.quitting.store(true, Ordering::SeqCst);
+    }
+
     fn write_cancel_file(&self, job_id: &str) {
         let path = cancel_file_path(&self.inner.files, job_id);
         let written = std::fs::create_dir_all(&self.inner.files)
@@ -403,7 +431,7 @@ impl JobRunner {
 
     // --- one job ---------------------------------------------------------------------------
 
-    fn run(&self, mut job: RunningJob) {
+    fn run(&self, job: &mut RunningJob) {
         let inner = &self.inner;
         let ticket = job.ticket.clone();
         let Some(spec) = inner.hub.take_spec(&ticket.id) else {
@@ -492,7 +520,7 @@ impl JobRunner {
     #[allow(clippy::too_many_arguments)]
     fn run_update(
         &self,
-        mut job: RunningJob,
+        job: &mut RunningJob,
         root: &str,
         model: &str,
         provider: &str,
@@ -526,7 +554,7 @@ impl JobRunner {
         self.run_worker_job(job, &sub_args, effective_provider_id(provider), &message);
     }
 
-    fn run_study(&self, job: RunningJob, study: StudyJob) {
+    fn run_study(&self, job: &mut RunningJob, study: StudyJob) {
         // Holds the chat text's file until the job's run is over: dropping it removes the file.
         let _from_text = &study.from_text_file;
         let cancel = cancel_file_path(&self.inner.files, &job.ticket.id);
@@ -564,7 +592,7 @@ impl JobRunner {
     /// Runs one job's worker to its end, commits what it wrote, and ends the job.
     fn run_worker_job(
         &self,
-        mut job: RunningJob,
+        job: &mut RunningJob,
         sub_args: &[String],
         provider_id: &str,
         commit_message: &str,
@@ -692,7 +720,7 @@ impl JobRunner {
     /// Ends a job the bridge's shutdown cut short: cancelled, with every line stored first, and
     /// without a notification. `written` is whether the worker had listed files, which may
     /// then not be committed.
-    fn end_by_the_quit(&self, mut job: RunningJob, writer: LineWriter, code: i32, written: bool) {
+    fn end_by_the_quit(&self, job: &mut RunningJob, writer: LineWriter, code: i32, written: bool) {
         let exit_line = format!("{{\"type\":\"worker_exit\",\"code\":{code}}}");
         writer.push(&exit_line);
         writer.finish();
@@ -722,10 +750,14 @@ impl JobRunner {
     fn spawn_owed_sync(&self, root: String, kind: SyncKind) {
         let held = HeldSync::new(self.clone(), root.clone());
         let live = Live::new(self);
+        let runner = self.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("sync-{root}"))
             .spawn(move || {
-                held.run(kind);
+                // A panic ends the sync as failed (the held library is let go as its drop ends it).
+                let _ = guard::catch(&runner.inner.log, "running a library's owed sync", || {
+                    held.run(kind);
+                });
                 drop(live);
             });
         if let Err(error) = spawned {

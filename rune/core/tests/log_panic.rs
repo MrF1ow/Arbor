@@ -115,4 +115,12 @@ fn panics_are_logged_with_keys_hidden_and_a_panic_inside_a_write_cannot_hang() {
         .last()
         .unwrap()
         .ends_with("INFO m still writing"));
+    // So does the way in that waits for nobody.
+    assert!(log.log_if_free(Level::Info, "m", "not waiting either"));
+    let written = common::read(&scratch.log_path());
+    assert!(written
+        .lines()
+        .last()
+        .unwrap()
+        .ends_with("INFO m not waiting either"));
 }

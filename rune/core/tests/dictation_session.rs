@@ -1163,6 +1163,89 @@ fn with_the_real_timers_a_stop_with_no_final_text_ends_when_the_wait_is_over() {
     assert_eq!(standin.count(&Call::LetGo(0)), 1);
 }
 
+/// Writes into a list, and panics once, at the first line that holds `at`.
+struct PanicsOnce {
+    lines: Arc<Mutex<Vec<String>>>,
+    at: &'static str,
+    done: bool,
+}
+
+impl arbor_core::log::LogOutput for PanicsOnce {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        self.lines.lock().unwrap().push(line.to_string());
+        if !self.done && line.contains(self.at) {
+            self.done = true;
+            panic!("the log output panicked");
+        }
+        Ok(())
+    }
+}
+
+/// What a timer's closure does after the session has caught its own panic can panic too (the
+/// line it logs, the event it sends): that is caught on the timer's thread, logged with the
+/// thread's name and what it was doing, and the thread ends in its own way.
+#[test]
+fn a_panic_that_gets_out_of_a_dictation_timers_closure_is_logged_on_its_thread() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let log = arbor_core::log::LogWriter::with_output(
+        Ok(Box::new(PanicsOnce {
+            lines: Arc::clone(&lines),
+            at: "a callback of the session panicked",
+            done: false,
+        })),
+        "the test log",
+        arbor_core::log::Level::Info,
+        common::fixed_clock(),
+        Box::new(|_| {}),
+    );
+    let standin = Standin::new();
+    let main = FakeMain::new();
+    let timers = ThreadTimers::new();
+    let events = Arc::new(core_support::Events::default());
+    // The event that ends the session panics in the app's code, once.
+    let sent = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&sent);
+    events.on_event(move |event| {
+        if matches!(event, CoreEvent::Dictation(DictationEvent::Final { .. }))
+            && counted.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            panic!("the app's event handler panicked");
+        }
+    });
+    let dictation = arbor_core::dictation::Dictation::new(
+        main.handle(),
+        events.clone(),
+        log,
+        arbor_core::dictation::Parts {
+            platform: Arc::new(standin.clone()),
+            timers: Arc::new(timers.clone()),
+        },
+        arbor_core::dictation::Waits {
+            auto_stop: Duration::from_secs(60),
+            final_wait: Duration::from_millis(30),
+        },
+    );
+    dictation.start().unwrap();
+    standin.wait_for_call(Call::MicrophoneOn(0), 1);
+    standin.ears(0).result("so far", false);
+    // No final text comes: the end of the wait that follows the stop is the timer's closure.
+    dictation.stop();
+    assert!(until(WAIT, || sent.load(Ordering::SeqCst) == 1));
+    assert!(until(WAIT, || timers.running() == 0));
+    let all = lines.lock().unwrap().join("\n");
+    assert!(
+        all.contains("a callback of the session panicked"),
+        "the session's own catch: {all}"
+    );
+    assert!(
+        all.contains(
+            "thread 'arbor-dictation-timer' panicked while running a dictation timer: \
+             the log output panicked"
+        ),
+        "{all}"
+    );
+}
+
 #[test]
 fn with_the_real_timers_the_auto_stop_asks_for_the_final_text() {
     let standin = Standin::new();

@@ -6,6 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use arbor_core::process::Fleet;
+use arbor_core::python::PythonBridge;
+
 /// Writes an executable file `dir/name` with exactly `text` in it.
 pub fn write_exec(dir: &Path, name: &str, text: &str) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
@@ -39,6 +42,26 @@ fn ps_state(pid: u32) -> Option<String> {
         .expect("ps runs");
     let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!state.is_empty()).then_some(state)
+}
+
+/// What `ps` shows in `column` for `pid`, or `None` when there is no such process.
+fn ps_number(column: &str, pid: u32) -> Option<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", &format!("{column}="), "-p", &pid.to_string()])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// Whether `pid` is a child of this test process. A test that reads a process id from a file
+/// checks this before it takes the process for one it started.
+pub fn is_own_child(pid: u32) -> bool {
+    ps_number("ppid", pid) == Some(std::process::id())
+}
+
+/// Whether `pid` is in the process group `group`.
+pub fn is_in_group(pid: u32, group: u32) -> bool {
+    ps_number("pgid", pid) == Some(group)
 }
 
 /// Polls, up to `limit`, until the process `pid` is gone or only a zombie that its new parent
@@ -98,6 +121,43 @@ pub fn is_reaped(pid: u32) -> bool {
     // SAFETY: `waitpid` with WNOHANG on one pid, and a valid pointer for the status.
     let r = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
     r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+}
+
+/// Ends every child of a fleet when dropped, whatever way the test ends, so a stand-in that waits
+/// is never left behind by a test that failed. The fleet signals only the process groups it
+/// started itself.
+pub struct KillFleetOnDrop(pub Fleet);
+
+impl Drop for KillFleetOnDrop {
+    fn drop(&mut self) {
+        self.0.kill_all();
+    }
+}
+
+/// Stops the bridges given to it when dropped, whatever way the test ends, so a stand-in worker
+/// that waits is never left behind by a test that failed.
+#[derive(Default)]
+pub struct Bridges(std::sync::Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl Bridges {
+    /// Keeps `bridge` to stop and hands it back.
+    pub fn keep(&self, bridge: PythonBridge) -> PythonBridge {
+        let stop = bridge.clone();
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Box::new(move || stop.shutdown()));
+        bridge
+    }
+}
+
+impl Drop for Bridges {
+    fn drop(&mut self) {
+        let stops = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        for stop in stops {
+            stop();
+        }
+    }
 }
 
 /// A named pipe a stand-in writes one byte to when it reaches a point the test waits for, so the

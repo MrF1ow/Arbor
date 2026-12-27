@@ -29,7 +29,8 @@ use arbor_core::python::{Links, PythonBridge};
 use arbor_core::{Level, LogWriter, MemorySecretStore, Settings};
 use common::real::Home;
 use common::source::{
-    code_only, identifier, names_a_core_start, statement_before, word_positions, workspace_sources,
+    code_only, field_values, first_argument, identifier, names_a_core_start, statement_before,
+    word_positions, workspace_sources,
 };
 use serde_json::Value;
 
@@ -864,4 +865,117 @@ fn the_core_start_check_sees_the_function_named_without_being_called_and_core_un
             "seen as a start: {not_a_start}"
         );
     }
+}
+
+// --- the files a test makes land in its scratch folder -------------------------------------------------
+
+/// Why a source could make the pending-writes file, the settings or the runner's job files
+/// anywhere but the scratch folder of its test: the folder each is given (the path of the store,
+/// the `AppDirs` of the settings, the `files` of the runner's config) does not come from a
+/// `scratch`. A scenario that a test runs in a child process is given its folder by the parent
+/// through `child_root()`, which is a scratch folder too.
+fn scratch_file_problems(source: &str) -> Vec<String> {
+    let code = code_only(source);
+    let child = code
+        .split_whitespace()
+        .collect::<String>()
+        .contains("child_root()");
+    let from_scratch = |text: &str| text.contains("scratch") || child;
+    let mut problems = Vec::new();
+    for (what, opener) in [
+        ("the pending-writes file", "PendingWrites::open("),
+        ("the settings", "SettingsStore::new("),
+    ] {
+        for (at, _) in code.match_indices(opener) {
+            if !from_scratch(first_argument(&code, at + opener.len())) {
+                problems.push(format!("{what} is not placed in a scratch folder"));
+            }
+        }
+    }
+    for value in field_values(&code, "RunnerConfig", "files") {
+        if !from_scratch(&value) {
+            problems.push("the runner's job files are not placed in a scratch folder".to_string());
+        }
+    }
+    problems
+}
+
+#[test]
+fn every_test_puts_its_pending_writes_settings_and_job_files_in_its_scratch_folder() {
+    let (mut stores, mut settings, mut runners) = (0, 0, 0);
+    let mut found = Vec::new();
+    for (path, source) in workspace_sources() {
+        if !path.contains("/tests/") {
+            continue;
+        }
+        let code = code_only(&source);
+        stores += code.matches("PendingWrites::open(").count();
+        settings += code.matches("SettingsStore::new(").count();
+        runners += field_values(&code, "RunnerConfig", "files").len();
+        for problem in scratch_file_problems(&source) {
+            found.push(format!("{path}: {problem}"));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+    // The scan reads the tests that make each of the three, so one that stopped being read is
+    // noticed.
+    assert!(
+        stores >= 1 && settings >= 3 && runners >= 2,
+        "{stores} {settings} {runners}"
+    );
+}
+
+#[test]
+fn the_scratch_file_check_refuses_a_folder_of_ones_own_and_passes_the_scratch_folder() {
+    let wrong = [
+        (
+            "the pending-writes file",
+            "let s = PendingWrites::open(PathBuf::from(\"/Users/owner/rune-pending-writes.json\"), log);",
+        ),
+        (
+            "the pending-writes file",
+            "let s = PendingWrites::open(owner_dirs.config().join(FILE), log);",
+        ),
+        (
+            "the pending-writes file",
+            "let s = PendingWrites::open(\n    std::env::temp_dir().join(FILE),\n    log,\n);",
+        ),
+        (
+            "the settings",
+            "let store = SettingsStore::new(&AppDirs::rooted(&elsewhere, ID), log);",
+        ),
+        (
+            "the runner's job files",
+            "let runner = JobRunner::new(RunnerConfig { hub, files: owner.cache().join(\"job-files\"), lines });",
+        ),
+        (
+            "the runner's job files",
+            "let c = RunnerConfig {\n    hub,\n    files,\n    lines,\n};",
+        ),
+    ];
+    for (what, sample) in wrong {
+        let problems = scratch_file_problems(sample);
+        assert!(
+            problems.iter().any(|p| p.contains(what)),
+            "missed {what:?} in {sample}: {problems:?}"
+        );
+    }
+    let right = "let a = PendingWrites::open(scratch.dir.path().join(FILE), log);\n\
+                 let b = SettingsStore::new(&scratch.dirs(), log);\n\
+                 let c = RunnerConfig { hub, files: home.scratch.dir.path().join(\"job-files\"), lines };";
+    assert_eq!(scratch_file_problems(right), Vec::<String>::new());
+    // A scenario run in a child process is given its folder by the parent.
+    assert_eq!(
+        scratch_file_problems(
+            "let root = child_root().unwrap();\nlet s = SettingsStore::new(&dirs, log);"
+        ),
+        Vec::<String>::new()
+    );
+    // A mention in a comment or a string opens nothing.
+    assert_eq!(
+        scratch_file_problems(
+            "// PendingWrites::open(x, log)\nlet t = \"SettingsStore::new(&d, l)\";"
+        ),
+        Vec::<String>::new()
+    );
 }

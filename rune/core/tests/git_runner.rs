@@ -819,3 +819,95 @@ fn a_git_whose_token_is_already_cancelled_is_never_started() {
     let started = fs::read_to_string(&starts).map_or(0, |text| text.lines().count());
     assert_eq!(started, 0, "git was started for a cancelled call");
 }
+
+// --- a quit: which `git` is let finish ---------------------------------------------------------------------
+
+#[test]
+fn only_a_git_that_changes_the_library_is_one_a_quit_lets_finish() {
+    use arbor_core::git::changes_the_library;
+    for changing in [
+        "add",
+        "am",
+        "checkout",
+        "cherry-pick",
+        "commit",
+        "fetch",
+        "merge",
+        "pull",
+        "push",
+        "rebase",
+        "reset",
+        "restore",
+        "revert",
+        "rm",
+        "stash",
+        "switch",
+    ] {
+        assert!(changes_the_library(&[changing, "-x"]), "{changing}");
+    }
+    for reading in [
+        "config",
+        "rev-parse",
+        "status",
+        "log",
+        "diff",
+        "show",
+        "ls-files",
+        "remote",
+        "branch",
+        "init",
+        "",
+    ] {
+        assert!(!changes_the_library(&[reading]), "{reading}");
+    }
+    assert!(!changes_the_library(&[]));
+}
+
+#[test]
+fn a_quit_ends_a_git_that_only_reads_and_lets_a_commit_run_and_refuses_the_next_one() {
+    use arbor_core::process::Fleet;
+    let scratch = Scratch::new();
+    let program = sh(
+        &scratch.root,
+        "waiting-git",
+        // `-C <repo> <subcommand> …`: writes the subcommand's own file and waits.
+        "echo $$ > \"$(dirname \"$0\")/$3.pid\"\nsleep 120",
+    );
+    let fleet = Fleet::new();
+    let _ends_children = common::standin::KillFleetOnDrop(fleet.clone());
+    let git = Git::for_test(&scratch.root, Duration::from_secs(60))
+        .with_program(&program)
+        .with_fleet(fleet.clone());
+    let repo = scratch.root.join("repo");
+    let (commit, status) = (git.clone(), git.clone());
+    let (commit_repo, status_repo) = (repo.clone(), repo.clone());
+    let committing = std::thread::spawn(move || commit.run(Some(&commit_repo), &["commit"], &[]));
+    let reading = std::thread::spawn(move || status.run(Some(&status_repo), &["status"], &[]));
+    let pid_of = |name: &str| {
+        let path = scratch.root.join(format!("{name}.pid"));
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end {
+            if let Some(pid) = pid_in(&path) {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{name} never started");
+    };
+    let (commit_pid, status_pid) = (pid_of("commit"), pid_of("status"));
+    assert!(common::standin::is_own_child(commit_pid));
+    assert!(common::standin::is_own_child(status_pid));
+    assert_eq!(fleet.counts(), (2, 1));
+
+    assert!(fleet.close(Duration::from_secs(5)));
+    assert!(wait_until_dead(status_pid, Duration::from_secs(60)));
+    assert!(!wait_until_dead(commit_pid, Duration::from_millis(100)));
+    let _ = reading.join().unwrap();
+    // No `git` of any kind starts after the close.
+    let late = git.run(Some(&repo), &["commit"], &[]).unwrap_err();
+    assert_eq!(late, ApiError::busy("Arbor is quitting."));
+
+    fleet.kill_all();
+    assert!(wait_until_dead(commit_pid, Duration::from_secs(60)));
+    let _ = committing.join().unwrap();
+}

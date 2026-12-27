@@ -41,9 +41,30 @@
 //! by killing the group; it holds nothing but its own tables, so one left behind by a pipe held
 //! open elsewhere is harmless and ends by itself. The writer ends when its server is let go: its
 //! channel closes then, or its write fails once the server has been killed.
+//!
+//! A panic in the reader or in the writer is the server's end: the thread's own end is caught, the
+//! server is marked dead, and every request that waits is answered "worker server exited", so none
+//! waits out its deadline for a thread that is gone. The panic is logged, with the thread's name,
+//! when the pool has a log ([`WorkerPool::set_log`], which the bridge does when it is connected).
+//!
+//! # A start, and the end of the pool
+//!
+//! A server is made by one start at a time (`starting`), and the caller that arrives meanwhile waits
+//! for it and finds the server it made. Making the process can take as long as the system takes
+//! (an exec from a volume that does not answer), so the lock that holds the server (`inner`) is
+//! taken only for an instant, to look at the server, put one in or take it out, and never while a
+//! server is made or stopped. [`WorkerPool::shutdown`] sets the closed flag and then takes only that
+//! lock, so it never waits for a start, and no server outlives it, whichever comes first:
+//!
+//! * the start puts its server in `inner` after the shutdown took the lock: the closed flag was set
+//!   before that, the start sees it under the same lock, and stops the server it made itself;
+//! * the start put its server in before: the shutdown finds it there and stops it.
+//!
+//! The last handle's drop is the same call. A start holds a handle, so a drop never comes while one
+//! is under way; it stops the server a start left.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -55,6 +76,8 @@ use serde_json::Value;
 
 use super::parse::parse_worker_json_output;
 use super::rules::{serve_request_is_write, sub_command};
+use crate::guard;
+use crate::log::LogWriter;
 use crate::process::{Group, Started};
 
 #[derive(Clone, Deserialize)]
@@ -176,6 +199,69 @@ fn write_jobs<W: Write>(
     }
 }
 
+/// The body of a server's writer thread: [`write_jobs`] to its end. A panic in it is the server's
+/// end, as one in the reader is: it is logged (when there is a log), the server is marked dead and
+/// every request that waits is told the server exited, those already queued for the writer
+/// included.
+fn serve_writer<W: Write>(
+    out: &mut W,
+    jobs: &Receiver<WriteJob>,
+    pending: &Pending,
+    dead: &AtomicBool,
+    stopped: &AtomicBool,
+    log: Option<&LogWriter>,
+) {
+    let write = || write_jobs(out, jobs, pending, dead, stopped);
+    let panicked = match log {
+        Some(log) => guard::catch(log, "writing to the serve worker", write).is_err(),
+        None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(write)).is_err(),
+    };
+    if panicked {
+        dead.store(true, Ordering::SeqCst);
+        fail_all_pending(pending, Unanswered::lost("worker server exited"));
+    }
+}
+
+/// The body of a server's reader thread: matches each answer to its request until the server's
+/// output ends. However it ends, a panic in it included (logged when there is a log), the server
+/// is marked dead and every request that waits is answered.
+fn serve_reader<R: Read>(output: R, pending: &Pending, dead: &AtomicBool, log: Option<&LogWriter>) {
+    let read = || {
+        for line in BufReader::new(output).lines() {
+            let Ok(line) = line else { break };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed: ServeResponse = match serde_json::from_str(trimmed) {
+                Ok(value) => value,
+                Err(err) => {
+                    dead.store(true, Ordering::SeqCst);
+                    fail_all_pending(
+                        pending,
+                        Unanswered::lost(format!("worker server parse error: {err}")),
+                    );
+                    break;
+                }
+            };
+            let tx = lock(pending).remove(&parsed.id);
+            if let Some(tx) = tx {
+                let _ = tx.send(Ok(parsed));
+            }
+        }
+    };
+    match log {
+        Some(log) => {
+            let _ = guard::catch(log, "reading from the serve worker", read);
+        }
+        None => {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+        }
+    }
+    dead.store(true, Ordering::SeqCst);
+    fail_all_pending(pending, Unanswered::lost("worker server exited"));
+}
+
 /// Fails request `id`, if it is still waiting.
 fn tell(pending: &Pending, id: u64, why: Unanswered) {
     if let Some(tx) = lock(pending).remove(&id) {
@@ -235,20 +321,37 @@ pub type Launch<'a> = &'a dyn Fn() -> Result<Started, String>;
 
 #[derive(Default)]
 pub struct WorkerPool {
+    /// The server that is held. Taken for an instant at a time and never while a server is made or
+    /// stopped, so that [`WorkerPool::shutdown`] never waits for a start.
     inner: Mutex<Option<Arc<Server>>>,
+    /// Held by a start from before it looks at `inner` until its server is in it (or it has none),
+    /// so that one start runs at a time. Nothing else takes it.
+    starting: Mutex<()>,
     next_id: AtomicU64,
     next_server: AtomicU64,
     closed: AtomicBool,
+    /// Where a panic of a server's reader or writer is logged, once the bridge has one.
+    log: Mutex<Option<Arc<LogWriter>>>,
 }
+
+/// What a request is told when the pool has been shut down.
+const SHUT_DOWN: &str = "worker pool shut down";
 
 impl WorkerPool {
     pub fn new() -> WorkerPool {
         WorkerPool {
             inner: Mutex::new(None),
+            starting: Mutex::new(()),
             next_id: AtomicU64::new(1),
             next_server: AtomicU64::new(1),
             closed: AtomicBool::new(false),
+            log: Mutex::new(None),
         }
+    }
+
+    /// Where the panic of a reader or writer thread, of a server started from now on, is logged.
+    pub fn set_log(&self, log: Arc<LogWriter>) {
+        *lock(&self.log) = Some(log);
     }
 
     /// Whether a server process is held, running or not yet noticed to have ended.
@@ -256,7 +359,9 @@ impl WorkerPool {
         lock(&self.inner).is_some()
     }
 
-    /// Stops the server and refuses every later request. No process is left running.
+    /// Stops the server and refuses every later request. No process is left running: a start that
+    /// is still making its server is not waited for, and stops that server itself once it has it
+    /// (see the module's text).
     pub fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
         let taken = lock(&self.inner).take();
@@ -271,20 +376,32 @@ impl WorkerPool {
     }
 
     fn ensure_server(&self, launch: Launch<'_>) -> Result<Arc<Server>, String> {
-        let mut guard = lock(&self.inner);
+        let _start = lock(&self.starting);
         if self.closed.load(Ordering::SeqCst) {
-            return Err("worker pool shut down".to_string());
+            return Err(SHUT_DOWN.to_string());
         }
-        if let Some(server) = guard.as_ref() {
-            if !server.dead.load(Ordering::SeqCst) {
-                return Ok(Arc::clone(server));
+        let old = {
+            let mut held = lock(&self.inner);
+            match held.as_ref() {
+                Some(server) if !server.dead.load(Ordering::SeqCst) => {
+                    return Ok(Arc::clone(server));
+                }
+                _ => held.take(),
             }
-        }
-        if let Some(old) = guard.take() {
+        };
+        if let Some(old) = old {
             old.stop();
         }
         let server = Arc::new(self.spawn_server(launch)?);
-        *guard = Some(Arc::clone(&server));
+        let mut held = lock(&self.inner);
+        // Looked at under the lock a shutdown takes after it set the flag: either the shutdown
+        // took the lock first, and the flag is seen here, or it comes after and finds the server.
+        if self.closed.load(Ordering::SeqCst) {
+            drop(held);
+            server.stop();
+            return Err(SHUT_DOWN.to_string());
+        }
+        *held = Some(Arc::clone(&server));
         Ok(server)
     }
 
@@ -301,35 +418,10 @@ impl WorkerPool {
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let dead = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
+        let log = lock(&self.log).clone();
         {
-            let pending = Arc::clone(&pending);
-            let dead = Arc::clone(&dead);
-            thread::spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    let Ok(line) = line else { break };
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let parsed: ServeResponse = match serde_json::from_str(trimmed) {
-                        Ok(value) => value,
-                        Err(err) => {
-                            dead.store(true, Ordering::SeqCst);
-                            fail_all_pending(
-                                &pending,
-                                Unanswered::lost(format!("worker server parse error: {err}")),
-                            );
-                            break;
-                        }
-                    };
-                    let tx = lock(&pending).remove(&parsed.id);
-                    if let Some(tx) = tx {
-                        let _ = tx.send(Ok(parsed));
-                    }
-                }
-                dead.store(true, Ordering::SeqCst);
-                fail_all_pending(&pending, Unanswered::lost("worker server exited"));
-            });
+            let (pending, dead, log) = (Arc::clone(&pending), Arc::clone(&dead), log.clone());
+            thread::spawn(move || serve_reader(stdout, &pending, &dead, log.as_deref()));
         }
         // Nothing reads the server's standard error: drain it so a chatty server never blocks.
         thread::spawn(move || {
@@ -340,7 +432,9 @@ impl WorkerPool {
             let pending = Arc::clone(&pending);
             let dead = Arc::clone(&dead);
             let stopped = Arc::clone(&stopped);
-            thread::spawn(move || write_jobs(&mut stdin, &jobs, &pending, &dead, &stopped));
+            thread::spawn(move || {
+                serve_writer(&mut stdin, &jobs, &pending, &dead, &stopped, log.as_deref())
+            });
         }
         Ok(Server {
             id: self.next_server.fetch_add(1, Ordering::SeqCst),
@@ -378,7 +472,7 @@ impl WorkerPool {
         deadline: Duration,
     ) -> Result<Reply, String> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err("worker pool shut down".to_string());
+            return Err(SHUT_DOWN.to_string());
         }
         let allow_retry = !serve_request_is_write(sub_args);
         for attempt in 0..2 {
@@ -566,6 +660,150 @@ mod tests {
         let server = current(&pool);
         drop(pool);
         assert!(lock(&server.group).try_wait().unwrap().is_some());
+    }
+
+    // --- a shutdown and a start that is still making the server --------------------------------
+
+    /// A launch that is held where the process is made, until the test lets it go (or six seconds
+    /// have passed), and then starts an idle server and says which process that is.
+    struct HeldLaunch {
+        inside: mpsc::Receiver<()>,
+        go: mpsc::Sender<()>,
+        pid: Arc<Mutex<Option<u32>>>,
+    }
+
+    impl HeldLaunch {
+        fn new() -> (
+            HeldLaunch,
+            impl Fn() -> Result<Started, String> + Send + Sync + 'static,
+        ) {
+            let (inside_tx, inside) = mpsc::channel();
+            let (go, go_rx) = mpsc::channel::<()>();
+            let pid = Arc::new(Mutex::new(None));
+            let made = Arc::clone(&pid);
+            let (inside_tx, go_rx) = (Mutex::new(inside_tx), Mutex::new(go_rx));
+            let launch = move || {
+                let _ = lock(&inside_tx).send(());
+                let _ = lock(&go_rx).recv_timeout(Duration::from_secs(6));
+                let started = launch_idle()?;
+                *lock(&made) = Some(started.group.pid());
+                Ok(started)
+            };
+            (HeldLaunch { inside, go, pid }, launch)
+        }
+
+        fn wait_inside(&self) {
+            self.inside
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the launch was never started");
+        }
+
+        fn release(&self) {
+            let _ = self.go.send(());
+        }
+
+        /// Whether the process the launch made is gone: a probe with signal 0, which sends nothing.
+        fn process_is_gone(&self) -> bool {
+            let pid = lock(&self.pid).expect("the launch made its process");
+            // SAFETY: signal 0 only asks whether the process exists.
+            unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
+        }
+    }
+
+    /// The server a start makes after the shutdown is stopped by that start, and the shutdown did
+    /// not wait for it: it returns while the launch is still held.
+    #[test]
+    fn a_shutdown_does_not_wait_for_a_start_that_is_making_its_server_and_the_start_ends_its_server(
+    ) {
+        let pool = Arc::new(WorkerPool::new());
+        let (held, launch) = HeldLaunch::new();
+        let starter = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || pool.warm(&launch))
+        };
+        held.wait_inside();
+
+        let begun = Instant::now();
+        pool.shutdown();
+        let took = begun.elapsed();
+        assert!(
+            took < Duration::from_secs(2),
+            "the shutdown waited for the start: {took:?}"
+        );
+        assert!(!pool.has_server(), "no server is held yet");
+
+        held.release();
+        let started = starter.join().unwrap();
+        assert_eq!(started.unwrap_err(), "worker pool shut down");
+        assert!(!pool.has_server(), "the start did not keep its server");
+        assert!(held.process_is_gone(), "the start ended the server it made");
+    }
+
+    /// The other order: the start has made its server and handed it out when the shutdown comes,
+    /// and the shutdown stops what it finds.
+    #[test]
+    fn a_shutdown_after_a_start_stops_the_server_the_start_made() {
+        let pool = WorkerPool::new();
+        pool.warm(&launch_idle).unwrap();
+        let server = current(&pool);
+        pool.shutdown();
+        assert!(!pool.has_server());
+        assert!(lock(&server.group).try_wait().unwrap().is_some());
+        let launches = std::sync::atomic::AtomicUsize::new(0);
+        let counted = || {
+            launches.fetch_add(1, Ordering::SeqCst);
+            launch_idle()
+        };
+        assert_eq!(
+            pool.warm(&counted).unwrap_err(),
+            "worker pool shut down",
+            "nothing starts after a shutdown"
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), 0, "no process was made");
+    }
+
+    /// A caller that waited for the start finds the pool shut down once the start is over, and
+    /// starts nothing.
+    #[test]
+    fn a_caller_that_waited_for_the_start_finds_the_pool_shut_down() {
+        let pool = Arc::new(WorkerPool::new());
+        let (held, launch) = HeldLaunch::new();
+        let first = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || pool.warm(&launch))
+        };
+        held.wait_inside();
+        let second = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || pool.warm(&launch_idle))
+        };
+        pool.shutdown();
+        held.release();
+        assert_eq!(first.join().unwrap().unwrap_err(), "worker pool shut down");
+        assert_eq!(second.join().unwrap().unwrap_err(), "worker pool shut down");
+        assert!(!pool.has_server());
+        assert!(held.process_is_gone());
+    }
+
+    /// The pool is dropped when the last handle goes, and a start holds a handle, so a drop never
+    /// finds a start under way: it finds the server the start left, and stops it.
+    #[test]
+    fn the_last_handle_dropping_after_a_start_stops_the_server_the_start_left() {
+        let pool = Arc::new(WorkerPool::new());
+        let (held, launch) = HeldLaunch::new();
+        let starter = {
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || pool.warm(&launch))
+        };
+        held.wait_inside();
+        // Not the last handle: the start holds the other one, and nothing is stopped.
+        drop(pool);
+        held.release();
+        starter.join().unwrap().unwrap();
+        assert!(
+            held.process_is_gone(),
+            "the last handle's drop stopped the server"
+        );
     }
 
     // --- the writer thread's loop, with writers that fail as a test says ---------------------
@@ -772,5 +1010,179 @@ mod tests {
             told_why(&answers[0]),
             Some(("worker server exited".to_string(), true))
         );
+    }
+
+    // --- a panic in the reader or the writer of a server -------------------------------------
+
+    /// Keeps every line the log is given.
+    struct Lines(Arc<Mutex<Vec<String>>>);
+
+    impl crate::log::LogOutput for Lines {
+        fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+            lock(&self.0).push(line.to_string());
+            Ok(())
+        }
+    }
+
+    fn a_log() -> (Arc<LogWriter>, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let log = LogWriter::with_output(
+            Ok(Box::new(Lines(Arc::clone(&lines)))),
+            "the test log",
+            crate::log::Level::Info,
+            Arc::new(crate::clock::SystemClock),
+            Box::new(|_| {}),
+        );
+        (log, lines)
+    }
+
+    /// A pipe whose write panics, as any code that the writer runs may.
+    struct PanickingPipe;
+
+    impl Write for PanickingPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            panic!("the pipe's write panicked");
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A server's output whose read panics.
+    struct PanickingOutput;
+
+    impl Read for PanickingOutput {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the output's read panicked");
+        }
+    }
+
+    /// `texts` as requests 1, 2, ... that wait for an answer, and the writer's queue holding the
+    /// lines of those in `queued`.
+    fn waiting(texts: &[&str], queued: &[u64]) -> (Vec<Answer>, Pending, Receiver<WriteJob>) {
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (writer, jobs) = mpsc::channel();
+        let mut answers = Vec::new();
+        for (n, text) in texts.iter().enumerate() {
+            let id = n as u64 + 1;
+            let (tx, rx) = mpsc::channel();
+            lock(&pending).insert(id, tx);
+            answers.push(rx);
+            if queued.contains(&id) {
+                writer
+                    .send(WriteJob {
+                        id,
+                        line: format!("{text}\n").into_bytes(),
+                        abandoned: Arc::new(AtomicBool::new(false)),
+                    })
+                    .unwrap();
+            }
+        }
+        (answers, pending, jobs)
+    }
+
+    #[test]
+    fn a_writer_that_panics_ends_its_server_and_answers_every_request_that_waits() {
+        let (log, lines) = a_log();
+        // Request 1 is being written when the panic comes, 2 is queued behind it, 3 was sent
+        // and waits for its answer.
+        let (answers, pending, jobs) = waiting(&["one", "two", "three"], &[1, 2]);
+        let dead = AtomicBool::new(false);
+        serve_writer(
+            &mut PanickingPipe,
+            &jobs,
+            &pending,
+            &dead,
+            &AtomicBool::new(false),
+            Some(&log),
+        );
+        assert!(dead.load(Ordering::SeqCst), "the server takes no more");
+        for answer in &answers {
+            assert_eq!(
+                told_why(answer),
+                Some(("worker server exited".to_string(), true))
+            );
+        }
+        assert!(lock(&pending).is_empty());
+        let lines = lock(&lines).join("\n");
+        assert!(
+            lines.contains("panicked while writing to the serve worker")
+                && lines.contains("the pipe's write panicked"),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn a_writer_that_panics_with_no_log_still_ends_its_server_and_answers_every_request() {
+        let (answers, pending, jobs) = waiting(&["one", "two"], &[1]);
+        let dead = AtomicBool::new(false);
+        serve_writer(
+            &mut PanickingPipe,
+            &jobs,
+            &pending,
+            &dead,
+            &AtomicBool::new(false),
+            None,
+        );
+        assert!(dead.load(Ordering::SeqCst));
+        for answer in &answers {
+            assert_eq!(
+                told_why(answer),
+                Some(("worker server exited".to_string(), true))
+            );
+        }
+    }
+
+    #[test]
+    fn a_reader_that_panics_ends_its_server_and_answers_every_request_that_waits() {
+        let (log, lines) = a_log();
+        let (answers, pending, _jobs) = waiting(&["one", "two"], &[]);
+        let dead = AtomicBool::new(false);
+        serve_reader(PanickingOutput, &pending, &dead, Some(&log));
+        assert!(dead.load(Ordering::SeqCst));
+        for answer in &answers {
+            assert_eq!(
+                told_why(answer),
+                Some(("worker server exited".to_string(), true))
+            );
+        }
+        let lines = lock(&lines).join("\n");
+        assert!(
+            lines.contains("panicked while reading from the serve worker")
+                && lines.contains("the output's read panicked"),
+            "{lines}"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_panics_with_no_log_still_ends_its_server_and_answers_every_request() {
+        let (answers, pending, _jobs) = waiting(&["one"], &[]);
+        let dead = AtomicBool::new(false);
+        serve_reader(PanickingOutput, &pending, &dead, None);
+        assert!(dead.load(Ordering::SeqCst));
+        assert_eq!(
+            told_why(&answers[0]),
+            Some(("worker server exited".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn a_reader_matches_answers_by_id_and_a_line_that_is_not_one_ends_the_server() {
+        let (answers, pending, _jobs) = waiting(&["one", "two", "three"], &[]);
+        let dead = AtomicBool::new(false);
+        let output = b"{\"id\":2,\"exit\":0,\"stdout\":\"ok\",\"stderr\":\"\"}\nnot json\n";
+        serve_reader(&output[..], &pending, &dead, None);
+        assert!(
+            matches!(answers[1].try_recv(), Ok(Ok(_))),
+            "request 2 was answered"
+        );
+        assert!(dead.load(Ordering::SeqCst));
+        let first = told_why(&answers[0]).expect("told");
+        assert!(
+            first.0.starts_with("worker server parse error"),
+            "{first:?}"
+        );
+        assert!(first.1);
     }
 }

@@ -27,6 +27,9 @@
 //! long without an end, the group is killed and the call ends as [`End::OutputLimit`], with
 //! nothing of the output given, so a cut-off output is never taken for a whole one.
 //!
+//! A child can also be entered in a [`Fleet`] when it starts ([`Command::in_fleet`]), which is how
+//! a quit ends the children of a Core without waiting for the threads that drive them.
+//!
 //! No descriptor of ours reaches a child but its standard three. Between the fork and the
 //! program's start every descriptor above them is marked close-on-exec (see [`Command::start`]),
 //! so a pipe or a socket any thread of the app made, and has not yet marked itself, is closed in
@@ -38,6 +41,7 @@
 
 mod drive;
 pub mod env;
+mod fleet;
 mod group;
 pub mod path;
 
@@ -55,6 +59,9 @@ use std::time::Duration;
 use crate::worker_env::WorkerEnv;
 
 pub use drive::{End, Finished, RunOptions, DRAIN_GRACE, GENTLE_GRACE, OUTPUT_LIMIT, STDERR_KEEP};
+pub use fleet::Fleet;
+#[doc(hidden)]
+pub use fleet::StartStage;
 pub use group::Group;
 /// The write end of a long-lived child's standard input, for the one caller that keeps one.
 pub use std::process::ChildStdin;
@@ -97,6 +104,9 @@ pub enum SpawnError {
     Start(io::Error),
     /// Waiting for the child or reading its output failed.
     Io(io::Error),
+    /// The [`Fleet`] the child was to be entered in is closed: Arbor is quitting, and no child
+    /// starts any more.
+    Quitting,
 }
 
 impl fmt::Display for SpawnError {
@@ -104,6 +114,7 @@ impl fmt::Display for SpawnError {
         match self {
             SpawnError::Refused(message) => f.write_str(message),
             SpawnError::Start(e) | SpawnError::Io(e) => write!(f, "{e}"),
+            SpawnError::Quitting => f.write_str("Arbor is quitting."),
         }
     }
 }
@@ -125,6 +136,8 @@ pub struct Command {
     path: Option<OsString>,
     stdin: Stdin,
     refused: Option<String>,
+    /// The fleet the child is entered in, and whether a quit spares it.
+    fleet: Option<(Fleet, bool)>,
 }
 
 impl fmt::Debug for Command {
@@ -160,7 +173,16 @@ impl Command {
             path: None,
             stdin: Stdin::Null,
             refused: None,
+            fleet: None,
         }
+    }
+
+    /// Enters the child in `fleet` when it starts, so a quit can end it. `spared` is for a commit
+    /// or a sync, which a quit lets finish (see [`Fleet`]). A child that is started after the
+    /// fleet closed is not made: the start fails as [`SpawnError::Quitting`].
+    pub fn in_fleet(mut self, fleet: &Fleet, spared: bool) -> Command {
+        self.fleet = Some((fleet.clone(), spared));
+        self
     }
 
     pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Command {
@@ -343,7 +365,19 @@ impl Command {
         // A `fork` while another thread is in the first use of the system's notification library
         // kills the child inside `fork` (see the crate's `fork_ready` module).
         crate::fork_ready::before_fork();
-        let mut child = command.spawn().map_err(SpawnError::Start)?;
+        // The one call that starts the child: a fleet, when there is one, makes it and enters it,
+        // so a close that comes meanwhile does not miss it.
+        let mut start = || command.spawn();
+        let (mut child, lease) = match &self.fleet {
+            Some((fleet, spared)) => {
+                let (child, lease) = fleet.start(*spared, start).map_err(|error| match error {
+                    fleet::StartError::Closed => SpawnError::Quitting,
+                    fleet::StartError::Spawn(e) => SpawnError::Start(e),
+                })?;
+                (child, Some(lease))
+            }
+            None => (start().map_err(SpawnError::Start)?, None),
+        };
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -351,7 +385,7 @@ impl Command {
             Stdin::Bytes(bytes) => bytes,
             _ => Vec::new(),
         };
-        let group = group::Group::new(child);
+        let group = group::Group::new(child, lease);
         match (stdout, stderr) {
             (Some(stdout), Some(stderr)) => Ok(Started {
                 group,

@@ -244,6 +244,51 @@ pub fn workspace_sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The text of the argument that starts at `from` in `code` (the byte just after a call's `(`):
+/// up to the `,` or the closing `)` that ends it, with nested brackets kept whole.
+pub fn first_argument(code: &str, from: usize) -> &str {
+    let mut depth = 0_usize;
+    for (offset, c) in code[from..].char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => return &code[from..from + offset],
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => return &code[from..from + offset],
+            _ => {}
+        }
+    }
+    &code[from..]
+}
+
+/// What each struct literal `owner { … }` in `code` gives its field `field`: the text of the value
+/// after `field:`, or the field's own name for a field given by a variable of that name (`files,`).
+/// Whitespace is taken out first, so the literal is found however the source is laid out.
+pub fn field_values(code: &str, owner: &str, field: &str) -> Vec<String> {
+    let squeezed: String = code.split_whitespace().collect();
+    let mut found = Vec::new();
+    for (at, _) in squeezed.match_indices(&format!("{owner}{{")) {
+        if squeezed[..at].chars().next_back().is_some_and(is_ident) {
+            continue;
+        }
+        let mut rest = &squeezed[at + owner.len() + 1..];
+        // The literal's items, each up to its own top-level comma, until the brace that closes it.
+        loop {
+            let item = first_argument(&squeezed, squeezed.len() - rest.len());
+            if item == field {
+                found.push(field.to_string());
+            } else if let Some(value) = item.strip_prefix(&format!("{field}:")) {
+                found.push(value.to_string());
+            }
+            let after = &rest[item.len()..];
+            match after.chars().next() {
+                Some(',') => rest = &after[1..],
+                _ => break,
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +344,24 @@ mod tests {
     fn string_literals_gives_the_texts_of_literals_and_not_of_comments() {
         let source = "let a = \"x/y\"; // \"no\"\nlet b = r#\"p \"q\" r\"#; let c = '\"'; f(\"z\")";
         assert_eq!(string_literals(source), ["x/y", "p \"q\" r", "z"]);
+    }
+
+    #[test]
+    fn first_argument_and_field_values_read_one_argument_and_one_field_whole() {
+        let code = "f(a.join(b, c), d)";
+        assert_eq!(first_argument(code, 2), "a.join(b, c)");
+        assert_eq!(first_argument("g(x)", 2), "x");
+        let literal = "let c = Config { hub, files: s.dir.path().join(\"a\"), lines };";
+        let literal = code_only(literal);
+        assert_eq!(
+            field_values(&literal, "Config", "files"),
+            ["s.dir.path().join(\"\")"]
+        );
+        // Another struct's field of the same name, and a longer name that ends in it, are not it.
+        let other = code_only("Other { files: x }; Config { profiles: y }");
+        assert_eq!(
+            field_values(&other, "Config", "files"),
+            Vec::<String>::new()
+        );
     }
 }

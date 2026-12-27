@@ -4,6 +4,8 @@ use std::io;
 use std::process::{Child, ExitStatus};
 use std::time::{Duration, Instant};
 
+use super::fleet::Lease;
+
 /// How often [`Group::stop_gently`] looks for the leader's end while it waits for it.
 const GENTLE_STEP: Duration = Duration::from_millis(5);
 
@@ -14,19 +16,25 @@ const GENTLE_STEP: Duration = Duration::from_millis(5);
 /// number is free to be given to some other process. [`Group::kill`] does nothing from then on,
 /// and dropping the value kills the group and waits, so no path leaves a running child or a
 /// zombie behind.
+///
+/// A child that was entered in a [`super::Fleet`] is taken out of it before its leader is waited
+/// for, whichever way the wait comes: the fleet signals only numbers that are still entered, and
+/// a number is ours only until the leader is waited for.
 pub struct Group {
     child: Child,
     pid: libc::pid_t,
     status: Option<ExitStatus>,
+    lease: Option<Lease>,
 }
 
 impl Group {
-    pub(super) fn new(child: Child) -> Group {
+    pub(super) fn new(child: Child, lease: Option<Lease>) -> Group {
         let pid = child.id() as libc::pid_t;
         Group {
             child,
             pid,
             status: None,
+            lease,
         }
     }
 
@@ -37,6 +45,10 @@ impl Group {
     /// The exit status if the leader has ended, which also waits for it.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         if self.status.is_none() {
+            if self.lease.is_some() && !leader_has_ended(self.pid) {
+                return Ok(None);
+            }
+            self.lease = None;
             self.status = self.child.try_wait()?;
         }
         Ok(self.status)
@@ -46,6 +58,11 @@ impl Group {
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         if let Some(status) = self.status {
             return Ok(status);
+        }
+        if self.lease.is_some() {
+            // Seen to have ended, and not yet waited for: its number is still ours.
+            wait_for_end(self.pid);
+            self.lease = None;
         }
         let status = self.child.wait()?;
         self.status = Some(status);
@@ -101,7 +118,7 @@ impl Drop for Group {
     fn drop(&mut self) {
         if self.status.is_none() {
             self.kill();
-            let _ = self.child.wait();
+            let _ = self.wait();
         }
     }
 }
@@ -128,6 +145,33 @@ fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
     // answers ESRCH, which is the outcome wanted.
     unsafe {
         libc::killpg(pgid, signal);
+    }
+}
+
+/// Waits until the process `pid`, a child of ours, has ended, without waiting for it: it stays a
+/// zombie, so its number is still reserved for it. Returns at once for a process that is not (or
+/// no longer) a child of ours.
+fn wait_for_end(pid: libc::pid_t) {
+    loop {
+        // SAFETY: an all-zero `siginfo_t` is a valid value, and `waitid` stores into the one it is
+        // given.
+        let result = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return;
+        }
+        // A signal that interrupted the wait asks for another; anything else (ECHILD) means there
+        // is nothing to wait for.
+        if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return;
+        }
     }
 }
 

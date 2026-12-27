@@ -42,6 +42,7 @@ use serde_json::Value;
 use crate::auth_cache::{AuthCache, Finish};
 use crate::error::ApiError;
 use crate::events::{CoreEvent, EventSink};
+use crate::guard;
 use crate::log::{Level, LogWriter};
 use crate::python::rules::worker_deadline;
 use crate::python::PythonBridge;
@@ -226,8 +227,11 @@ impl SignIn {
             if self.wake().stopped {
                 return;
             }
-            let provider = effective_provider(&settings.current());
-            self.spawn_check(provider);
+            // One round's panic is logged and the next round goes on.
+            guard::catch_event(&self.log, "starting a sign-in check", || {
+                let provider = effective_provider(&settings.current());
+                self.spawn_check(provider);
+            });
             let end = Instant::now() + every;
             let mut wake = self.wake();
             loop {
@@ -258,7 +262,9 @@ impl SignIn {
             .name("arbor-signin-check".into())
             .spawn(move || {
                 let _counted = Counted(&me.checks);
-                me.check(&provider, SignInCheck::Background);
+                guard::catch_event(&me.log, "checking a provider's sign-in", || {
+                    me.check(&provider, SignInCheck::Background);
+                });
             });
         if let Err(error) = spawned {
             // The closure was dropped with its count.

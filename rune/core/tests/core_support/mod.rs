@@ -290,6 +290,9 @@ pub struct Running {
     pub events: Arc<Events>,
     pub secrets: Arc<MemorySecretStore>,
     pub core: Arc<Core>,
+    /// The bridge Core runs the worker through, a handle to the same one: for a test that makes a
+    /// call to the worker itself.
+    pub bridge: PythonBridge,
 }
 
 /// What a Core is started with, apart from the scratch folder.
@@ -314,6 +317,13 @@ pub struct Setup {
     pub main: Option<arbor_core::MainThread>,
     /// Core's waits, when not the fast ones.
     pub timings: Option<arbor_core::Timings>,
+    /// What Core keeps its keys in, when not `secrets`.
+    pub secret_store: Option<Arc<dyn arbor_core::SecretStore>>,
+    /// What Core tells the user through, when the test wants to read it.
+    pub notifier: Option<Arc<crate::common::RecordingNotifier>>,
+    /// Whether the persistent `serve` worker runs. Off for most tests, which want every call to be
+    /// a one-shot worker they can count; on for a test of what the quit does to the `serve` worker.
+    pub serve: bool,
 }
 
 impl Setup {
@@ -331,7 +341,31 @@ impl Setup {
             dictation: None,
             main: None,
             timings: None,
+            secret_store: None,
+            notifier: None,
+            serve: false,
         }
+    }
+
+    /// The persistent `serve` worker runs, as it does in the app: Core starts it ahead of the first
+    /// call and every short call that it serves goes to it. The stand-in worker is then asked to
+    /// `serve`, and the test's body answers that.
+    pub fn with_serve(mut self) -> Setup {
+        self.serve = true;
+        self
+    }
+
+    /// Core tells the user through `notifier`, which the test keeps a clone of.
+    pub fn with_notifier(mut self, notifier: Arc<crate::common::RecordingNotifier>) -> Setup {
+        self.notifier = Some(notifier);
+        self
+    }
+
+    /// Core keeps its keys in `store`, which a test can make fail in its own ways. The keys of
+    /// `secrets` are not used then.
+    pub fn with_secret_store(mut self, store: Arc<dyn arbor_core::SecretStore>) -> Setup {
+        self.secret_store = Some(store);
+        self
     }
 
     /// Core is given these stand-ins for the system's dictation.
@@ -401,13 +435,14 @@ impl Setup {
             Watcher::Fake(watch) => watch.clone(),
             Watcher::System => FakeWatch::new(),
         };
-        let (scratch, events, secrets, core) = self.start_unguarded()?;
+        let (scratch, events, secrets, core, bridge) = self.start_with_bridge()?;
         Ok(Running {
             watch,
             scratch,
             events,
             secrets,
             core,
+            bridge,
         })
     }
 
@@ -416,6 +451,24 @@ impl Setup {
     pub fn start_unguarded(
         self,
     ) -> Result<(Scratch, Arc<Events>, Arc<MemorySecretStore>, Arc<Core>), ApiError> {
+        let (scratch, events, secrets, core, _bridge) = self.start_with_bridge()?;
+        Ok((scratch, events, secrets, core))
+    }
+
+    /// [`Setup::start_unguarded`], and a handle to the bridge Core runs the worker through.
+    #[allow(clippy::type_complexity)]
+    pub fn start_with_bridge(
+        self,
+    ) -> Result<
+        (
+            Scratch,
+            Arc<Events>,
+            Arc<MemorySecretStore>,
+            Arc<Core>,
+            PythonBridge,
+        ),
+        ApiError,
+    > {
         if let Some(settings) = &self.settings {
             write_settings(&self.scratch, settings);
         }
@@ -425,10 +478,21 @@ impl Setup {
         let body = format!("here='{}'\n{}", self.scratch.root.display(), self.worker);
         let program = sh(&self.scratch.root, "worker", &body);
         let mut config = test_config(&self.scratch, events.clone());
-        config.python = PythonBridge::for_test(&self.scratch.decoy_home)
-            .with_worker_command(program, Vec::new())
-            .without_serve();
-        config.secrets = secrets.clone();
+        let bridge = PythonBridge::for_test(&self.scratch.decoy_home)
+            .with_worker_command(program, Vec::new());
+        config.python = if self.serve {
+            bridge
+        } else {
+            bridge.without_serve()
+        };
+        let bridge = config.python.clone();
+        if let Some(notifier) = self.notifier {
+            config.notifier = notifier;
+        }
+        config.secrets = match self.secret_store {
+            Some(store) => store,
+            None => secrets.clone(),
+        };
         config.block_remote_api = self.block_remote_api;
         if let Some(every) = self.auth_refresh {
             config.timings.auth_refresh = every;
@@ -454,7 +518,7 @@ impl Setup {
                 panic!("a test of dictation uses the fake watcher")
             }
         };
-        Ok((self.scratch, events, secrets, core))
+        Ok((self.scratch, events, secrets, core, bridge))
     }
 }
 
@@ -561,6 +625,13 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // A test that failed with a stand-in commit or sync still waiting: the shutdown below
+            // waits for such a child up to the ceiling, which a test may have set to an hour, and a
+            // program killed in the meantime would leave the child behind. The fleet signals only
+            // the groups it started itself.
+            self.core.fleet().kill_all();
+        }
         self.core.shutdown();
         // A setup that was left waiting would otherwise outlive the test.
         self.watch.release();

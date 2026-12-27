@@ -212,6 +212,23 @@ fn uses_the_member_files(source: &str) -> bool {
 /// What `source`, a file of this crate called `name`, does that a source that works on libraries
 /// must not. `name` is relative to the crate: `src/...` or `tests/...`.
 fn problems(name: &str, source: &str) -> Vec<String> {
+    path_problems(name, source, true)
+}
+
+/// [`problems`] for a source that makes no library but a file of its own (the pending-writes
+/// store's): the same ways to a folder outside the scratch folder are refused, and it must name a
+/// `Scratch` for the folder instead of a library helper.
+fn store_problems(name: &str, source: &str) -> Vec<String> {
+    let mut found = path_problems(name, source, false);
+    if name.starts_with("tests/") && word_positions(&code_only(source), "Scratch").is_empty() {
+        found.push(format!(
+            "{name} opens the pending-writes store with no `Scratch` folder to put it in"
+        ));
+    }
+    found
+}
+
+fn path_problems(name: &str, source: &str, makes_libraries: bool) -> Vec<String> {
     let code = code_only(source);
     let mut found = Vec::new();
     for word in BANNED_WORDS {
@@ -243,9 +260,10 @@ fn problems(name: &str, source: &str) -> Vec<String> {
             }
         }
         found.extend(paths_from_literals(name, &code));
-        if !["library_in", "assert_library_is_scratch"]
-            .iter()
-            .any(|helper| !word_positions(&code, helper).is_empty())
+        if makes_libraries
+            && !["library_in", "assert_library_is_scratch"]
+                .iter()
+                .any(|helper| !word_positions(&code, helper).is_empty())
         {
             found.push(format!(
                 "{name} never makes or checks a library with `library_in` or `assert_library_is_scratch`"
@@ -1247,4 +1265,81 @@ fn the_scan_reads_a_test_of_the_member_files_and_refuses_a_library_of_its_own() 
         "let root = library_in(&scratch, \"a\"); let threads = ChatThreads { names, clock }; \
                   let _ = threads.list(&root, \"Biology\");";
     assert_eq!(problems("tests/a.rs", helper), Vec::<String>::new());
+}
+
+/// Words that show a source uses the pending-writes store, whose file is the owner's grades: a test
+/// that opens it puts it in a folder of its `Scratch`, by the same rules as a library.
+const STORE_WORDS: [&str; 2] = ["PendingWrites", "pending_writes"];
+
+#[test]
+fn tests_that_use_the_pending_writes_store_open_it_in_a_folder_of_their_scratch() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_files_under(&manifest.join("tests"), &mut files);
+    let mut users = Vec::new();
+    let mut found = Vec::new();
+    for file in files {
+        let name = file.strip_prefix(manifest).unwrap().display().to_string();
+        let source = fs::read_to_string(&file).unwrap();
+        // The scan's own planted texts and tables name the words in strings, which are blanked.
+        if !names_any(&source, &STORE_WORDS) {
+            continue;
+        }
+        found.extend(store_problems(&name, &source));
+        users.push(name);
+    }
+    assert!(found.is_empty(), "{found:#?}");
+    assert!(
+        users.iter().any(|user| user == "tests/pending_writes.rs"),
+        "the scan does not read the tests of the store: {users:?}"
+    );
+}
+
+/// A test that opens the store in the owner's own settings folder, as someone could write it by
+/// accident.
+const BYPASS_STORE: &str = r#"
+mod common;
+use arbor_core::PendingWrites;
+
+fn by_accident(log: Arc<LogWriter>) {
+    let theirs = PathBuf::from("/Users/someone/Library/Application Support/arbor/rune-pending-writes.json");
+    let store = PendingWrites::open(theirs, log);
+}
+"#;
+
+#[test]
+fn the_scan_refuses_a_pending_writes_file_of_ones_own_and_passes_one_in_the_scratch_folder() {
+    assert!(names_any(BYPASS_STORE, &STORE_WORDS));
+    let found = store_problems("tests/bypass.rs", BYPASS_STORE);
+    for reason in [
+        "makes a path with PathBuf::from",
+        "has the path \"/Users/someone",
+        "no `Scratch` folder",
+    ] {
+        assert!(
+            found.iter().any(|f| f.contains(reason)),
+            "{reason}: {found:?}"
+        );
+    }
+    // The environment's folders are no better.
+    let temp = "mod common;\nfn f(log: Arc<LogWriter>) { let s = Scratch::new(); \
+                let _ = PendingWrites::open(std::env::temp_dir().join(\"p.json\"), log); }";
+    let found = store_problems("tests/bypass.rs", temp);
+    assert!(
+        found.iter().any(|f| f.contains("names temp_dir")),
+        "{found:?}"
+    );
+    assert!(found.iter().any(|f| f.contains("names env")), "{found:?}");
+    // A folder of the scratch alone passes.
+    let right = "let scratch = Scratch::new();\n\
+                 let store = PendingWrites::open(scratch.dir.path().join(\"p.json\"), log);";
+    assert_eq!(store_problems("tests/a.rs", right), Vec::<String>::new());
+    // Mentions in comments, strings and a module declaration are no use of it.
+    for not_read in [
+        "// PendingWrites::open(path)\nlet s = \"pending_writes\";",
+        "pub mod pending_writes;",
+        "pub use pending_writes::PendingWrites;",
+    ] {
+        assert!(!names_any(not_read, &STORE_WORDS), "read: {not_read}");
+    }
 }

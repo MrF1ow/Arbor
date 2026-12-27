@@ -448,3 +448,28 @@ fn arbor_repo_dir_env_wins_over_walk() {
     let built_from = repo_dir(None);
     assert!(text("").contains(&format!("repo={}\n", built_from.display())));
 }
+
+#[test]
+fn a_quit_lets_a_commit_and_a_sync_finish_and_nothing_that_only_reads_or_can_run_again() {
+    use arbor_core::python::rules::spared_at_quit;
+    for spared in [
+        args(&["commit-written", "--root", "/r", "--no-sync", "--", "a.md"]),
+        args(&["sync", "--root", "/r"]),
+        args(&["sync", "--root", "/r", "--if-enabled"]),
+    ] {
+        assert!(spared_at_quit(&spared), "{spared:?}");
+    }
+    for ended in [
+        args(&["sync", "--show", "--root", "/r"]),
+        args(&["sync", "--root", "/r", "--show"]),
+        args(&["library-show", "--root", "/r"]),
+        args(&["study-progress", "--root", "/r"]),
+        args(&["update", "--root", "/r"]),
+        args(&["generate"]),
+        args(&["check-auth"]),
+        args(&["list-models"]),
+        args(&[]),
+    ] {
+        assert!(!spared_at_quit(&ended), "{ended:?}");
+    }
+}

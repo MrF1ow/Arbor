@@ -7,10 +7,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use arbor_core::process::Fleet;
 use arbor_core::python::PythonBridge;
 use arbor_core::ErrorKind;
 use common::real::CLIS;
-use common::standin::{pid_in, sh, until_written, Fifo};
+use common::standin::{is_own_child, pid_in, sh, until_written, wait_until_dead, Bridges, Fifo};
 use common::Scratch;
 
 const PROMPT: Duration = Duration::from_secs(20);
@@ -20,6 +21,9 @@ const CHILD_GONE: Duration = Duration::from_secs(5);
 const NEEDED: &str = "The Python worker is needed until the port finishes: ";
 
 struct World {
+    /// Stopped when the test ends; a field is dropped in the order given, so before the scratch
+    /// folder goes.
+    bridges: Bridges,
     scratch: Scratch,
     home: PathBuf,
     repo: PathBuf,
@@ -49,6 +53,7 @@ impl World {
         .unwrap();
         sh(&home.join(".local/bin"), "uv", uv_body);
         World {
+            bridges: Bridges::default(),
             scratch,
             home,
             repo,
@@ -56,9 +61,16 @@ impl World {
     }
 
     fn bridge(&self) -> PythonBridge {
-        PythonBridge::for_test(&self.home)
-            .with_repo_dir(&self.repo)
-            .without_serve()
+        self.own(
+            PythonBridge::for_test(&self.home)
+                .with_repo_dir(&self.repo)
+                .without_serve(),
+        )
+    }
+
+    /// `bridge`, stopped when the test ends.
+    fn own(&self, bridge: PythonBridge) -> PythonBridge {
+        self.bridges.keep(bridge)
     }
 
     fn project(&self) -> String {
@@ -270,6 +282,40 @@ fn quitting_stops_a_sync_that_is_running() {
     ));
 }
 
+#[test]
+fn a_quit_that_cannot_wait_for_any_thread_ends_a_running_uv_sync_by_the_fleet_alone() {
+    let held = Scratch::new();
+    let started = Fifo::new(held.dir.path(), "sync-started");
+    let uv = UV.replace(
+        "  sync)\n",
+        &format!(
+            "  sync)\n    echo $$ > \"$home/sync-pid\"\n    echo x > '{}'\n    exec sleep 600\n",
+            started.path().display()
+        ),
+    );
+    let world = World::new(&uv);
+    let bridge = world.bridge();
+    let fleet = Fleet::new();
+    bridge.connect_fleet(fleet.clone());
+    let thread = {
+        let bridge = bridge.clone();
+        std::thread::spawn(move || bridge.run_json(&probe(), Duration::from_secs(900)))
+    };
+    started.wait(PROMPT);
+    let pid = pid_in(&world.home.join("sync-pid")).unwrap();
+    assert!(is_own_child(pid), "{pid} is not a child of this test");
+    // Entered, and not spared: a sync of the project is not a commit or sync of a library.
+    assert_eq!(fleet.counts(), (1, 0));
+    // The bridge is not asked to stop: only the fleet ends the sync.
+    assert!(fleet.close(PROMPT));
+    assert!(
+        wait_until_dead(pid, CHILD_GONE),
+        "uv sync outlived the quit"
+    );
+    assert!(thread.join().unwrap().is_err());
+    bridge.shutdown();
+}
+
 // --- the worker is not there -------------------------------------------------------------------
 
 #[test]
@@ -353,10 +399,12 @@ fn a_missing_uv_gives_the_needed_sentence_with_the_systems_error() {
 fn a_stand_in_command_needs_no_sync_and_no_project() {
     let world = World::new(UV);
     let script = common::standin::python(&world.home, "w.py", "print('{\"ok\": 1}')");
-    let bridge = PythonBridge::for_test(&world.home)
-        .with_repo_dir(world.scratch.dir.path().join("nowhere"))
-        .with_worker_command(script, Vec::new())
-        .without_serve();
+    let bridge = world.own(
+        PythonBridge::for_test(&world.home)
+            .with_repo_dir(world.scratch.dir.path().join("nowhere"))
+            .with_worker_command(script, Vec::new())
+            .without_serve(),
+    );
     assert_eq!(bridge.run_json(&probe(), PROMPT).unwrap()["ok"], 1);
     assert!(world.calls().is_empty());
     assert!(!bridge.is_synced());
@@ -485,9 +533,11 @@ fn a_test_bridge_refuses_the_real_worker_unless_its_home_holds_a_stand_in_for_ea
             put(&world, missing, form);
             let path = decoy_path(&world);
             // The serve worker is on: a call it answers would start `uv run … serve`.
-            let bridge = PythonBridge::for_test(&world.home)
-                .with_repo_dir(&world.repo)
-                .with_env("PATH", &path);
+            let bridge = world.own(
+                PythonBridge::for_test(&world.home)
+                    .with_repo_dir(&world.repo)
+                    .with_env("PATH", &path),
+            );
             let what = format!("{missing} as {form:?}");
             for (call, result) in each_call(&bridge) {
                 let error = result.expect_err(&format!("{what}: {call} went through"));
@@ -536,9 +586,11 @@ fn a_test_bridge_with_a_stand_in_worker_command_needs_none_of_the_tools() {
     // No real worker starts, so there is nothing to guard.
     let world = World::bare(UV);
     let script = common::standin::python(&world.home, "w.py", "print('{\"ok\": 1}')");
-    let bridge = PythonBridge::for_test(&world.home)
-        .with_worker_command(script, Vec::new())
-        .without_serve();
+    let bridge = world.own(
+        PythonBridge::for_test(&world.home)
+            .with_worker_command(script, Vec::new())
+            .without_serve(),
+    );
     assert_eq!(bridge.run_json(&probe(), PROMPT).unwrap()["ok"], 1);
 }
 
@@ -634,9 +686,11 @@ for line in sys.stdin:
 "#,
     );
     // The serve worker is on, and `library-show` is one of the commands it answers.
-    let bridge = PythonBridge::for_test(&world.home)
-        .with_repo_dir(&world.repo)
-        .with_env("PATH", &decoy_path(&world));
+    let bridge = world.own(
+        PythonBridge::for_test(&world.home)
+            .with_repo_dir(&world.repo)
+            .with_env("PATH", &decoy_path(&world)),
+    );
     let show = vec![
         "library-show".to_string(),
         "--root".to_string(),
@@ -978,7 +1032,10 @@ fn a_sync_nobody_waits_for_is_stopped_when_the_last_handle_of_its_bridge_goes() 
     let started = Fifo::new(held.dir.path(), "sync-started");
     let release = Fifo::new(held.dir.path(), "sync-release");
     let world = World::new(&held_uv(&started, &release));
-    let bridge = world.bridge();
+    // Not kept by the world, which would hold a handle of its own to stop the bridge at the end.
+    let bridge = PythonBridge::for_test(&world.home)
+        .with_repo_dir(&world.repo)
+        .without_serve();
     let token = arbor_core::process::CancelToken::new();
     let call = stream_in_thread(&bridge, &token);
     started.wait(PROMPT);

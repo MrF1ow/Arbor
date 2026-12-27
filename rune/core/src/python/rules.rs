@@ -31,6 +31,17 @@ pub fn worker_deadline(sub_args: &[String]) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Whether a quit lets this command finish: a `sync` that is not `--show` (which only reads) and
+/// `commit-written`. Killed in the middle, either leaves the library's git state half changed;
+/// every other command is read-only or can be run again.
+pub fn spared_at_quit(sub_args: &[String]) -> bool {
+    match sub_command(sub_args) {
+        "commit-written" => true,
+        "sync" => !sub_args.iter().any(|arg| arg == "--show"),
+        _ => false,
+    }
+}
+
 /// The six commands the persistent `serve` worker answers. Not `skill-index`: it can fetch over
 /// the network, and `serve` answers one request at a time.
 pub fn serve_eligible(sub_args: &[String]) -> bool {

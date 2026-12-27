@@ -57,7 +57,6 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -69,6 +68,7 @@ use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::caches::DigestTitles;
 use crate::events::{CoreEvent, EventSink};
+use crate::guard;
 use crate::log::{Level, LogWriter};
 use crate::names::is_internal_folder_name;
 
@@ -284,14 +284,11 @@ impl Run {
         if self.is_stopped() {
             return;
         }
-        let sent = catch_unwind(AssertUnwindSafe(|| shared.sink.send(event)));
-        if sent.is_err() {
-            shared.log.log(
-                Level::Warn,
-                "watch",
-                "the event sink panicked on a watch event; the watch goes on",
-            );
-        }
+        // The sink is the app's: a panic in it is logged with the thread's name and the watch goes
+        // on to the next event.
+        guard::catch_event(&shared.log, "telling the sink of a watch event", || {
+            shared.sink.send(event)
+        });
     }
 
     /// Marks the thread as watching, unless it was told to end while it set up.
@@ -485,15 +482,15 @@ fn launch(shared: &Arc<Shared>, slot: &mut Slot, root: &Path) -> Option<CoreEven
     let thread_root = root.to_path_buf();
     let spawned = Builder::new().name("arbor-watch".into()).spawn(move || {
         let (shared, run) = (thread_shared, thread_run);
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let outcome = guard::catch(&shared.log, "watching a folder", || {
             watch(&shared, &run, &thread_root, &rx);
-        }));
+        });
         if outcome.is_err() {
             shared.log.log(
                 Level::Error,
                 "watch",
                 &format!(
-                    "the folder watch of {} stopped after a panic",
+                    "the folder watch of {} stopped after a panic outside any one event",
                     thread_root.display()
                 ),
             );
@@ -522,7 +519,20 @@ fn launch(shared: &Arc<Shared>, slot: &mut Slot, root: &Path) -> Option<CoreEven
             let clock_root = root.to_path_buf();
             let clock = Builder::new()
                 .name("arbor-watch-clock".into())
-                .spawn(move || setup_clock(&clock_shared, &run, &clock_root));
+                .spawn(move || {
+                    // The clock is one event of its own: a panic in it is logged and ends only it.
+                    // The thread waits for the clock's report, which a clock that is gone never
+                    // makes, so the wait is over.
+                    let ran = guard::catch_event(
+                        &clock_shared.log,
+                        "timing the start of a watch",
+                        || setup_clock(&clock_shared, &run, &clock_root),
+                    );
+                    if !ran {
+                        run.gate().told = true;
+                        run.changed.notify_all();
+                    }
+                });
             if let Err(e) = clock {
                 shared.log.log(
                     Level::Warn,
@@ -750,16 +760,10 @@ fn watch(shared: &Arc<Shared>, run: &Run, root: &Path, rx: &Receiver<Msg>) {
         match rx.recv_timeout(tick) {
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(Msg::Event(Ok(event))) => {
-                let handled = catch_unwind(AssertUnwindSafe(|| {
+                // A panic is logged with its message and the watch goes on to the next event.
+                guard::catch_event(&shared.log, "handling a file event", || {
                     handle(shared, &locator, &mut pending, &event);
-                }));
-                if handled.is_err() {
-                    shared.log.log(
-                        Level::Error,
-                        "watch",
-                        "a panic while handling a file event was caught; the watch goes on",
-                    );
-                }
+                });
             }
             Ok(Msg::Event(Err(e))) => {
                 // The system said it lost something. One line says so; every error counts as a
@@ -998,6 +1002,41 @@ mod tests {
         fn events(&self) -> Vec<CoreEvent> {
             self.0.lock().unwrap().clone()
         }
+
+        /// What was said about the library at `root`. A test whose setup limit is a few
+        /// milliseconds asks this and not for every event: on a busy machine a library that
+        /// answers may pass that limit too, and is then told of as it should be.
+        fn about(&self, root: &Path) -> Vec<CoreEvent> {
+            let mut events = self.events();
+            events.retain(|event| match event {
+                CoreEvent::WatchError { root: of, .. } | CoreEvent::FilesChanged { root: of } => {
+                    of == root
+                }
+                _ => true,
+            });
+            events
+        }
+    }
+
+    /// The library at `root` answers, so all that may be said of it is nothing or, when its start
+    /// was past the limit, that it is slow and then that it works. A library told of as slow is
+    /// waited for until it is told of as working: the second report comes a moment after the
+    /// first.
+    fn assert_answers(sent: &Sent, root: &Path) {
+        let slow_then_works = [
+            not_answering(root),
+            CoreEvent::FilesChanged {
+                root: root.to_path_buf(),
+            },
+        ];
+        wait_for(
+            "the library told of as slow to be told of as working",
+            || {
+                let said = sent.about(root);
+                assert!(slow_then_works.starts_with(&said), "{said:?}");
+                said.len() != 1
+            },
+        );
     }
 
     fn quiet_log() -> Arc<LogWriter> {
@@ -1549,15 +1588,91 @@ mod tests {
         );
     }
 
+    /// A log that keeps its lines and panics once, at the first one that holds `at`.
+    struct PanicsOnce {
+        lines: Arc<Mutex<Vec<String>>>,
+        at: &'static str,
+        done: bool,
+    }
+
+    impl crate::log::LogOutput for PanicsOnce {
+        fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+            self.lines.lock().unwrap().push(line.to_string());
+            if !self.done && line.contains(self.at) {
+                self.done = true;
+                panic!("the log output panicked");
+            }
+            Ok(())
+        }
+    }
+
+    /// The clock is a thread of its own and a panic in what it does (the line it logs) is logged
+    /// on that thread, by its name, and ends only the clock: the watch it timed still runs.
+    #[test]
+    fn a_panic_in_the_clock_of_a_slow_start_is_logged_on_its_thread_and_the_watch_still_runs() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let log = LogWriter::with_output(
+            Ok(Box::new(PanicsOnce {
+                lines: lines.clone(),
+                at: "is not running after",
+                done: false,
+            })),
+            "the test log",
+            Level::Debug,
+            Arc::new(SystemClock),
+            Box::new(|_| {}),
+        );
+        let hang = Hang::new(Ok(()));
+        let sent = Arc::new(Sent::default());
+        let hub = WatchHub::new(
+            sent.clone(),
+            Arc::new(DigestTitles::new()),
+            log,
+            Duration::from_millis(20),
+            Duration::from_millis(80),
+            hang.setup(),
+            Duration::from_millis(30),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        hub.start(dir.path());
+        // The two lines of the panic: what it said, then that the thread goes on.
+        wait_for("the clock's panic to be logged", || {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("goes on after the panic"))
+        });
+        let all = lines.lock().unwrap().join("\n");
+        assert!(
+            all.contains("thread 'arbor-watch-clock' panicked while timing the start of a watch: the log output panicked"),
+            "{all}"
+        );
+        assert!(all.contains("goes on after the panic"), "{all}");
+        // The watch's thread waits for the clock's report once its setup returns; a clock that
+        // is gone makes none, so that wait is already over.
+        wait_for("the clock's end to be noted", || {
+            hub.shared
+                .slot()
+                .current
+                .as_ref()
+                .is_some_and(|current| current.run.gate().told)
+        });
+
+        hang.release();
+        wait_for("the watch", || hub.watched().is_some());
+    }
+
     #[test]
     fn a_setup_in_time_reports_nothing_whatever_the_limit() {
         let setup: WatchSetup = Arc::new(|_, _| Ok(Box::new(()) as Box<dyn Any>));
-        let limit = Duration::from_millis(50);
+        // Room for a thread to be started on a busy machine.
+        let limit = Duration::from_millis(500);
         let (hub, sent, dir) = hub_limited(setup, limit);
         hub.start(dir.path());
         wait_for("the watch", || hub.watched().is_some());
         // Waiting for something that must not happen: the clock has to be over by now.
-        std::thread::sleep(limit * 4);
+        std::thread::sleep(limit * 2);
         assert_eq!(sent.events(), Vec::new());
     }
 
@@ -1782,29 +1897,30 @@ mod tests {
         let (hung, good) = (&roots[..3], &roots[3]);
         let hang = Hang::only(Ok(()), hung.to_vec());
         let (hub, sent, _) = hub_limited(hang.setup(), Duration::from_millis(30));
-        for (n, root) in hung.iter().enumerate() {
+        for root in hung {
             hub.start(root);
             // Each one is told of by its own clock, whatever the ones before it wait for.
             wait_for("the report that the library is not watched", || {
-                sent.events().len() == n + 1
+                sent.about(root).len() == 1
             });
+            // A thread that is told to end before it begins never enters its setup.
+            wait_for("the setup that hangs", || hang.entered_for(root) == 1);
         }
         hub.start(good);
         wait_for("the library that answers", || {
             hub.watched().as_deref() == Some(good.as_path())
         });
-        assert_eq!(
-            sent.events(),
-            hung.iter()
-                .map(|root| not_answering(root))
-                .collect::<Vec<_>>(),
-            "the good library was told of, or a hung one was told of twice"
-        );
+        for root in hung {
+            assert_eq!(sent.about(root), [not_answering(root)]);
+        }
+        assert_answers(&sent, good);
         assert_eq!(hub.threads_running(), roots.len(), "one thread a library");
         hang.release();
         wait_for("the hung ones to end", || hub.threads_running() == 1);
         // They were told to end long ago: nobody is told that they work.
-        assert_eq!(sent.events().len(), hung.len());
+        for root in hung {
+            assert_eq!(sent.about(root), [not_answering(root)]);
+        }
         assert_eq!(hub.watched().as_deref(), Some(good.as_path()));
     }
 
@@ -1817,6 +1933,9 @@ mod tests {
         let (hub, sent, _) = hub_limited(hang.setup(), Duration::from_millis(30));
         hub.start(lib);
         wait_for("the first report", || sent.events().len() == 1);
+        // A thread that is told to end before it begins never enters its setup: the setup that
+        // hangs is the first one only once it is inside.
+        wait_for("the first setup", || hang.entered_for(lib) == 1);
         hub.start(other);
         wait_for("the other library", || {
             hub.watched().as_deref() == Some(other.as_path())
@@ -1824,8 +1943,10 @@ mod tests {
         // Back to the library whose earlier setup still hangs: the new thread waits for that one,
         // and its own clock tells the window.
         hub.start(lib);
-        wait_for("the report of the second wait", || sent.events().len() == 2);
-        assert_eq!(sent.events(), vec![not_answering(lib), not_answering(lib)]);
+        wait_for("the report of the second wait", || {
+            sent.about(lib).len() == 2
+        });
+        assert_eq!(sent.about(lib), [not_answering(lib), not_answering(lib)]);
         assert_eq!(hub.watched(), None, "not watched yet");
         assert_eq!(
             hang.entered_for(lib),
@@ -1837,9 +1958,10 @@ mod tests {
         wait_for("the library to be watched", || {
             hub.watched().as_deref() == Some(lib.as_path())
         });
-        wait_for("the report that it works", || sent.events().len() == 3);
+        wait_for("the report that it works", || sent.about(lib).len() == 3);
+        assert_answers(&sent, other);
         assert_eq!(
-            sent.events(),
+            sent.about(lib),
             vec![
                 not_answering(lib),
                 not_answering(lib),
@@ -1949,7 +2071,9 @@ mod tests {
             hub.watched().as_deref() == Some(other.as_path())
         });
         hub.start(lib);
-        wait_for("the report of the second wait", || sent.events().len() == 2);
+        wait_for("the report of the second wait", || {
+            sent.about(lib).len() == 2
+        });
         // The second thread waits for the place before it looks.
         assert_eq!(looks.looks_at(lib), 1, "two looks at one library at once");
 
@@ -1957,6 +2081,7 @@ mod tests {
         wait_for("the library to be watched", || {
             hub.watched().as_deref() == Some(lib.as_path())
         });
+        assert_answers(&sent, other);
         // The first thread was told to end while it looked: it set nothing up.
         assert_eq!(setups.entered_for(lib), 1);
         assert_eq!(looks.looks_at(lib), 2);

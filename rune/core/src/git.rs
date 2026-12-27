@@ -40,7 +40,7 @@ use std::time::Duration;
 use crate::error::ApiError;
 use crate::process::path::ToolPath;
 use crate::process::{
-    run, size_text, CancelToken, Command, End, RunOptions, SpawnError, OUTPUT_LIMIT,
+    run, size_text, CancelToken, Command, End, Fleet, RunOptions, SpawnError, OUTPUT_LIMIT,
 };
 use crate::redact::redact;
 
@@ -111,6 +111,8 @@ pub struct Git {
     env: Vec<(OsString, OsString)>,
     cancel: Option<CancelToken>,
     output_limit: usize,
+    /// Where every `git` this starts is entered, so that a quit can end it.
+    fleet: Option<Fleet>,
 }
 
 impl fmt::Debug for Git {
@@ -123,6 +125,7 @@ impl fmt::Debug for Git {
             .field("variables", &names)
             .field("cancel", &self.cancel)
             .field("output_limit", &self.output_limit)
+            .field("fleet", &self.fleet.is_some())
             .finish()
     }
 }
@@ -137,6 +140,7 @@ impl Git {
             env: Vec::new(),
             cancel: None,
             output_limit: OUTPUT_LIMIT,
+            fleet: None,
         }
     }
 
@@ -164,6 +168,15 @@ impl Git {
     /// Allows a call this much output instead of [`OUTPUT_LIMIT`]: for a test.
     pub fn with_output_limit(mut self, bytes: usize) -> Git {
         self.output_limit = bytes;
+        self
+    }
+
+    /// Enters every `git` this starts in `fleet`, so that a quit can end it, and refuses to start
+    /// one once the fleet is closed (`Busy` "Arbor is quitting."). A call that commits or syncs
+    /// ([`changes_the_library`]) is spared by a quit that is under way and ends only at the
+    /// fleet's last kill.
+    pub fn with_fleet(mut self, fleet: Fleet) -> Git {
+        self.fleet = Some(fleet);
         self
     }
 
@@ -199,7 +212,7 @@ impl Git {
                 "git's arguments can't hold `--`; give the paths separately",
             ));
         }
-        let mut command = Command::new(&self.program).path(self.path.value());
+        let mut command = Command::new(&self.program).path(self.path.value(self.fleet.as_ref()));
         if let Some(dir) = dir {
             if !dir.is_absolute() {
                 return Err(ApiError::invalid(format!(
@@ -224,6 +237,9 @@ impl Git {
         for (name, value) in &self.env {
             command = command.env(name, value);
         }
+        if let Some(fleet) = &self.fleet {
+            command = command.in_fleet(fleet, changes_the_library(args));
+        }
         let shown = shown_command(args, paths);
         // `git` is asked to stop before it is killed: killed outright in the middle of a write it
         // can't remove its lock files, and the next call, ours or the user's, then fails.
@@ -236,6 +252,7 @@ impl Git {
         }
         let finished = run(command, options).map_err(|e| match e {
             SpawnError::Refused(message) => ApiError::invalid(message),
+            SpawnError::Quitting => ApiError::busy(crate::calls::QUITTING),
             other => ApiError::io(format!("failed to run git: {other}")),
         })?;
         match finished.end {
@@ -252,6 +269,36 @@ impl Git {
             End::Cancelled => Err(ApiError::cancelled(format!("git was cancelled: {shown}"))),
         }
     }
+}
+
+/// The subcommands that write to a repository or talk to its remote: what a commit or a sync runs.
+/// A quit lets one that is under way finish, since `git` killed in the middle of one leaves the
+/// repository half changed (a lock file, a merge not finished) and the next sync has to recover.
+const CHANGING_SUBCOMMANDS: [&str; 16] = [
+    "add",
+    "am",
+    "checkout",
+    "cherry-pick",
+    "commit",
+    "fetch",
+    "merge",
+    "pull",
+    "push",
+    "rebase",
+    "reset",
+    "restore",
+    "revert",
+    "rm",
+    "stash",
+    "switch",
+];
+
+/// Whether `git <args>` is a commit or a sync (or a step of one): see [`CHANGING_SUBCOMMANDS`].
+/// A `git` that only reads (`config`, `rev-parse`, `status`, `log`, `diff`, …) is not, and a quit
+/// ends it.
+pub fn changes_the_library(args: &[&str]) -> bool {
+    args.first()
+        .is_some_and(|subcommand| CHANGING_SUBCOMMANDS.contains(subcommand))
 }
 
 /// The command as a message shows it: `git`, the arguments and the paths, with the user name and

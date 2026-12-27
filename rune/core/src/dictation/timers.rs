@@ -7,6 +7,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::Builder;
 use std::time::Duration;
 
+use crate::guard;
+use crate::log::LogWriter;
+
 /// Runs a closure once after a wait.
 pub trait Timers: Send + Sync {
     /// Runs `f` once, on a thread of the timer's, after `wait`, unless the returned [`Timer`] is
@@ -36,6 +39,32 @@ impl Drop for Timer {
         if let Some(cancel) = self.cancel.take() {
             cancel();
         }
+    }
+}
+
+/// Timers whose closure that panics is caught on the timer's thread and logged with the thread's
+/// name, so a panic is never lost to the process's own hook. Whatever [`Timers`] it wraps, the
+/// closure it is given is the one that is run, inside the catch.
+pub(super) struct Caught {
+    inner: Arc<dyn Timers>,
+    log: Arc<LogWriter>,
+}
+
+impl Caught {
+    pub(super) fn new(inner: Arc<dyn Timers>, log: Arc<LogWriter>) -> Caught {
+        Caught { inner, log }
+    }
+}
+
+impl Timers for Caught {
+    fn after(&self, wait: Duration, f: Box<dyn FnOnce() + Send>) -> io::Result<Timer> {
+        let log = self.log.clone();
+        self.inner.after(
+            wait,
+            Box::new(move || {
+                let _ = guard::catch(&log, "running a dictation timer", f);
+            }),
+        )
     }
 }
 

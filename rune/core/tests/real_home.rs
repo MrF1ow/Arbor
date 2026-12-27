@@ -11,6 +11,7 @@ use std::sync::Arc;
 use arbor_core::events::{CoreEvent, EventSink};
 use arbor_core::{EventBacklog, Level, LogWriter, SaveSettingsArgs, SettingsStore};
 
+use common::source::{code_only, field_values, first_argument, string_literals};
 use common::{child_root, run_in_child, Scratch};
 
 /// The scenario every parent test below runs in a child: Core's pieces on `AppDirs::rooted`,
@@ -637,5 +638,130 @@ fn a_relative_temp_folder_stops_the_test_binary_instead_of_giving_a_relative_hom
             .next()
             .is_none(),
         "nothing was made in the relative folder"
+    );
+}
+
+// --- the owner's grades and the job files have one place each --------------------------------------------
+
+/// The file the pending grades are kept in is named only by the module that keeps them.
+const PENDING_FILE_NAME: &str = "rune-pending-writes.json";
+
+/// The one way the store is opened: in the settings folder `AppDirs` gives (`folder`), under the
+/// module's own file name.
+const THE_STORE_PATH: &str = "folder.join(pending_writes::FILE)";
+
+/// Why `source`, the source of the crate called `name` (relative to `src/`), could put the pending
+/// grades or the runner's job files anywhere but where `AppDirs` says: it names the file's name
+/// outside the module that owns it, opens the store at any path but [`THE_STORE_PATH`], or gives
+/// the runner a `files` folder that is not under the cache folder `AppDirs` gives (`dirs.cache()`).
+fn grade_and_job_file_problems(name: &str, source: &str) -> Vec<String> {
+    let code = code_only(source);
+    let squeezed: String = code.split_whitespace().collect();
+    let mut problems = Vec::new();
+    if name != "pending_writes.rs"
+        && string_literals(source)
+            .iter()
+            .any(|literal| literal.contains(PENDING_FILE_NAME))
+    {
+        problems.push(format!(
+            "{PENDING_FILE_NAME} is named outside pending_writes.rs"
+        ));
+    }
+    for (at, _) in squeezed.match_indices("PendingWrites::open(") {
+        let path = first_argument(&squeezed, at + "PendingWrites::open(".len());
+        if path != THE_STORE_PATH {
+            problems.push(format!(
+                "the store is opened at `{path}`, not at `{THE_STORE_PATH}`"
+            ));
+        }
+    }
+    for files in field_values(&code, "RunnerConfig", "files") {
+        if !files.starts_with("dirs.cache()") {
+            problems.push(format!(
+                "the job files are put at `{files}`, not under `dirs.cache()`"
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_pending_grades_and_the_job_files_are_put_only_where_dirs_says() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    let (mut opened, mut configured) = (0, 0);
+    for file in files {
+        let name = file.strip_prefix(&src).unwrap().display().to_string();
+        let source = fs::read_to_string(&file).unwrap();
+        let code = code_only(&source);
+        opened += code.matches("PendingWrites::open(").count();
+        configured += field_values(&code, "RunnerConfig", "files").len();
+        assert_eq!(
+            grade_and_job_file_problems(&name, &source),
+            Vec::<String>::new(),
+            "{name}"
+        );
+    }
+    // The scan reads the code that opens each, so one that stopped being read is noticed.
+    assert_eq!((opened, configured), (1, 1));
+}
+
+#[test]
+fn the_grade_and_job_file_check_refuses_every_other_place_and_passes_the_one_dirs_gives() {
+    let wrong = [
+        (
+            "is opened at",
+            "let s = PendingWrites::open(PathBuf::from(\"/tmp/p.json\"), log);",
+        ),
+        (
+            "is opened at",
+            "let s = PendingWrites::open(dirs.home().join(pending_writes::FILE), log);",
+        ),
+        (
+            "is opened at",
+            "let s = PendingWrites::open(folder.join(\"other.json\"), log.clone());",
+        ),
+        (
+            "job files are put at",
+            "let c = RunnerConfig { hub, files: std::env::temp_dir().join(\"jobs\"), lines };",
+        ),
+        (
+            "job files are put at",
+            "let c = RunnerConfig { hub, files: dirs.data().join(\"jobs\"), lines };",
+        ),
+        (
+            "is named outside pending_writes.rs",
+            "let path = folder.join(\"rune-pending-writes.json\");",
+        ),
+    ];
+    for (reason, sample) in wrong {
+        let problems = grade_and_job_file_problems("backend/mod.rs", sample);
+        assert!(
+            problems.iter().any(|p| p.contains(reason)),
+            "missed {reason:?} in {sample}: {problems:?}"
+        );
+    }
+    let right =
+        "let pending = PendingWrites::open(folder.join(pending_writes::FILE), log.clone());\n\
+                 let c = RunnerConfig { hub, files: dirs.cache().join(\"job-files\"), lines };";
+    assert_eq!(
+        grade_and_job_file_problems("backend/mod.rs", right),
+        Vec::<String>::new()
+    );
+    // The module that owns the name may write it, and a comment or a doc may mention it.
+    assert_eq!(
+        grade_and_job_file_problems(
+            "pending_writes.rs",
+            "pub const FILE: &str = \"rune-pending-writes.json\";"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        grade_and_job_file_problems(
+            "log.rs",
+            "// PendingWrites::open(x, log) and rune-pending-writes.json"
+        ),
+        Vec::<String>::new()
     );
 }

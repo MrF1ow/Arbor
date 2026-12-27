@@ -12,13 +12,16 @@ mod core_support;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use arbor_core::chat_threads::ChatThreads;
 use arbor_core::job_hub::ManualSync;
 use arbor_core::job_scheduler::SyncOutcome;
+use arbor_core::library_paths::UserNames;
 use arbor_core::reading_state::ReadingState;
 use arbor_core::SystemClock;
 use common::library_in;
+use common::standin::{is_in_group, is_own_child, pid_in, sh, wait_until_dead};
 use core_support::{
     edit, files_changed, hold_the_watch_thread_of, job_ended, make_repository, set_email,
     submit_update, switch_to, until, Running, Setup, NOTHING, WAIT,
@@ -363,4 +366,72 @@ fn a_chat_and_the_reading_state_use_the_email_core_remembers_until_a_save() {
     chats.create(&root, "Bio", "ask").unwrap();
     assert!(!folder("three@example.com").exists(), "git was asked again");
     assert!(files_under(&folder("two@example.com")) >= 2);
+}
+
+/// A `git` standing in for the real one in the scratch home, where the `PATH` Core gives its
+/// children looks first: it writes its id and its own child's id, and neither ends by itself.
+fn a_git_that_hangs(setup: &Setup) {
+    let root = &setup.scratch.root;
+    sh(
+        &setup.scratch.decoy_home.join(".local/bin"),
+        "git",
+        &format!(
+            "echo $$ > '{root}/git-pid'\ntrap '' TERM\n( trap '' TERM; sleep 300 ) &\necho $! > '{root}/git-child'\nwhile true; do sleep 0.05; done",
+            root = root.display()
+        ),
+    );
+}
+
+#[test]
+fn quit_now_ends_a_git_that_core_started_and_the_process_it_made() {
+    let setup = Setup::new();
+    a_git_that_hangs(&setup);
+    let root = setup.scratch.root.clone();
+    let library = library_in(&setup.scratch, "bio");
+    fs::create_dir_all(&library).unwrap();
+    let run = setup.start();
+    // Core asks `git` for the library's user folder, on a thread of the test's.
+    let asking = {
+        let core = run.core.clone();
+        std::thread::spawn(move || core.user_names().dirname(&library))
+    };
+    let (pid, child) = {
+        let wait = |name: &str| {
+            let path = root.join(name);
+            assert!(
+                until(WAIT, || pid_in(&path).is_some()),
+                "{name} never wrote"
+            );
+            pid_in(&path).unwrap()
+        };
+        (wait("git-pid"), wait("git-child"))
+    };
+    assert!(is_own_child(pid), "{pid} is not a child of this test");
+    assert!(is_in_group(child, pid), "{child} is not in {pid}'s group");
+    // Entered in the fleet just after the process is made: the stand-in can be a moment ahead. The
+    // group is its own, so it is this `git` that is entered, whatever else Core has running.
+    assert!(
+        until(WAIT, || run.core.fleet().groups().contains(&pid)),
+        "the git was not entered in Core's fleet"
+    );
+
+    let begun = Instant::now();
+    run.core.quit_now();
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert!(
+        wait_until_dead(pid, WAIT),
+        "the git Core started outlived quit_now"
+    );
+    assert!(
+        wait_until_dead(child, WAIT),
+        "the process that git made outlived quit_now"
+    );
+    // The entry goes when the thread that waits for the process has seen it end.
+    assert!(until(WAIT, || run.core.fleet().counts() == (0, 0)));
+    // The question ends, whatever it answers: a git that was killed has no email to give.
+    let _ = asking.join().unwrap();
 }

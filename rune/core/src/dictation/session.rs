@@ -71,7 +71,7 @@ use super::text::{
     apply_recognizer_result, error_event, failed_message, finish_event, microphone_denied_message,
     speech_denied_message, speech_task_terminal,
 };
-use super::timers::{Timer, Timers};
+use super::timers::{Caught, Timer, Timers};
 use crate::config::MainThread;
 use crate::error::ApiError;
 use crate::events::{CoreEvent, DictationEvent, EventSink};
@@ -188,9 +188,9 @@ impl Dictation {
             shared: Arc::new(Shared {
                 main,
                 sink,
+                timers: Arc::new(Caught::new(parts.timers, log.clone())),
                 log,
                 platform: parts.platform,
-                timers: parts.timers,
                 waits,
                 next_id: AtomicU64::new(1),
                 state: Mutex::new(State {

@@ -38,58 +38,75 @@
 //! A switch of library moves the watch first and drops the titles after, so the titles' lock is
 //! always taken before the watch's locks and never after them.
 //!
+//! # Calls
+//!
+//! [`Core::call`] runs one api call on a pool of four threads or on a thread of its own, and turns
+//! a panic in it into `Io` "Internal error: <message>" (see [`crate::calls`] and
+//! [`crate::guard`]). A job's panic fails that job the same way, and a panic on one of Core's own
+//! threads is caught for the event it happened in and the thread goes on.
+//!
 //! # Threads and the end
 //!
 //! Core's threads hold none of the handles the app holds, so a `Core` that is dropped ends them
-//! too. [`Core::shutdown`] is the orderly end: it stops the watch and the refresh, cancels the
-//! running jobs and gives them [`CoreConfig::quit_grace`] to end, stops what the Python bridge
-//! still runs, and waits up to [`THREAD_WAIT`] for Core's threads. Its longest wait is therefore
-//! `quit_grace` plus the bridge's half second plus [`THREAD_WAIT`]. It is safe to call twice, from
-//! two threads, and right after `start`. The threads' handles stay where they are counted
-//! ([`Core::watcher_threads`], [`Core::background_threads`]), so a thread that is still alive when
-//! `shutdown` returns (a watcher whose setup never answers) is still counted.
+//! too, and its children with them (as [`Core::quit_now`] does). [`Core::begin_quit`],
+//! [`Core::shutdown`] and `quit_now` are the ends; the [`quit`] module says what each does and how
+//! long it may take. The threads' handles stay where they are counted ([`Core::watcher_threads`],
+//! [`Core::background_threads`]), so a thread that is still alive when `shutdown` returns (a
+//! watcher whose setup never answers, or the thread that asks the jobs to stop, stuck on a lock
+//! of a library) is still counted.
 
 mod caches;
+mod quit;
 mod signin;
 mod watch;
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{Builder, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
 pub use caches::markdown_title;
+pub use quit::{CLOSE_WAIT, JOB_END_WAIT};
 pub use signin::SignInCheck;
 pub use watch::{WatchFeed, WatchSetup};
 
 use caches::{DigestTitles, DropTitlesFirst, GitEmails};
+use quit::Quit;
 use signin::{effective_provider, override_of, SignIn};
 use watch::{notify_setup, WatchHub, SETUP_LIMIT};
 
 use crate::auth_cache::AuthCache;
+use crate::calls::{Call, Calls, How, QUITTING};
 use crate::config::CoreConfig;
 use crate::db::with_connection;
 use crate::dictation::{self, Dictation, Waits};
 use crate::error::ApiError;
 use crate::events::{CoreEvent, EventSink};
 use crate::git::Git;
+use crate::guard;
 use crate::job_hub::JobHub;
 use crate::job_lines::Limits;
 use crate::job_runner::{JobRunner, RunnerConfig};
 use crate::library_paths::{UserArea, UserNames};
 use crate::log::{Level, LogWriter};
+use crate::pending_writes::{self, PendingWrites};
 use crate::process::path::ToolPath;
+use crate::process::Fleet;
 use crate::python::{Links, PythonBridge};
 use crate::settings::{
     normalize_settings, SaveSettingsArgs, Saved, Settings, SettingsStore, DEFAULT_MAX_RUNNING_JOBS,
 };
 
-/// How long [`Core::shutdown`] waits for the watch, the refresh and the start thread to end once
-/// it has told them to.
+/// How long [`Core::shutdown`] gives, past the quit's ceiling (or past its own call, when that
+/// comes later), for everything it waits for after the ceiling: the bridge's stop, the last save of
+/// the grade queue, and the watch, the refresh, the start thread and the thread that asks the jobs
+/// to stop to end once they have been told to. It is one deadline: each of those waits gets what is
+/// left of it.
 pub const THREAD_WAIT: Duration = Duration::from_secs(2);
 
 /// The backend. Made by [`Core::start`], ended by [`Core::shutdown`].
@@ -112,6 +129,16 @@ struct Inner {
     watch: WatchHub,
     signin: Arc<SignIn>,
     quit_grace: Duration,
+    /// How long a quit may take in all, counted from its start.
+    quit_ceiling: Duration,
+    /// Where the api calls run.
+    calls: Calls,
+    /// The grade queue's file.
+    pending: Arc<PendingWrites>,
+    /// Every child Core starts, so that a quit can end them.
+    fleet: Fleet,
+    /// What the quit has done so far.
+    quit: Arc<Quit>,
     /// The speech-to-text session, one at a time.
     dictation: Dictation,
     /// Whether what a start does has been made for the settings: false while the file was
@@ -229,6 +256,9 @@ impl Core {
             ))
         })?;
         let log = LogWriter::open(&dirs, Level::from_environment(), clock.clone());
+        let pending = PendingWrites::open(folder.join(pending_writes::FILE), log.clone());
+        let fleet = Fleet::new();
+        python.connect_fleet(fleet.clone());
         let settings = Arc::new(SettingsStore::new(&dirs, log.clone()));
         let first = settings.get();
         let cap = first
@@ -267,7 +297,8 @@ impl Core {
             Some(home) => Git::for_test(home, timings.git_deadline),
             // The login shell's `PATH`: Core looks for no home folder of its own.
             None => Git::new(timings.git_deadline, ToolPath::app(None)),
-        };
+        }
+        .with_fleet(fleet.clone());
         let signin = Arc::new(SignIn::new(
             auth.clone(),
             python.clone(),
@@ -284,6 +315,7 @@ impl Core {
                 final_wait: timings.dictation_final_wait,
             },
         );
+        let calls = Calls::new(log.clone());
         let inner = Arc::new(Inner {
             watch: WatchHub::new(
                 sink.clone(),
@@ -305,6 +337,11 @@ impl Core {
             titles,
             signin: signin.clone(),
             quit_grace,
+            quit_ceiling: timings.quit_ceiling,
+            calls,
+            pending,
+            fleet,
+            quit: Arc::new(Quit::new()),
             dictation,
             started: Mutex::new(false),
             threads: Mutex::new(Vec::new()),
@@ -439,8 +476,8 @@ impl Core {
         self.inner.watch.threads_running()
     }
 
-    /// How many of Core's other threads have not ended: the sign-in refresh, the start thread and
-    /// the sign-in checks.
+    /// How many of Core's other threads have not ended: the sign-in refresh, the start thread, the
+    /// thread that asks the jobs to stop when Arbor quits, and the sign-in checks.
     pub fn background_threads(&self) -> usize {
         self.inner.background_running()
     }
@@ -451,6 +488,9 @@ impl Core {
     /// Errors: `Busy` "Dictation is already running." while a session is, and `Busy` "Arbor is
     /// quitting." once Core is ending.
     pub fn start_dictation(&self) -> Result<(), ApiError> {
+        if self.inner.quit.refusing() {
+            return Err(ApiError::busy(QUITTING));
+        }
         self.inner.dictation.start()
     }
 
@@ -469,6 +509,9 @@ impl Core {
     /// Errors: `Invalid` for any other name, `Busy` once Core is ending, `Io` when the pane can't
     /// be opened.
     pub fn open_privacy_settings(&self, pane: &str) -> Result<(), ApiError> {
+        if self.inner.quit.refusing() {
+            return Err(ApiError::busy(QUITTING));
+        }
         self.inner.dictation.open_privacy_settings(pane)
     }
 
@@ -477,53 +520,86 @@ impl Core {
         self.inner.dictation.running()
     }
 
-    /// Ends the backend: stops the watch and the refresh, cancels the running jobs and gives them
-    /// the grace the app asked for, stops what the Python bridge still runs, and waits up to
-    /// [`THREAD_WAIT`] for Core's threads. Safe to call twice, from two threads, and right after
-    /// `start`: a second call waits for the first, then returns.
-    pub fn shutdown(&self) {
-        let inner = &self.inner;
-        let mut done = lock(&inner.shut_down);
-        if *done {
-            return;
+    /// Runs one api call, `name` for the log, on the thread `how` says, and returns at once with
+    /// the call to wait on ([`Call::wait`]). A panic in `f` fails only this call, as `Io`
+    /// "Internal error: <message>". A call on the pool never waits for another call on the pool
+    /// (the pool's four threads could all be waiting, with what they wait for still queued): `f`
+    /// calls the function the other call runs, or the call is made `How::own`. Once Arbor is quitting, a call that does not answer while
+    /// quitting (see [`How::answering_while_quitting`]) is refused as `Busy` "Arbor is quitting."
+    /// without running: one made after the quit began at once, and one that was made before it and
+    /// still waits for a thread when its turn comes, which is looked at again just before its work
+    /// begins, on the pool and on a thread of its own alike.
+    pub fn call<T: Send + 'static>(
+        &self,
+        name: &str,
+        how: How,
+        f: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+    ) -> Call<T> {
+        let quit = self.inner.quit.clone();
+        let refused = move || !how.answers_while_quitting && quit.refusing();
+        if refused() {
+            return Call::ready(Err(ApiError::busy(QUITTING)));
         }
-        // Dictation is cancelled first and not waited for: the UI thread that lets go of the
-        // microphone may be the one that waits for this shutdown.
-        inner.dictation.end_for_quit();
-        inner.stop_background();
-        inner.watch.close();
-        inner.runner.stop_for_quit();
-        inner.runner.wait_idle(inner.quit_grace);
-        inner.bridge.shutdown();
-        // The handles stay where they are counted, so a thread that is still alive when the wait
-        // is over is still in the counts.
-        let end = Instant::now() + THREAD_WAIT;
-        while Instant::now() < end && inner.threads_alive() {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        *done = true;
+        let calls = self.inner.calls.clone();
+        self.inner.calls.run(how.thread, name, move || {
+            // A quit gives a call at work its grace, as it does a job.
+            let _under_way = (!how.answers_while_quitting).then(|| calls.under_way());
+            if refused() {
+                return Err(ApiError::busy(QUITTING));
+            }
+            f()
+        })
+    }
+
+    /// The grade queue's file. The queue's lanes change it through [`PendingWrites::change`]; the
+    /// quit and the shutdown save it.
+    pub fn pending_writes(&self) -> &Arc<PendingWrites> {
+        &self.inner.pending
+    }
+
+    /// The children Core has started. For a test that holds a start open or looks at what is
+    /// running.
+    #[doc(hidden)]
+    pub fn fleet(&self) -> &Fleet {
+        &self.inner.fleet
+    }
+
+    /// Whether Arbor is quitting: new work is refused.
+    pub fn is_quitting(&self) -> bool {
+        self.inner.quit.refusing()
     }
 }
 
 impl Drop for Core {
     fn drop(&mut self) {
-        // Core's threads end by themselves once told; nothing here waits for them.
+        // A Core that goes without a shutdown ends as a `quit_now` ends it: its children are
+        // killed (a worker would otherwise run on for as long as it likes), its queue saved. Core's
+        // threads end by themselves once told; nothing here waits for them.
+        self.inner.quit_now();
         self.inner.dictation.end_for_quit();
         self.inner.stop_background();
         self.inner.watch.close();
+        self.inner.calls.close();
     }
 }
 
 impl Inner {
-    /// Starts a thread of Core's and keeps its handle.
+    /// Starts a thread of Core's and keeps its handle, so that it is counted until it ends. The
+    /// error, when the system could not make the thread, is the caller's to tell.
+    fn try_spawn(&self, name: &str, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        let thread = Builder::new().name(name.to_string()).spawn(body)?;
+        lock(&self.threads).push(thread);
+        Ok(())
+    }
+
+    /// [`Inner::try_spawn`], with the error in the log.
     fn spawn(&self, name: &str, body: impl FnOnce() + Send + 'static) {
-        match Builder::new().name(name.to_string()).spawn(body) {
-            Ok(thread) => lock(&self.threads).push(thread),
-            Err(error) => self.log.log(
+        if let Err(error) = self.try_spawn(name, body) {
+            self.log.log(
                 Level::Error,
                 "core",
                 &format!("could not start the thread {name}: {error}"),
-            ),
+            );
         }
     }
 
@@ -582,7 +658,11 @@ impl Inner {
                 .advance(self.runner.hub().startup_library(&library.path));
         }
         let inner = self.clone();
-        self.spawn("arbor-start", move || inner.start_slow_parts(begun.active));
+        self.spawn("arbor-start", move || {
+            guard::catch_event(&inner.log, "making the start's slow parts", || {
+                inner.start_slow_parts(begun.active)
+            });
+        });
     }
 
     /// What a start leaves to a thread: the Python worker and the check that the search database

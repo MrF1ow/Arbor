@@ -45,7 +45,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -53,10 +53,11 @@ use serde_json::Value;
 use crate::clock::{Clock, SystemClock};
 use crate::error::ApiError;
 use crate::events::WorkerEvent;
+use crate::guard;
 use crate::log::LogWriter;
 use crate::process::path::ToolPath;
 use crate::process::{
-    run, size_text, CancelToken, Command, End, RunOptions, SpawnError, Started, OUTPUT_LIMIT,
+    run, size_text, CancelToken, Command, End, Fleet, RunOptions, SpawnError, Started, OUTPUT_LIMIT,
 };
 use crate::redact::{redact, redact_keys};
 use crate::secrets::SecretStore;
@@ -66,9 +67,12 @@ use crate::worker_env::{worker_env_for_sub_args, KeyAccess, WorkerEnv};
 use children::Children;
 use parse::{parse_worker_json_output, stderr_tail, ResultLine, STDERR_TAIL_BYTES};
 use repo::{project_dir, project_missing, repo_dir};
-use rules::{serve_eligible, sub_command, with_now};
+use rules::{serve_eligible, spared_at_quit, sub_command, with_now};
 use serve::{Reply, WorkerPool};
 use slots::{SlotCounts, Slots, MAX_ONE_SHOT};
+
+/// What a call that arrives after Arbor began to quit is told.
+pub const QUITTING: &str = crate::calls::QUITTING;
 
 /// What an error says when `uv` or `python/` is missing or the sync fails.
 pub const WORKER_NEEDED: &str = "The Python worker is needed until the port finishes: ";
@@ -163,9 +167,10 @@ struct Config {
 
 /// What needs only the settings, so the `uv sync` thread can do it without the bridge.
 impl Config {
-    /// A command with the bridge's `PATH` and variables for a test or the app.
-    fn base(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
-        let mut path = self.tool_path.value();
+    /// A command with the bridge's `PATH` and variables for a test or the app. The login shell
+    /// that is asked for the `PATH` is a child of `fleet`, when there is one.
+    fn base(&self, program: impl AsRef<std::ffi::OsStr>, fleet: Option<&Fleet>) -> Command {
+        let mut path = self.tool_path.value(fleet);
         let mut command = Command::new(program);
         for (name, value) in &self.child_env {
             if self.test_home.is_some() && name == PATH_VAR {
@@ -191,6 +196,7 @@ impl Config {
             SpawnError::Refused(message) => ApiError::invalid(message),
             SpawnError::Start(e) => self.needed(format!("{what}: {e}")),
             SpawnError::Io(e) => ApiError::io(format!("failed waiting on worker: {e}")),
+            SpawnError::Quitting => ApiError::busy(QUITTING),
         }
     }
 
@@ -208,13 +214,22 @@ impl Config {
         &self,
         project: &Path,
         children: &Children,
-        quit: &CancelToken,
+        quit: &Quit,
+        fleet: Option<&Fleet>,
     ) -> Result<(), ApiError> {
-        let command = self.base("uv").arg("sync").arg("--project").arg(project);
+        let mut command = self
+            .base("uv", fleet)
+            .arg("sync")
+            .arg("--project")
+            .arg(project);
+        if let Some(fleet) = fleet {
+            command = command.in_fleet(fleet, false);
+        }
         let options = RunOptions::new()
             .deadline(self.sync_deadline)
             .output_limit(self.output_limit)
-            .cancel(quit);
+            .cancel(&quit.hard)
+            .cancel(&quit.soft);
         let _counted = children.count();
         let finished = run(command, options).map_err(|e| match e {
             SpawnError::Start(e) => self.needed(format!("failed to launch uv sync: {e}")),
@@ -252,14 +267,32 @@ struct Inner {
     slots: Slots,
     pool: WorkerPool,
     children: Arc<Children>,
-    /// Set by [`PythonBridge::shutdown`], and when the last handle goes: every child the bridge
-    /// started is killed.
-    quit: CancelToken,
+    /// The two ends of the bridge's life, see [`Quit`].
+    quit: Quit,
+    /// Where every child the bridge starts is entered, once the app has given it one.
+    fleet: Mutex<Option<Fleet>>,
+}
+
+/// How the bridge is told to stop. `hard` is set by [`PythonBridge::shutdown`], and when the last
+/// handle goes: every child the bridge started is killed. `soft` is set by
+/// [`PythonBridge::stop_unspared`], the first step of a quit: every child is killed but a commit or
+/// a sync that is under way (see [`rules::spared_at_quit`]), which only `hard` stops. Once either
+/// is set the bridge starts nothing.
+#[derive(Clone, Default)]
+struct Quit {
+    hard: CancelToken,
+    soft: CancelToken,
+}
+
+impl Quit {
+    fn is_set(&self) -> bool {
+        self.hard.is_cancelled() || self.soft.is_cancelled()
+    }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.quit.cancel();
+        self.quit.hard.cancel();
     }
 }
 
@@ -290,7 +323,8 @@ impl PythonBridge {
                 slots: Slots::new(MAX_ONE_SHOT),
                 pool: WorkerPool::new(),
                 children: Arc::default(),
-                quit: CancelToken::new(),
+                quit: Quit::default(),
+                fleet: Mutex::new(None),
             }),
         }
     }
@@ -449,6 +483,7 @@ impl PythonBridge {
     /// Connects the running app: from now on a call gets the provider's address and key (unless
     /// blocked) and `--now` is the app's clock. Connecting again replaces the links.
     pub fn connect(&self, links: Links) {
+        self.inner.pool.set_log(links.log.clone());
         *self.inner.links.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(links));
     }
 
@@ -489,17 +524,71 @@ impl PythonBridge {
     /// The app may exit as soon as this returns, so it waits until they are gone: their groups are
     /// killed within a few milliseconds. It gives up after [`STOP_WAIT`], which it reaches only
     /// when a caller is still busy with a line it was given, or the system is very slow. With
-    /// nothing running it waits for nothing.
+    /// nothing running it waits for nothing. A start of the `serve` worker that is still making
+    /// its process is not waited for either: it ends the worker itself once it has it (see
+    /// [`serve`]).
     pub fn shutdown(&self) {
-        self.inner.quit.cancel();
-        self.inner.pool.shutdown();
-        self.inner.children.wait_none(STOP_WAIT);
+        self.shutdown_by(Instant::now() + STOP_WAIT);
     }
 
-    /// Whether [`PythonBridge::shutdown`] has been called: no call starts, and one that was
-    /// running was cut short.
+    /// [`PythonBridge::shutdown`] that stops waiting for the children by `end` at the latest, and
+    /// after [`STOP_WAIT`] at the latest: with `end` passed it waits for none, and the children are
+    /// told all the same.
+    pub fn shutdown_by(&self, end: Instant) {
+        self.stop_all();
+        self.inner.pool.shutdown();
+        self.inner
+            .children
+            .wait_none(STOP_WAIT.min(end.saturating_duration_since(Instant::now())));
+    }
+
+    /// Tells every child of the bridge to end, without waiting: the flags of
+    /// [`PythonBridge::shutdown`] and nothing else. A quit sets them before it kills what is left,
+    /// so a thread that sees its child killed knows it was the quit and tells it so, rather than
+    /// as a worker that failed.
+    pub fn stop_all(&self) {
+        self.inner.quit.hard.cancel();
+        self.inner.quit.soft.cancel();
+    }
+
+    /// The first step of a quit: no call starts from now on, and every child ends but a commit or
+    /// a sync that is under way ([`rules::spared_at_quit`]), which goes on until it ends or
+    /// [`PythonBridge::shutdown`] stops it. It sets a flag and nothing else (no lock, no wait):
+    /// a start of the `serve` worker can take as long as the login shell's question for the
+    /// `PATH`, and is not waited for. The children are ended by the fleet they are entered in
+    /// ([`PythonBridge::connect_fleet`]), and a `serve` request that finds the bridge stopped is
+    /// refused.
+    pub fn stop_unspared(&self) {
+        self.inner.quit.soft.cancel();
+    }
+
+    /// Whether [`PythonBridge::shutdown`] or [`PythonBridge::stop_unspared`] has been called: no
+    /// call starts, and one that was running was cut short (a commit or a sync under way, which
+    /// the second spares, may not have been).
     pub fn is_shut_down(&self) -> bool {
-        self.inner.quit.is_cancelled()
+        self.inner.quit.is_set()
+    }
+
+    /// Enters every child the bridge starts from now on in `fleet`, so that a quit can end them
+    /// without waiting for the threads that drive them.
+    pub fn connect_fleet(&self, fleet: Fleet) {
+        *self.inner.fleet.lock().unwrap_or_else(|e| e.into_inner()) = Some(fleet);
+    }
+
+    fn fleet(&self) -> Option<Fleet> {
+        self.inner
+            .fleet
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// `command`, entered in the fleet when there is one.
+    fn entered(&self, command: Command, spared: bool) -> Command {
+        match self.fleet() {
+            Some(fleet) => command.in_fleet(&fleet, spared),
+            None => command,
+        }
     }
 
     /// Starts the `serve` worker in the background, so the first short call doesn't wait for
@@ -509,10 +598,27 @@ impl PythonBridge {
             return;
         }
         let bridge = self.clone();
+        let log = self.links().map(|links| links.log.clone());
         std::thread::spawn(move || {
-            if bridge.ready(&CancelToken::new(), "serve").is_ok() {
-                let launch = || bridge.launch_serve();
-                let _ = bridge.inner.pool.warm(&launch);
+            let warm = || {
+                if bridge.ready(&CancelToken::new(), "serve").is_ok() {
+                    let launch = || bridge.launch_serve();
+                    let _ = bridge.inner.pool.warm(&launch);
+                }
+            };
+            // A panic ends this one start of the worker: logged when there is a log, and the first
+            // call that needs the worker starts it.
+            match &log {
+                Some(log) => {
+                    guard::catch_event(
+                        log,
+                        "starting the Python worker ahead of its first call",
+                        warm,
+                    );
+                }
+                None => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(warm));
+                }
             }
         });
     }
@@ -668,7 +774,7 @@ impl PythonBridge {
     }
 
     fn check_open(&self) -> Result<(), ApiError> {
-        if self.inner.quit.is_cancelled() {
+        if self.inner.quit.is_set() {
             return Err(ApiError::busy("worker pool shut down"));
         }
         Ok(())
@@ -694,14 +800,18 @@ impl PythonBridge {
         let _slot = self.inner.slots.acquire();
         self.check_open()?;
         let cfg = &self.inner.cfg;
-        let mut command = self.worker_command(args).worker_env(env);
+        let spared = spared_at_quit(args);
+        let mut command = self.entered(self.worker_command(args).worker_env(env), spared);
         if let Some(bytes) = stdin {
             command = command.stdin_bytes(bytes);
         }
-        let options = RunOptions::new()
+        let mut options = RunOptions::new()
             .deadline(deadline)
             .output_limit(self.inner.cfg.output_limit)
-            .cancel(&self.inner.quit);
+            .cancel(&self.inner.quit.hard);
+        if !spared {
+            options = options.cancel(&self.inner.quit.soft);
+        }
         let finished = {
             let _counted = self.inner.children.count();
             run(command, options).map_err(|e| cfg.spawn_error(e, "failed to launch worker"))?
@@ -773,7 +883,8 @@ impl PythonBridge {
         // The wait for `uv sync` ends when the caller says so; the sync goes on.
         self.ready_unless(wait_stop, sub_command(&args))?;
         let cfg = &self.inner.cfg;
-        let mut command = self.worker_command(&args).worker_env(env);
+        let spared = spared_at_quit(&args);
+        let mut command = self.entered(self.worker_command(&args).worker_env(env), spared);
         if let Some(bytes) = stdin {
             command = command.stdin_bytes(bytes);
         }
@@ -783,11 +894,14 @@ impl PythonBridge {
             result.feed(&line);
             on_line(&line, WorkerEvent::parse(&line));
         };
-        let options = RunOptions::new()
+        let mut options = RunOptions::new()
             .cancel(kill)
-            .cancel(&self.inner.quit)
+            .cancel(&self.inner.quit.hard)
             .output_limit(self.inner.cfg.output_limit)
             .on_line(&mut each);
+        if !spared {
+            options = options.cancel(&self.inner.quit.soft);
+        }
         let finished = {
             let _counted = self.inner.children.count();
             run(command, options).map_err(|e| cfg.spawn_error(e, "failed to launch worker"))?
@@ -814,25 +928,31 @@ impl PythonBridge {
     // --- starting the worker ---------------------------------------------------------------
 
     fn worker_command(&self, tail: &[String]) -> Command {
+        let fleet = self.fleet();
         match &self.inner.cfg.worker {
             Worker::Uv => {
                 let project = project_dir(&repo_dir(self.inner.cfg.repo.as_deref()));
                 self.inner
                     .cfg
-                    .base("uv")
+                    .base("uv", fleet.as_ref())
                     .args(["run", "--project"])
                     .arg(project)
                     .arg("arbor-worker")
                     .args(tail)
             }
-            Worker::Command { program, args } => self.inner.cfg.base(program).args(args).args(tail),
+            Worker::Command { program, args } => self
+                .inner
+                .cfg
+                .base(program, fleet.as_ref())
+                .args(args)
+                .args(tail),
         }
     }
 
     fn launch_serve(&self) -> Result<Started, String> {
         self.ready(&CancelToken::new(), "serve")
             .map_err(|e| e.message)?;
-        self.worker_command(&["serve".to_string()])
+        self.entered(self.worker_command(&["serve".to_string()]), false)
             .stdin_pipe()
             .start()
             .map_err(|e| {
@@ -865,10 +985,12 @@ impl PythonBridge {
             return Err(cfg.needed(cause));
         }
         let (cfg, children) = (Arc::clone(cfg), Arc::clone(&self.inner.children));
-        let quit = self.inner.quit.clone();
+        let (quit, fleet) = (self.inner.quit.clone(), self.fleet());
         self.inner
             .sync
-            .ensure_unless(stop, move || cfg.uv_sync(&project, &children, &quit))
+            .ensure_unless(stop, move || {
+                cfg.uv_sync(&project, &children, &quit, fleet.as_ref())
+            })
             .map_err(|stop| match stop {
                 sync::Stop::Failed(error) => error,
                 sync::Stop::Cancelled => {
