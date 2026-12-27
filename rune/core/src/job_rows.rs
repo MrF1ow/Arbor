@@ -81,7 +81,8 @@ pub struct JobSummary {
     pub digests: Option<Vec<String>>,
 }
 
-/// One stored line of a job's output, exactly as the worker printed it.
+/// One stored line of a job's output, as the worker printed it with the job's keys hidden (a
+/// line that holds none is exactly as printed).
 #[derive(Debug, serde::Serialize, Clone, PartialEq, Eq)]
 pub struct JobEventRow {
     pub line: String,

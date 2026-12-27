@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use crate::error::ApiError;
 use crate::log::LogWriter;
-use crate::redact::redact;
+use crate::redact::{key_forms, redact};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretError {
@@ -73,7 +73,7 @@ pub fn set_provider_secret(
     log.register_secret(secret);
     store
         .set(account, secret)
-        .map_err(|e| ApiError::auth(redact(&e.to_string(), &[secret.trim().to_string()])))
+        .map_err(|e| ApiError::auth(redact(&e.to_string(), &key_forms(secret))))
 }
 
 pub fn clear_provider_secret(store: &dyn SecretStore, provider_id: &str) -> Result<(), ApiError> {

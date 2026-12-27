@@ -22,7 +22,7 @@ use chrono::SecondsFormat;
 use rune_core::dirs::AppDirs;
 
 use crate::clock::Clock;
-use crate::redact::redact;
+use crate::redact::{escape_line_breaks, key_forms, redact};
 
 pub const LOG_FILE: &str = "arbor-rune.log";
 /// The size at which the file rolls over.
@@ -208,18 +208,13 @@ impl LogWriter {
         })
     }
 
-    /// Hides `secret` from every line written from now on, whenever the text was built.
+    /// Hides `secret` from every line written from now on, whenever the text was built, in each of
+    /// the forms [`key_forms`] gives.
     pub fn register_secret(&self, secret: &str) {
-        let secret = secret.trim();
-        if secret.is_empty() {
-            return;
-        }
-        // A key with a newline in it is also hidden as the line shows it, with the newline escaped.
-        let escaped = escape_newlines(secret);
         let mut keys = lock(&self.keys);
-        for key in [secret, escaped.as_str()] {
-            if !keys.iter().any(|k| k == key) {
-                keys.push(key.to_string());
+        for key in key_forms(secret) {
+            if !keys.contains(&key) {
+                keys.push(key);
             }
         }
     }
@@ -238,7 +233,7 @@ impl LogWriter {
             .clock
             .now()
             .to_rfc3339_opts(SecondsFormat::Millis, true);
-        let line = format!("{time} {} {}", level.label(), escape_newlines(&text));
+        let line = format!("{time} {} {}", level.label(), escape_line_breaks(&text));
         self.write(&line, report);
     }
 
@@ -306,7 +301,7 @@ impl LogWriter {
             .clock
             .now()
             .to_rfc3339_opts(SecondsFormat::Millis, true);
-        let line = format!("{time} {} {}", level.label(), escape_newlines(&text));
+        let line = format!("{time} {} {}", level.label(), escape_line_breaks(&text));
         let mut output = match self.output.try_lock() {
             Ok(output) => output,
             // A panic inside the output left it so; it is taken back, as `log` takes it.
@@ -374,10 +369,6 @@ impl Drop for Holder<'_> {
     fn drop(&mut self) {
         self.0.store(0, Ordering::Release);
     }
-}
-
-fn escape_newlines(text: &str) -> String {
-    text.replace('\n', "\\n").replace('\r', "\\r")
 }
 
 fn unavailable(what: &str, e: &io::Error) -> String {

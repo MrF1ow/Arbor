@@ -87,10 +87,23 @@
 //! # Where the later saves hook in
 //!
 //! The grade queue (its lanes, retries and holds) changes the store through
-//! [`Core::pending_writes`], so `save_first` already writes what it holds. The chat runner saves
-//! each answering chat's text so far, with the cut-short note, in `save_first` too (before the
-//! flag, so it can still run `git`), and its final save of an answer that goes on belongs between
-//! steps 2 and 3, while the fleet is still open.
+//! [`Core::pending_writes`], so `save_first` already writes what it holds. The chat runner's save
+//! of each answering chat's text so far, with the cut-short note, is made in `save_first` too, but
+//! only as a save that is over at a set time, as [`PendingWrites::save_within`] is: `save_first`
+//! runs on the UI thread, inside `quit_now`'s two seconds, so a save there
+//!
+//! * waits for each lock and each file for a set time at most, and gives up when it is not free
+//!   (a chat save as it is today takes the chat index's lock with no limit, which a save that
+//!   another thread is in the middle of holds for as long as that takes);
+//! * knows the user's folder before the quit begins, found once and kept, and starts no `git` to
+//!   find it (today's save may run `git config user.email`, a child that can wait on a library
+//!   that does not answer);
+//! * holds nothing that waits without limit for something else.
+//!
+//! The chat runner's final save of an answer that goes on belongs between steps 2 and 3, while the
+//! fleet is still open.
+//!
+//! [`PendingWrites::save_within`]: crate::pending_writes::PendingWrites::save_within
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -244,6 +244,12 @@ impl PendingWrites {
     /// So it only changes the copy it is given: nothing slow (no file, no process, no wait for
     /// another thread), and no call back into the store or into Core, which would wait for the
     /// lock it holds.
+    ///
+    /// `change` itself writes the file, on the caller's thread: it writes a temporary copy, syncs
+    /// it to the disk and renames it over the file, and waits for the file's lock with no limit
+    /// while another write is in the middle of doing the same. That can take as long as the disk
+    /// does, so it is not called on the UI thread, nor anywhere that must return at a set time (a
+    /// quit saves with [`PendingWrites::save_within`] instead).
     pub fn change<R>(&self, change: impl FnOnce(&mut Queue) -> R) -> R {
         let (result, bytes, number) = {
             let mut state = self.state();

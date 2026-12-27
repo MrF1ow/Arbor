@@ -4,6 +4,51 @@ use std::ops::Range;
 
 pub const MASK: &str = "***";
 
+/// Every form of `secret` that is hidden from a text: what the log and a call to the Python worker
+/// both hide, so the two never differ.
+///
+/// The key is trimmed first: a key saved with a line break or a space at an end is repeated
+/// without it by most tools. Then, for the key and for the key with its line breaks written as
+/// `\n` and `\r` (as a log line shows it, and as Python quotes a header value), three spellings:
+/// the text itself, the text as a JSON string holds it (`"` as `\"`, `\` as `\\`, a control
+/// character escaped) and the text with only its backslashes doubled (as Python's `repr` shows
+/// a string with a `\` in it). Empty for a key that is empty or only whitespace.
+pub fn key_forms(secret: &str) -> Vec<String> {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Vec::new();
+    }
+    let escaped = escape_line_breaks(secret);
+    let mut forms: Vec<String> = Vec::new();
+    for text in [secret, escaped.as_str()] {
+        for form in [
+            text.to_string(),
+            json_escaped(text),
+            text.replace('\\', "\\\\"),
+        ] {
+            if !forms.contains(&form) {
+                forms.push(form);
+            }
+        }
+    }
+    forms
+}
+
+/// `text` with its line breaks written as `\n` and `\r`, as the log writes a line.
+pub fn escape_line_breaks(text: &str) -> String {
+    text.replace('\n', "\\n").replace('\r', "\\r")
+}
+
+/// What `text` is inside a JSON string: without the quotes around it.
+fn json_escaped(text: &str) -> String {
+    let quoted = serde_json::to_string(text).unwrap_or_default();
+    quoted
+        .strip_prefix('"')
+        .and_then(|q| q.strip_suffix('"'))
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// `text` with every occurrence of a key, and the user information (`user:password@`) of every
 /// `scheme://` URL, replaced by [`MASK`].
 ///

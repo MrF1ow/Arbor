@@ -8,7 +8,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use arbor_core::log::{LogOutput, Report, RollingFile, LOG_FILE, MAX_LOG_BYTES, TAIL_CHARS};
-use arbor_core::redact::redact;
+use arbor_core::redact::{key_forms, redact};
 use arbor_core::{log_at, Level, LogWriter};
 
 use common::Scratch;
@@ -299,6 +299,49 @@ fn the_writer_hides_keys_and_url_credentials_in_every_form() {
             "{text:?}"
         );
     }
+}
+
+/// A key as a worker repeats it inside a line of JSON: its quote and its backslash escaped, a line
+/// break written as `\n`.
+#[test]
+fn a_key_is_hidden_as_a_line_of_json_quotes_it() {
+    let scratch = Scratch::new();
+    let log = open(&scratch);
+    log.register_secret("sk-test-quote\"inside\\slash-not-real\n");
+    log.register_secret("sk-test-upper\nlower-not-real");
+    log.log(
+        Level::Info,
+        "m",
+        r#"{"a":"sk-test-quote\"inside\\slash-not-real","b":"sk-test-upper\\nlower-not-real"}"#,
+    );
+    log.log(
+        Level::Info,
+        "m",
+        "sk-test-quote\"inside\\slash-not-real sk-test-upper\nlower-not-real",
+    );
+    assert_eq!(
+        lines(&scratch),
+        vec![
+            "2026-12-23T10:11:12.345Z INFO m {\"a\":\"***\",\"b\":\"***\"}".to_string(),
+            "2026-12-23T10:11:12.345Z INFO m *** ***".to_string(),
+        ]
+    );
+}
+
+/// The forms of a key that the log and the bridge to the worker both hide.
+#[test]
+fn a_key_is_hidden_trimmed_with_its_line_breaks_escaped_and_as_json_and_python_quote_it() {
+    assert!(key_forms("").is_empty());
+    assert!(key_forms(" \n\t ").is_empty());
+    assert_eq!(key_forms("  sk-plain\n"), ["sk-plain"]);
+    assert_eq!(
+        key_forms("sk-a\"b\\c"),
+        ["sk-a\"b\\c", "sk-a\\\"b\\\\c", "sk-a\"b\\\\c"]
+    );
+    assert_eq!(
+        key_forms("sk-a\nb\r\n"),
+        ["sk-a\nb", "sk-a\\nb", "sk-a\\\\nb"]
+    );
 }
 
 /// The redactor on its own, given keys the writer would never register.
