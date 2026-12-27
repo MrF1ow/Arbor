@@ -436,7 +436,7 @@ fn a_bridge_gives_uv_sync_five_minutes_unless_a_test_says_otherwise() {
     assert_eq!(text.matches("sync_deadline: SYNC_DEADLINE,").count(), 2);
 }
 
-// --- a bridge made for a test starts the real worker only with stand-in tools around it -----------
+// --- a bridge made for a test starts the real worker only with stand-in tools around it ----------
 //
 // The real worker looks for `claude`, `codex` and `grok` on the `PATH` it is given, and a test's
 // `PATH` ends with the one the test binary was started with, where the owner's own tools are. So
@@ -594,7 +594,7 @@ fn a_test_bridge_with_a_stand_in_worker_command_needs_none_of_the_tools() {
     assert_eq!(bridge.run_json(&probe(), PROMPT).unwrap()["ok"], 1);
 }
 
-// --- the stand-ins come first on every path a test bridge gives, whatever was set -------------------
+// --- the stand-ins come first on every path a test bridge gives, whatever was set ----------------
 //
 // A test that sets `PATH` on a test bridge must not put a `claude` ahead of the stand-ins: the check
 // that the stand-ins are there would pass, and the real worker would find the other one. So the
@@ -772,7 +772,7 @@ esac
     }
 }
 
-// --- a call whose token is already cancelled starts nothing ------------------------------------------
+// --- a call whose token is already cancelled starts nothing --------------------------------------
 
 #[test]
 fn a_streamed_call_whose_token_is_already_cancelled_starts_nothing_not_even_uv_sync() {
@@ -794,7 +794,7 @@ fn a_streamed_call_whose_token_is_already_cancelled_starts_nothing_not_even_uv_s
     assert!(!bridge.is_synced());
 }
 
-// --- a cancelled call stops waiting for `uv sync`, and the sync goes on for the others --------------
+// --- a cancelled call stops waiting for `uv sync`, and the sync goes on for the others -----------
 
 /// A `uv` whose `sync` writes `sync-pid`, tells the test it started, waits to be let go, and then
 /// writes `sync-ended` and works (or fails while `sync-fails` is there).

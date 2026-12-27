@@ -31,8 +31,8 @@ pub const WORKER_KEY_VARS: [&str; 3] = [
 /// The variables a key could arrive in from the shell the app was started in: Arbor's own three,
 /// the two the providers' own tools read, and the two the Python worker reads for the providers
 /// whose keys it takes from the environment: `XAI_API_KEY`, Grok's API key, and
-/// `ARBOR_LMSTUDIO_API_KEY`, LM Studio's. A child gets none of them from the inherited environment; the Python worker's
-/// call puts its three back from a [`crate::WorkerEnv`] and nothing else does.
+/// `ARBOR_LMSTUDIO_API_KEY`, LM Studio's. A child gets none of them from the inherited environment;
+/// the Python worker's call puts its three back from a [`crate::WorkerEnv`] and nothing else does.
 ///
 /// Left alone on purpose: `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `GROK_AUTH`.
 /// They are how a user signs the provider's own tool in (`claude`, `grok`), not a key Arbor

@@ -289,8 +289,8 @@ impl Drop for Counted<'_> {
 
 /// The provider the active library uses, as a check wants it: the library's override of it in the
 /// settings when it has one, else the settings' own provider; trimmed, and the default when empty.
-/// v0.6.3 puts the library's own provider between the two; that one is not read here yet, and
-/// comes with a later part.
+/// v0.6.3 puts the library's own provider between the two; this does not read that one yet, and a
+/// later change adds it.
 pub(crate) fn effective_provider(settings: &Settings) -> String {
     let id = override_of(settings, settings.active_root.as_deref())
         .unwrap_or(settings.provider_id.as_str())

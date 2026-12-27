@@ -15,11 +15,11 @@
 //!   `YYYY-MM-DDTHH:MM:SSZ.fff`: that form is read as the first and written as the first the next
 //!   time a thread is written.
 //!
-//! How each file reads when it isn't what it should be, as v0.6.3 reads it (nothing is
-//! repaired): an index that doesn't parse, or whose fields have the wrong type, fails the call
-//! as `Io` with where the fault is (never the text there), and a write is refused with it; fields an index holds that
-//! this doesn't know are dropped the next time the index is written; a line of a thread file that
-//! doesn't parse is skipped when the thread is read, and stays in the file; a thread file that
+//! How each file reads when it isn't what it should be, as v0.6.3 reads it (nothing is repaired):
+//! an index that doesn't parse, or whose fields have the wrong type, fails the call as `Io` with
+//! where the fault is (never the text there), and a write is refused with it; fields an index holds
+//! that this doesn't know are dropped the next time the index is written; a line of a thread file
+//! that doesn't parse is skipped when the thread is read, and stays in the file; a thread file that
 //! isn't in the index isn't listed.
 //!
 //! Writes: the index and every thread file made by a migration are put in place with a

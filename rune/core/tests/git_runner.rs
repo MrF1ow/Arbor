@@ -674,7 +674,7 @@ fn real_git_that_needs_an_editor_a_hook_input_or_a_pager_never_waits_for_one() {
     assert!(start.elapsed() < Duration::from_secs(40));
 }
 
-// --- git stopped in the middle of a write leaves no lock behind ------------------------------------
+// --- git stopped in the middle of a write leaves no lock behind ----------------------------------
 //
 // Killed outright, `git add` can't remove `.git/index.lock`, and then every later call fails, the
 // other app's and the user's own too. A stop of `git` (its deadline, a cancel, a quit) asks it to
@@ -820,7 +820,7 @@ fn a_git_whose_token_is_already_cancelled_is_never_started() {
     assert_eq!(started, 0, "git was started for a cancelled call");
 }
 
-// --- a quit: which `git` is let finish ---------------------------------------------------------------------
+// --- a quit: which `git` is let finish -----------------------------------------------------------
 
 #[test]
 fn only_a_git_that_changes_the_library_is_one_a_quit_lets_finish() {

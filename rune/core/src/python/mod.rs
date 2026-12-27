@@ -663,13 +663,13 @@ impl PythonBridge {
         .result
     }
 
-    /// The streamed run in full: `on_line` gets each line as the worker printed it and as an
-    /// event, with this call's keys hidden in both (a line that holds none is exactly as the worker
+    /// The streamed run in full: `on_line` gets each line as the worker printed it and as an event,
+    /// with this call's keys hidden in both (a line that holds none is exactly as the worker
     /// printed it, and so is its event), as are they in the answer's strings and field names and in
-    /// an error's text; `cancel` ends the call as `Cancelled` and kills the worker's whole group if it is
-    /// running (a token set before the call starts nothing, `uv sync` included, and one set while
-    /// the call waits for `uv sync` ends the wait within about 50 ms and leaves the sync running
-    /// for the others); `stdin` is what the worker reads, for `chat`.
+    /// an error's text; `cancel` ends the call as `Cancelled` and kills the worker's whole group if
+    /// it is running (a token set before the call starts nothing, `uv sync` included, and one set
+    /// while the call waits for `uv sync` ends the wait within about 50 ms and leaves the sync
+    /// running for the others); `stdin` is what the worker reads, for `chat`.
     pub fn run_stream_lines(
         &self,
         sub_args: &[String],

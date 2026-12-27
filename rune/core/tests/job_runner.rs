@@ -531,7 +531,7 @@ fn parsed(lines: &[&str]) -> Vec<WorkerEvent> {
     lines.iter().map(|line| WorkerEvent::parse(line)).collect()
 }
 
-// --- a job from its start to its end --------------------------------------------------------------
+// --- a job from its start to its end -------------------------------------------------------------
 
 #[test]
 fn a_job_runs_its_worker_stores_and_shows_every_line_in_order_and_ends_once() {
@@ -689,7 +689,7 @@ fn a_job_that_waits_says_why_in_its_log_and_starts_when_the_one_before_it_ends()
     assert_eq!(f.calls_to("update").len(), 2);
 }
 
-// --- v0.6.3's tests of the job's process, rewritten against the runner ----------------------------
+// --- v0.6.3's tests of the job's process, rewritten against the runner ---------------------------
 
 #[test]
 fn a_nonzero_exit_after_commit_paths_still_commits_what_the_worker_listed() {
@@ -964,7 +964,7 @@ fn a_job_the_hub_never_gave_its_details_ends_failed_instead_of_hanging() {
     assert!(f.calls().is_empty());
 }
 
-// --- the wait for git.lock, ported from v0.6.3 ----------------------------------------------------
+// --- the wait for git.lock, ported from v0.6.3 ---------------------------------------------------
 
 /// Takes the library's `git.lock` as a sync does.
 fn hold_the_lock(f: &Fixture, root: &Path) -> arbor_core::repo_locks::RepoLock {
@@ -1063,7 +1063,7 @@ fn launch_ticket_waits_out_a_running_sync_before_it_starts_the_job() {
     assert!(started < first_line);
 }
 
-// --- a key the worker echoes is never shown ----------------------------------------------------------
+// --- a key the worker echoes is never shown ------------------------------------------------------
 
 #[test]
 fn a_key_in_a_worker_line_an_error_or_its_stderr_reaches_no_row_event_summary_or_notification() {
@@ -1127,7 +1127,7 @@ fn a_key_in_a_worker_line_an_error_or_its_stderr_reaches_no_row_event_summary_or
     );
 }
 
-// --- cancelling a job, at each step ------------------------------------------------------------------
+// --- cancelling a job, at each step --------------------------------------------------------------
 
 #[test]
 fn cancelling_a_waiting_job_takes_it_out_of_the_queue_and_ends_it_without_a_notification() {
@@ -1405,7 +1405,7 @@ fn a_job_that_waits_for_a_library_change_says_so() {
     assert_eq!(f.end_of(&id).0, JobStatus::Succeeded);
 }
 
-// --- several jobs at once -----------------------------------------------------------------------------
+// --- several jobs at once ------------------------------------------------------------------------
 
 #[test]
 fn jobs_of_several_libraries_run_at_once_and_each_ends_once() {
@@ -1438,7 +1438,7 @@ fn jobs_of_several_libraries_run_at_once_and_each_ends_once() {
     assert_eq!(f.job_files(), Vec::<String>::new());
 }
 
-// --- the sync a library owes --------------------------------------------------------------------------
+// --- the sync a library owes ---------------------------------------------------------------------
 
 /// A library whose first job commits and whose second waits behind it in the same class.
 struct Owed {
@@ -1749,7 +1749,7 @@ fn cancelling_a_waiting_job_starts_the_jobs_that_waited_behind_it() {
     assert_eq!(f.end_of(&behind).0, JobStatus::Succeeded);
 }
 
-// --- notifications ------------------------------------------------------------------------------------
+// --- notifications -------------------------------------------------------------------------------
 
 #[test]
 fn every_end_of_every_operation_is_a_notification_with_the_title_and_body_of_v063() {
@@ -1939,7 +1939,7 @@ fn a_notifier_that_does_nothing_changes_nothing_else() {
     assert_eq!(failing, recording);
 }
 
-// --- the quit ------------------------------------------------------------------------------------------
+// --- the quit ------------------------------------------------------------------------------------
 
 #[test]
 fn quitting_cancels_every_job_and_none_of_them_is_notified() {
@@ -2042,7 +2042,7 @@ fn a_cancel_by_the_user_is_notified_and_a_cancel_by_the_quit_is_not() {
     assert_eq!(f.notes.shown().len(), 1, "{:?}", f.notes.shown());
 }
 
-// --- a quit that kills the work -----------------------------------------------------------------------
+// --- a quit that kills the work ------------------------------------------------------------------
 
 const STOPPED_BY_THE_QUIT: &str = "Stopped when Arbor quit";
 const STOPPED_WITH_FILES: &str = "Stopped when Arbor quit; the files it wrote may not be committed";
@@ -2182,7 +2182,7 @@ fn a_job_the_quit_told_to_cancel_whose_worker_fails_by_itself_stays_failed_and_n
     );
 }
 
-// --- no sync starts after the quit --------------------------------------------------------------------------
+// --- no sync starts after the quit ---------------------------------------------------------------
 
 #[test]
 fn a_sync_a_job_end_owes_is_not_started_after_the_quit_and_everything_is_left_for_the_next_start() {
@@ -2229,7 +2229,7 @@ fn a_sync_handed_to_the_runner_after_the_quit_is_not_started() {
     assert!(f.sync_states(&root).is_empty());
 }
 
-// --- a panic in a job's thread -----------------------------------------------------------------------------
+// --- a panic in a job's thread -------------------------------------------------------------------
 
 #[test]
 fn a_job_whose_thread_panics_is_ended_as_failed_and_the_next_job_still_starts() {
@@ -2283,7 +2283,7 @@ fn a_job_whose_thread_panics_is_ended_as_failed_and_the_next_job_still_starts() 
     );
 }
 
-// --- the sign-in answer ----------------------------------------------------------------------------------------
+// --- the sign-in answer --------------------------------------------------------------------------
 
 #[test]
 fn a_provider_that_says_it_is_not_signed_in_loses_its_cached_answer() {
@@ -2338,7 +2338,7 @@ fn a_sign_in_the_worker_words_itself_still_loses_the_cached_answer_as_its_line_s
     assert_eq!(f.auth.get("claude", now, false), None);
 }
 
-// --- the database is locked while lines stream --------------------------------------------------------------------
+// --- the database is locked while lines stream ---------------------------------------------------
 
 #[test]
 fn a_locked_database_does_not_slow_the_worker_and_every_line_is_stored_in_order_after() {
@@ -2449,7 +2449,7 @@ fn the_files_of_a_job_are_removed_when_it_ends_whatever_way_it_ends() {
     assert_eq!(f.job_files(), Vec::<String>::new());
 }
 
-// --- a worker or a commit that dies, and a job whose row can't be written ------------------------------------
+// --- a worker or a commit that dies, and a job whose row can't be written ------------------------
 
 #[test]
 fn a_worker_killed_by_a_signal_is_a_failure() {

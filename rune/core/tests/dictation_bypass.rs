@@ -65,7 +65,7 @@ fn denied(code: &str, message: String) -> DictationEvent {
     }
 }
 
-// --- the check, against the stand-in ---------------------------------------------------------------
+// --- the check, against the stand-in -------------------------------------------------------------
 
 #[test]
 fn a_program_without_both_usage_descriptions_is_refused_before_anything_is_asked() {
@@ -164,7 +164,7 @@ fn the_check_clears_a_program_that_declares_both_and_nothing_else() {
     assert!(clear(&*system).is_err());
 }
 
-// --- the real platform, in a test program ------------------------------------------------------------
+// --- the real platform, in a test program --------------------------------------------------------
 
 #[test]
 fn a_start_in_a_test_program_gives_v063s_denied_message_and_lets_the_next_start_through() {
@@ -195,7 +195,7 @@ fn a_start_in_a_test_program_gives_v063s_denied_message_and_lets_the_next_start_
     assert_eq!(dictation_events(&run), [expected.clone(), expected]);
 }
 
-// --- the source -------------------------------------------------------------------------------------
+// --- the source ----------------------------------------------------------------------------------
 
 /// The names of what asks or listens in the system's frameworks.
 const SYSTEM_NAMES: [&str; 12] = [
@@ -758,7 +758,7 @@ fn the_audio_tap_takes_no_lock_and_logs_nothing() {
     }
 }
 
-// --- open_privacy_settings, up to the link ------------------------------------------------------------
+// --- open_privacy_settings, up to the link -------------------------------------------------------
 
 #[test]
 fn each_pane_is_opened_by_the_open_program_with_its_link() {

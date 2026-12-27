@@ -135,7 +135,7 @@ fn a_long_panic_text_is_cut_for_the_answer() {
     assert!(kept.ends_with('…'));
 }
 
-// --- what a panic leaves ---------------------------------------------------------------------------
+// --- what a panic leaves -------------------------------------------------------------------------
 
 /// Runs `count` calls at once that each wait until all of them are inside: they all finish only
 /// when `count` threads exist. True when they did.
@@ -310,7 +310,7 @@ fn a_call_that_waits_for_a_caller_that_gave_up_is_still_answered_once() {
     assert_eq!(call.wait_timeout(WAIT), Some(Ok(5)));
 }
 
-// --- a thread that can't be made -------------------------------------------------------------------
+// --- a thread that can't be made -----------------------------------------------------------------
 
 #[test]
 fn a_thread_that_cannot_be_made_answers_its_caller() {
@@ -353,7 +353,7 @@ fn a_pool_that_can_make_only_one_thread_still_answers_every_call() {
     assert_eq!(calls.pool_threads(), 1);
 }
 
-// --- the end of the pool ---------------------------------------------------------------------------
+// --- the end of the pool -------------------------------------------------------------------------
 
 #[test]
 fn closing_answers_the_calls_that_have_not_begun_as_busy_and_refuses_the_later_ones() {
@@ -386,7 +386,7 @@ fn closing_answers_the_calls_that_have_not_begun_as_busy_and_refuses_the_later_o
     }
 }
 
-// --- a lock a panic poisoned -----------------------------------------------------------------------
+// --- a lock a panic poisoned ---------------------------------------------------------------------
 
 #[test]
 fn a_lock_a_panic_poisoned_is_taken_back_and_logged_once() {
@@ -410,7 +410,7 @@ fn a_lock_a_panic_poisoned_is_taken_back_and_logged_once() {
     assert_eq!(said.len(), 1, "{said:?}");
 }
 
-// --- Core's calls ------------------------------------------------------------------------------------
+// --- Core's calls --------------------------------------------------------------------------------
 
 #[test]
 fn core_runs_a_call_where_it_is_told_and_a_panic_fails_only_that_call() {
@@ -442,7 +442,7 @@ fn core_runs_a_call_where_it_is_told_and_a_panic_fails_only_that_call() {
     );
 }
 
-// --- a panic on a thread of Core's -----------------------------------------------------------------
+// --- a panic on a thread of Core's ---------------------------------------------------------------
 
 #[test]
 fn a_sink_that_panics_on_a_watch_event_is_logged_with_the_thread_and_the_watch_goes_on() {

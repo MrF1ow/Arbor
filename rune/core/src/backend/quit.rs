@@ -9,11 +9,12 @@
 //! # `begin_quit`
 //!
 //! Before it waits for anything, on the caller's thread, `begin_quit` makes the saves
-//! ([`Inner::save_first`]: today the grade queue's file; the chat answers that are being written
-//! join it there), and only then does new work get `Busy` "Arbor is quitting." A save waits for
-//! the queue's lock and the file's at most [`SAVE_WAIT`] each (a change holds the first while its
-//! closure runs), and one that was not made is tried again at the end of `shutdown`. A second call
-//! does nothing. The rest runs on a thread of Core's, in this order, and every step is bounded:
+//! ([`Inner::save_first`]: the grade queue's file; the chat answers that are being written are to
+//! join it there, see the last section), and only then does new work get `Busy` "Arbor is
+//! quitting." A save waits for the queue's lock and the file's at most [`SAVE_WAIT`] each (a change
+//! holds the first while its closure runs), and one that was not made is tried again at the end of
+//! `shutdown`. A second call does nothing. The rest runs on a thread of Core's, in this order, and
+//! every step is bounded:
 //!
 //! 1. a job that is released from now on ends cancelled without starting (a flag), and the asking
 //!    begins: the background sign-in refresh stops, dictation is cancelled and the running jobs are
@@ -87,16 +88,17 @@
 //! # Where the later saves hook in
 //!
 //! The grade queue (its lanes, retries and holds) changes the store through
-//! [`Core::pending_writes`], so `save_first` already writes what it holds. The chat runner's save
-//! of each answering chat's text so far, with the cut-short note, is made in `save_first` too, but
-//! only as a save that is over at a set time, as [`PendingWrites::save_within`] is: `save_first`
-//! runs on the UI thread, inside `quit_now`'s two seconds, so a save there
+//! [`Core::pending_writes`], so `save_first` already writes what it holds. There is no chat runner
+//! yet; when one is added, its save of each answering chat's text so far, with the cut-short note,
+//! is to be made in `save_first` too, but only as a save that is over at a set time, as
+//! [`PendingWrites::save_within`] is: `save_first` runs on the UI thread, inside `quit_now`'s two
+//! seconds, so a save there
 //!
 //! * waits for each lock and each file for a set time at most, and gives up when it is not free
-//!   (a chat save as it is today takes the chat index's lock with no limit, which a save that
-//!   another thread is in the middle of holds for as long as that takes);
+//!   (a chat write in [`crate::chat_threads`] takes the chat index's lock with no limit, which a
+//!   write that another thread is in the middle of holds for as long as that takes);
 //! * knows the user's folder before the quit begins, found once and kept, and starts no `git` to
-//!   find it (today's save may run `git config user.email`, a child that can wait on a library
+//!   find it (a chat write may run `git config user.email`, a child that can wait on a library
 //!   that does not answer);
 //! * holds nothing that waits without limit for something else.
 //!
@@ -305,8 +307,8 @@ impl Core {
 }
 
 impl Inner {
-    /// The saves that come first, before anything waits. Today: the grade queue, which holds a
-    /// write that failed to save too and is tried again. The chats' saves belong here (see the
+    /// The saves that come first, before anything waits: the grade queue, which holds a write that
+    /// failed to save too and is tried again. The chats' saves are to be added here (see the
     /// module's text).
     fn save_first(&self) {
         if !self.pending.save_within(SAVE_WAIT) {

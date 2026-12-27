@@ -689,7 +689,7 @@ fn a_real_list_providers_call_reaches_only_the_stand_in_clis_and_the_servers_of_
     bridge.shutdown();
 }
 
-// --- a Core is started only on scratch folders, with a test bridge and keys in memory ----------------
+// --- a Core is started only on scratch folders, with a test bridge and keys in memory ------------
 
 /// Why a source that starts a `Core` (see [`names_a_core_start`]) could reach the owner's files,
 /// programs or Keychain: its bridge is not one from `PythonBridge::for_test`, its folders are not
@@ -867,7 +867,7 @@ fn the_core_start_check_sees_the_function_named_without_being_called_and_core_un
     }
 }
 
-// --- the files a test makes land in its scratch folder -------------------------------------------------
+// --- the files a test makes land in its scratch folder -------------------------------------------
 
 /// Why a source could make the pending-writes file, the settings or the runner's job files
 /// anywhere but the scratch folder of its test: the folder each is given (the path of the store,

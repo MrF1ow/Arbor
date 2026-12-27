@@ -1317,7 +1317,7 @@ mod tests {
         assert_eq!(hub.threads_running(), 1, "the thread went on");
     }
 
-    // --- events the system lost -------------------------------------------------------------------
+    // --- events the system lost ------------------------------------------------------------------
 
     /// A setup that keeps the feed of the watcher it "starts", so a test can send events through it.
     fn kept_feed() -> (WatchSetup, Arc<Mutex<Option<WatchFeed>>>) {
@@ -1383,7 +1383,7 @@ mod tests {
         assert_eq!(hub.threads_running(), 1, "the watch went on");
     }
 
-    // --- no lock of Core's is held while the app's sink runs --------------------------------------
+    // --- no lock of Core's is held while the app's sink runs -------------------------------------
 
     /// A sink that asks the hub what Core's own calls ask while it is told of an event.
     struct AsksTheHub {

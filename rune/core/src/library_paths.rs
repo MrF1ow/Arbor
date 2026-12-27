@@ -1,7 +1,7 @@
 //! Where a library's files are, and the one place that decides whether a path stays inside it.
 //!
-//! Every path a library file module reads, writes, renames or deletes goes through one of the
-//! three resolvers here, links included. The library's own folder may be reached through a link; what is
+//! Every path a library file module reads, writes, renames or deletes goes through one of the three
+//! resolvers here, links included. The library's own folder may be reached through a link; what is
 //! inside it may not lead out:
 //!
 //! * [`resolve_in_root`] is for what is read: the path must exist, and the answer is the file it

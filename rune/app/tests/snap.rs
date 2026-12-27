@@ -13,8 +13,8 @@ fn command(args: &[&str]) -> Command {
     let mut command = common::arbor_rune();
     command
         .args(args)
-        // RUNE_CPU_FIRST overrides the app's CpuFirst::Off: a value inherited from the shell would bring
-        // the CPU fallback back
+        // RUNE_CPU_FIRST overrides the app's CpuFirst::Off: a value inherited from the shell would
+        // bring the CPU fallback back
         .env_remove("RUNE_CPU_FIRST");
     command
 }

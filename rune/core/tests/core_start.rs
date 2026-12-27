@@ -199,7 +199,7 @@ fn a_settings_file_that_could_not_be_read_at_start_starts_the_watch_when_it_can_
     assert!(until(WAIT, || run.core.watched_root().as_deref() == Some(&*root)));
 }
 
-// --- a save is judged by the file, not by what the screen edited -----------------------------------
+// --- a save is judged by the file, not by what the screen edited ---------------------------------
 
 /// Two libraries (`alpha` first and watched), and the settings as a screen loaded them then. The
 /// names differ in length, so a file written by hand is never the size of the one before it.
@@ -339,7 +339,7 @@ fn a_change_only_another_app_made_to_the_active_library_waits_for_the_next_start
     assert_eq!(run.core.watcher_threads(), 1);
 }
 
-// --- a file-event service that does not answer ------------------------------------------------------
+// --- a file-event service that does not answer ---------------------------------------------------
 
 #[test]
 fn a_start_while_the_file_event_service_hangs_returns_at_once_and_the_watch_runs_when_it_answers() {
@@ -421,7 +421,7 @@ fn a_shutdown_while_the_file_event_service_hangs_returns_and_reports_nothing_aft
     );
 }
 
-// --- the log says when a library is watched ------------------------------------------------------------
+// --- the log says when a library is watched ------------------------------------------------------
 
 /// What the log says under `watch` at the info level, one entry for each line, oldest first.
 fn watch_lines(run: &core_support::Running) -> Vec<String> {
@@ -539,7 +539,7 @@ fn a_setup_that_never_returns_still_counts_as_a_thread_after_shutdown() {
     assert!(until(WAIT, || run.core.watcher_threads() == 0));
 }
 
-// --- the watch follows the library saved last -----------------------------------------------------
+// --- the watch follows the library saved last ----------------------------------------------------
 
 #[test]
 fn a_switch_saved_right_after_start_ends_on_the_library_saved() {
@@ -858,7 +858,7 @@ fn a_database_that_cannot_open_is_not_reported_once_the_library_is_no_longer_the
     assert!(run.log().contains("can't be opened"), "{}", run.log());
 }
 
-// --- a sink may ask Core anything --------------------------------------------------------------------
+// --- a sink may ask Core anything ----------------------------------------------------------------
 
 #[test]
 fn a_sink_that_asks_core_and_saves_settings_while_told_of_a_change_is_not_held_up() {

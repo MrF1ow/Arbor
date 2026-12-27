@@ -1,7 +1,8 @@
 //! The one place Core starts a child process.
 //!
-//! Every child (the Python worker, `uv`, `git`, a provider's tool, `soffice`) starts here, so
-//! the rules that make a child safe hold for all of them and no caller has to remember them:
+//! Every child (the Python worker, `uv`, `git`, the login shell that is asked for the `PATH`, the
+//! program that opens a System Settings pane) starts here, so the rules that make a child safe
+//! hold for all of them and no caller has to remember them:
 //!
 //! * the child leads a new session (`setsid`), so it has no controlling terminal and nothing it
 //!   starts can prompt on one, and a deadline kills the whole group it leads;

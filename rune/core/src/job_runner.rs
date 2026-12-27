@@ -44,15 +44,15 @@
 //!
 //! # Quitting
 //!
-//! [`JobRunner::stop_for_quit`] tells the running jobs to stop and leaves the queue alone: it writes
-//! to no database, so a locked one can't hold up the quit. After it a job that is released ends
-//! cancelled without starting, on its own thread; one that is never released keeps its waiting row,
-//! which the next start closes. The quit raises that flag itself before it asks anything
+//! [`JobRunner::stop_for_quit`] tells the running jobs to stop and leaves the queue alone: it
+//! writes to no database, so a locked one can't hold up the quit. After it a job that is released
+//! ends cancelled without starting, on its own thread; one that is never released keeps its waiting
+//! row, which the next start closes. The quit raises that flag itself before it asks anything
 //! ([`JobRunner::refuse_starts`]), so a job that is released while the asking is stuck on a lock
-//! ends the same way. And no owed sync starts: a sync that is running goes on, one that has not begun is left for the
-//! next start. Its `sync-owed` file in the library stays where it is and the hub is not told the
-//! sync was done. The sync a commit owed only in the hub's memory is lost with the quit, as in
-//! v0.6.3; the next commit or Sync now makes it up.
+//! ends the same way. And no owed sync starts: a sync that is running goes on, one that has not
+//! begun is left for the next start. Its `sync-owed` file in the library stays where it is and the
+//! hub is not told the sync was done. The sync a commit owed only in the hub's memory is lost with
+//! the quit, as in v0.6.3; the next commit or Sync now makes it up.
 //!
 //! The bridge's shutdown is the last step of a quit. A job it cuts short, by killing its worker
 //! or by refusing or killing its `commit-written`, ends cancelled with no notification, whether

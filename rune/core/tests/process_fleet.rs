@@ -364,7 +364,7 @@ fn a_spared_start_that_the_last_kill_finds_making_its_process_ends_the_child_it_
     assert_eq!(stage.fleet.counts(), (0, 0));
 }
 
-// --- what the fleet does not take ------------------------------------------------------------------------
+// --- what the fleet does not take ----------------------------------------------------------------
 
 /// Whether `pid` is a child of this process that nobody has waited for, running or ended. It sends
 /// no signal and leaves the child to be waited for.

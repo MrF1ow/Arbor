@@ -36,7 +36,7 @@ const BUSY: &str = "Arbor is quitting.";
 /// A ceiling no test waits for: a quit that returns has not used it.
 const AN_HOUR: Duration = Duration::from_secs(3600);
 
-// --- the stand-in worker ------------------------------------------------------------------------------
+// --- the stand-in worker -------------------------------------------------------------------------
 
 /// A job that ignores everything but a kill: it makes a child of its own that ignores SIGTERM
 /// too, and writes both ids.
@@ -108,7 +108,7 @@ const COMMIT_FOR_EVER: &str = r#"    echo $$ > "$here/commit-pid"
     echo x > "$here/commit-began"
     while true; do sleep 0.05; done"#;
 
-// --- a Core with jobs ---------------------------------------------------------------------------------
+// --- a Core with jobs ----------------------------------------------------------------------------
 
 struct Jobs {
     run: Running,
@@ -188,7 +188,7 @@ fn refused() -> ApiError {
     ApiError::busy(BUSY)
 }
 
-// --- new work is refused ------------------------------------------------------------------------------
+// --- new work is refused -------------------------------------------------------------------------
 
 #[test]
 fn from_begin_quit_new_work_gets_busy_and_the_lookups_that_answer_while_quitting_still_run() {
@@ -324,7 +324,7 @@ fn a_job_made_after_quit_now_ends_cancelled_without_starting_a_worker() {
     );
 }
 
-// --- the grace and what it ends ---------------------------------------------------------------------------
+// --- the grace and what it ends ------------------------------------------------------------------
 
 #[test]
 fn at_the_grace_a_worker_that_ignores_the_stop_is_killed_with_its_own_child_and_no_one_is_told() {
@@ -691,7 +691,7 @@ fn a_core_dropped_without_a_quit_kills_its_workers() {
     assert!(dead(pid), "the worker outlived its Core");
 }
 
-// --- quit_now ------------------------------------------------------------------------------------------------
+// --- quit_now ------------------------------------------------------------------------------------
 
 /// Ends the stuck state when dropped, the last thing made stuck first: the hub is let go before
 /// the thread that waits for it is waited for.
@@ -1015,7 +1015,7 @@ fn quit_now_returns_with_every_one_of_them_stuck_at_once() {
     stuck(&["all"]);
 }
 
-// --- the same quit, through shutdown, with a sink stuck -------------------------------------------------------
+// --- the same quit, through shutdown, with a sink stuck ------------------------------------------
 
 #[test]
 fn a_quit_while_a_sink_blocks_the_end_of_a_job_still_ends_the_children_and_returns() {
@@ -1037,7 +1037,7 @@ fn a_quit_while_a_sink_blocks_the_end_of_a_job_still_ends_the_children_and_retur
     let _ = go_tx.send(());
 }
 
-// --- the kill at the grace, whatever the quit's asking is stuck on --------------------------------------------
+// --- the kill at the grace, whatever the quit's asking is stuck on -------------------------------
 
 /// How long after the grace the children must be gone: far less than the hour the ceiling is away.
 const SOON_AFTER_THE_GRACE: Duration = Duration::from_secs(3);
@@ -1221,7 +1221,7 @@ fn with_the_hubs_lock_held_a_commit_asked_for_after_the_grace_does_not_start() {
     );
 }
 
-// --- what a quit's log lines wait for ---------------------------------------------------------------------
+// --- what a quit's log lines wait for ------------------------------------------------------------
 
 /// A setup whose Core writes its log to a named pipe the test holds the read end of.
 fn setup_with_a_log_pipe() -> (Setup, LogPipe) {
@@ -1308,7 +1308,7 @@ fn begin_quit_returns_within_two_seconds_with_the_log_held_and_the_queue_unwrita
     with_the_log_held_and_the_queue_unwritable(|core| core.begin_quit());
 }
 
-// --- shutdown's one deadline --------------------------------------------------------------------------------
+// --- shutdown's one deadline ---------------------------------------------------------------------
 
 /// What a shutdown may take past the ceiling and `THREAD_WAIT`: the time its last wait needs to
 /// wake on a machine that is busy. Less than any wait a shutdown could add past its deadline (a

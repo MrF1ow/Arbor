@@ -142,7 +142,8 @@ fn a_real_commit_that_a_quit_finds_under_way_is_not_cut_short() {
     assert_eq!(fleet.counts(), (0, 0));
 }
 
-/// A bare repository beside the library, made its `arbor` remote, which is the name the worker syncs with, with the library's commit on it.
+/// A bare repository beside the library, made its `arbor` remote, which is the name the worker
+/// syncs with, with the library's commit on it.
 fn library_with_a_remote(home: &Home, library: &Library) -> PathBuf {
     let remote = home.scratch.dir.path().join("remote.git");
     let made = Git::new("git")

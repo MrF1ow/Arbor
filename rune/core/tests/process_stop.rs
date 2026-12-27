@@ -63,7 +63,7 @@ fn started(starts: &Path) -> usize {
     fs::read_to_string(starts).map_or(0, |text| text.lines().count())
 }
 
-// --- a call whose token is already cancelled starts nothing ----------------------------------------
+// --- a call whose token is already cancelled starts nothing --------------------------------------
 
 #[test]
 fn a_call_whose_token_is_already_cancelled_starts_no_child_and_ends_as_cancelled() {
@@ -98,7 +98,7 @@ fn a_call_whose_token_is_already_cancelled_starts_no_child_and_ends_as_cancelled
     assert_eq!(started(&starts), 0, "a child was started");
 }
 
-// --- a cancel is honoured at every moment -----------------------------------------------------------
+// --- a cancel is honoured at every moment --------------------------------------------------------
 
 /// The child wrote 60 KB of two-byte lines and ended; they wait in the pipe, and the callback takes
 /// 200 microseconds for each. A cancel that comes after the child's end, between those lines, ends
@@ -428,7 +428,7 @@ fn every_other_stop_is_still_a_kill_at_once_and_the_leader_is_never_asked() {
     }
 }
 
-// --- no descriptor of ours reaches a child --------------------------------------------------------
+// --- no descriptor of ours reaches a child -------------------------------------------------------
 //
 // On macOS the standard library makes a pipe and then marks it close-on-exec, in two steps, and a
 // socket the same: a process another thread forks in between keeps it open for as long as it

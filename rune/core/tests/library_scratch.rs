@@ -1,11 +1,11 @@
-//! A test that touches library files makes its libraries in its own scratch folder. `common::library_in`
-//! is the one way: it fails when the folder it made is outside the scratch folder or is the real
-//! home or a folder above it. The scan reads every source of the crate that names the database
-//! module (`arbor_core::db`), `with_connection`, the search, `rusqlite` or the second process that
-//! writes to a library, and refuses the ways a person could write by accident a folder that is not
-//! one of those: in a test, any path from the top of the disk or the home (`/…`, `~/…`); in a
-//! source of the crate, one under the home or the temp folders; and in both the home, the temp
-//! folder or the folder the test runs in, any use of the environment (a variable, or
+//! A test that touches library files makes its libraries in its own scratch folder.
+//! `common::library_in` is the one way: it fails when the folder it made is outside the scratch
+//! folder or is the real home or a folder above it. The scan reads every source of the crate that
+//! names the database module (`arbor_core::db`), `with_connection`, the search, `rusqlite` or the
+//! second process that writes to a library, and refuses the ways a person could write by accident a
+//! folder that is not one of those: in a test, any path from the top of the disk or the home (`/…`,
+//! `~/…`); in a source of the crate, one under the home or the temp folders; and in both the home,
+//! the temp folder or the folder the test runs in, any use of the environment (a variable, or
 //! `env!("CARGO_MANIFEST_DIR")`), `..` in a path, a path made from a literal or from nothing, and a
 //! temporary folder of a test's own. A test that gives the Python worker a `--root` may name no
 //! folder under the home or the temp folders either; for a stand-in worker, `/r` is only a word.

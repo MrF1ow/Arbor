@@ -139,7 +139,7 @@ fn busy(result: Result<(), ApiError>) -> ApiError {
     error
 }
 
-// --- B17: the session on the UI thread -----------------------------------------------------------
+// --- the session on the UI thread ----------------------------------------------------------------
 
 #[test]
 fn a_start_asks_both_questions_and_listens_on_the_ui_thread() {
@@ -184,7 +184,7 @@ fn partials_and_the_final_text_arrive_in_order_and_end_the_session() {
     assert_eq!(rig.standin.count(&Call::LetGo(0)), 1);
 }
 
-// --- B117: stop ----------------------------------------------------------------------------------
+// --- stop ----------------------------------------------------------------------------------------
 
 #[test]
 fn a_stop_ends_the_audio_and_the_recognisers_final_text_ends_the_session() {
@@ -240,7 +240,7 @@ fn a_stop_that_hears_nothing_says_why() {
     assert_eq!(rig.terminals(), [error("no_speech", no_speech_message())]);
 }
 
-// --- B117: cancel --------------------------------------------------------------------------------
+// --- cancel --------------------------------------------------------------------------------------
 
 #[test]
 fn a_cancel_sends_nothing_lets_go_and_frees_the_next_start() {
@@ -259,7 +259,7 @@ fn a_cancel_sends_nothing_lets_go_and_frees_the_next_start() {
     assert!(rig.running());
 }
 
-// --- B117: one session ---------------------------------------------------------------------------
+// --- one session ---------------------------------------------------------------------------------
 
 #[test]
 fn a_second_start_gets_busy_at_once_whatever_the_first_is_doing() {
@@ -384,7 +384,7 @@ fn the_waits_of_the_app_are_v063s_and_those_of_a_test_are_short() {
     );
 }
 
-// --- B117: exactly one terminal event ------------------------------------------------------------
+// --- exactly one terminal event ------------------------------------------------------------------
 
 #[test]
 fn exactly_one_terminal_event_and_nothing_after_it() {
@@ -456,7 +456,7 @@ fn a_start_works_after_a_terminal_event_and_its_events_are_its_own() {
     assert_eq!(rig.standin.count(&Call::LetGo(1)), 1);
 }
 
-// --- B117: a late answer of an earlier session ---------------------------------------------------
+// --- a late answer of an earlier session ---------------------------------------------------------
 
 #[test]
 fn a_late_callback_of_an_earlier_session_never_touches_a_later_one() {
@@ -517,7 +517,7 @@ fn a_late_permission_answer_of_an_earlier_session_never_touches_a_later_one() {
     assert_eq!(rig.standin.count(&Call::MicrophoneOn(0)), 1);
 }
 
-// --- B117: a stop or cancel before the microphone is on ------------------------------------------
+// --- a stop or cancel before the microphone is on ------------------------------------------------
 
 #[test]
 fn a_stop_or_cancel_while_a_question_is_open_never_starts_the_microphone() {
@@ -821,7 +821,7 @@ fn the_first_end_the_recogniser_gives_is_the_sessions_end_before_and_after_liste
     }
 }
 
-// --- what a listener may be held by ---------------------------------------------------------------
+// --- what a listener may be held by --------------------------------------------------------------
 
 #[test]
 fn a_listener_is_send_and_sync_by_its_own_promise() {
@@ -833,7 +833,7 @@ fn a_listener_is_send_and_sync_by_its_own_promise() {
     send_and_sync::<Box<dyn Listening>>();
 }
 
-// --- B117: the microphone let go on every way out ------------------------------------------------
+// --- the microphone let go on every way out ------------------------------------------------------
 
 #[test]
 fn the_microphone_is_let_go_on_every_way_out() {
@@ -1017,7 +1017,7 @@ fn a_thread_that_finds_another_in_the_sink_leaves_its_event_to_that_one() {
     );
 }
 
-// --- a system that gives no thread for a wait ------------------------------------------------------
+// --- a system that gives no thread for a wait ----------------------------------------------------
 
 #[test]
 fn a_stop_ends_at_once_with_what_was_heard_when_the_system_gives_no_timer() {
@@ -1272,7 +1272,7 @@ fn with_the_real_timers_the_auto_stop_asks_for_the_final_text() {
     });
 }
 
-// --- B18: what fails -----------------------------------------------------------------------------
+// --- what fails ----------------------------------------------------------------------------------
 
 #[test]
 fn a_refused_question_ends_with_v063s_text_and_the_next_start_goes_through() {
