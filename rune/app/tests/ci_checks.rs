@@ -301,7 +301,7 @@ fn the_ci_rune_job_runs_the_same_three_checks_on_macos_with_the_allow_switch() {
     assert_eq!(job.matches("working-directory: rune").count(), 2, "{job}");
     assert!(fs::read_to_string(SCRIPT)
         .unwrap()
-        .contains("cargo test --workspace"));
+        .contains("cargo test --workspace --no-fail-fast "));
     // the toolchain is the one rune/rust-toolchain.toml names
     let toolchain = fs::read_to_string(TOOLCHAIN).unwrap();
     let channel = toolchain
@@ -418,13 +418,15 @@ fn ci_test_lists_the_gpu_scenes_that_skipped_and_exits_0() {
 }
 
 // The script gives cargo one test at a time and no colour, whatever the environment asks for, so a
-// skip line can't be split by another test and the "Running" line has no colour codes before it.
+// skip line can't be split by another test and the "Running" line has no colour codes before it. A
+// test program that fails doesn't stop the ones after it.
 #[test]
-fn ci_test_runs_the_tests_one_at_a_time_with_cargo_s_colours_off() {
+fn ci_test_runs_every_program_one_test_at_a_time_with_cargo_s_colours_off() {
     let run = run_script("exit 0");
     assert!(
-        run.stub_log
-            .ends_with("/rune test --workspace -- --nocapture --test-threads=1 [color=never]\n"),
+        run.stub_log.ends_with(
+            "/rune test --workspace --no-fail-fast -- --nocapture --test-threads=1 [color=never]\n"
+        ),
         "run in rune/: {}",
         run.stub_log
     );
