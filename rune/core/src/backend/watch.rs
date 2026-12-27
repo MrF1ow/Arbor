@@ -1064,7 +1064,7 @@ mod tests {
             titles.clone(),
             quiet_log(),
             Duration::from_millis(20),
-            Duration::from_millis(80),
+            EXPIRY,
             setup,
             SETUP_LIMIT,
         );
@@ -1073,6 +1073,11 @@ mod tests {
 
     /// For a wait that must end: long enough for a slow machine.
     const WAIT: Duration = Duration::from_secs(60);
+
+    /// How long a hub of these tests keeps a change it hasn't reported. Longer than any pause of
+    /// the machine: past the expiry the change is dropped and its report never comes, so no wait
+    /// would save the test. What the expiry does is tested on [`Pending`], with times of its own.
+    const EXPIRY: Duration = Duration::from_secs(3600);
 
     fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
         let end = Instant::now() + WAIT;
@@ -1293,7 +1298,7 @@ mod tests {
             Arc::new(DigestTitles::new()),
             quiet_log(),
             Duration::from_millis(20),
-            Duration::from_millis(500),
+            EXPIRY,
             setup,
             SETUP_LIMIT,
         );
@@ -1415,7 +1420,7 @@ mod tests {
             Arc::new(DigestTitles::new()),
             quiet_log(),
             Duration::from_millis(20),
-            Duration::from_millis(500),
+            EXPIRY,
             setup,
             SETUP_LIMIT,
         ));
@@ -1542,7 +1547,7 @@ mod tests {
             Arc::new(DigestTitles::new()),
             quiet_log(),
             Duration::from_millis(20),
-            Duration::from_millis(80),
+            EXPIRY,
             setup,
             limit,
         );
@@ -1629,7 +1634,7 @@ mod tests {
             Arc::new(DigestTitles::new()),
             log,
             Duration::from_millis(20),
-            Duration::from_millis(80),
+            EXPIRY,
             hang.setup(),
             Duration::from_millis(30),
         );
@@ -1761,7 +1766,7 @@ mod tests {
             Arc::new(DigestTitles::new()),
             quiet_log(),
             Duration::from_millis(20),
-            Duration::from_millis(80),
+            EXPIRY,
             hang.setup(),
             Duration::from_millis(30),
         );

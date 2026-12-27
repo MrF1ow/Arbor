@@ -315,7 +315,8 @@ pub struct Setup {
     pub dictation: Option<arbor_core::dictation::Parts>,
     /// The UI thread, when not the calling thread.
     pub main: Option<arbor_core::MainThread>,
-    /// Core's waits, when not the fast ones.
+    /// Core's waits, when not the fast ones. The watch's expiry and `git`'s deadline are
+    /// always long ones.
     pub timings: Option<arbor_core::Timings>,
     /// What Core keeps its keys in, when not `secrets`.
     pub secret_store: Option<Arc<dyn arbor_core::SecretStore>>,
@@ -380,7 +381,8 @@ impl Setup {
         self
     }
 
-    /// Core is given these waits.
+    /// Core is given these waits, but for the watch's expiry and `git`'s deadline, which are
+    /// always long ones.
     pub fn with_timings(mut self, timings: arbor_core::Timings) -> Setup {
         self.timings = Some(timings);
         self
@@ -506,6 +508,14 @@ impl Setup {
         if let Some(timings) = self.timings {
             config.timings = timings;
         }
+        // The fast expiry is 120 ms. A machine that pauses the watch thread for longer drops the
+        // change, and the report a test waits for never comes. What the expiry does is tested where
+        // the time is the test's own, in `backend/watch.rs`.
+        config.timings.watch_expiry = Duration::from_secs(3600);
+        // The fast deadline of a `git` call is 1.2 s. On a slow machine the real `git` a test needs
+        // an answer from can take longer, and would be killed. The deadline is tested in
+        // `git_runner.rs`.
+        config.timings.git_deadline = arbor_core::Timings::default().git_deadline;
         let core = match (&self.watcher, self.dictation) {
             (Watcher::Fake(watch), None) => {
                 Core::start_with_watch(config, watch.setup(), self.setup_limit)?
