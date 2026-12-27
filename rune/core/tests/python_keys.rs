@@ -1,6 +1,7 @@
 //! A key never reaches a job line, an event, a one-shot answer, a streamed answer, an error text
 //! or the standard error a call hands back, in whatever form a tool repeats it: as kept, trimmed,
-//! with its line breaks escaped, or quoted the way a JSON string or a Python error quotes it.
+//! with its line breaks escaped, or quoted the way a JSON string or a Python error quotes it,
+//! including the `\uXXXX` spelling of the worker's own `json.dumps` for a character outside ASCII.
 //! A line or an answer that holds no key stays as the worker printed it.
 
 mod common;
@@ -20,11 +21,19 @@ const PROMPT: Duration = Duration::from_secs(30);
 
 /// Keys as a person may save them: with a line break or a space at an end, with a line break in
 /// the middle, with a quote and a backslash in them.
-const KEYS: [&str; 4] = [
+///
+/// The last four hold a character outside ASCII, as a key pasted from a web page does: a hyphen
+/// below U+FFFF, a zero-width space, a character above U+FFFF (two `\u` escapes in `json.dumps`)
+/// and a DEL, with a line break and a quote in one of them.
+const KEYS: [&str; 8] = [
     "sk-test-trailing-not-real\n",
     "  sk-test-leading-not-real",
     "sk-test-upper\nlower-not-real\r\n",
     "sk-test-quote\"inside\\slash-not-real",
+    "sk-test-hyphen\u{2011}inside-not-real",
+    "sk-test-zero\u{200b}width-not-real\n",
+    "sk-test-emoji\u{1F600}inside-not-real",
+    "sk-test-mixed\u{2011}\"firstpart\u{7f}secondpart\nthirdpart\u{1F600}-not-real",
 ];
 
 /// What a tool does with the key it was given: `list-models` fails with the key in its standard
@@ -41,6 +50,13 @@ shapes = [
     escaped,
     json.dumps(bare, ensure_ascii=False)[1:-1],
     json.dumps(escaped, ensure_ascii=False)[1:-1],
+    # What the real worker prints: json.dumps with its default, every character outside printable
+    # ASCII as a lowercase \\uXXXX (a pair above U+FFFF).
+    json.dumps(bare)[1:-1],
+    json.dumps(escaped)[1:-1],
+    # What ascii() shows.
+    ascii(bare)[1:-1],
+    ascii(escaped)[1:-1],
 ]
 if '\n' not in bare and '\r' not in bare:
     shapes += [bare, 'Bearer ' + key]
@@ -61,10 +77,11 @@ fn args(parts: &[&str]) -> Vec<String> {
 }
 
 /// The pieces of `key` that are free of everything a quoting changes: any of them left in a text
-/// means the key, or a part of it, got through.
+/// means the key, or a part of it, got through. A quoting changes a line break, a quote, a
+/// backslash and every character outside printable ASCII.
 fn pieces(key: &str) -> Vec<String> {
     key.trim()
-        .split(['\n', '\r', '"', '\\'])
+        .split(|c: char| matches!(c, '"' | '\\') || !(' '..='~').contains(&c))
         .filter(|piece| !piece.is_empty())
         .map(String::from)
         .collect()

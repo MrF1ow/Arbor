@@ -344,6 +344,67 @@ fn a_key_is_hidden_trimmed_with_its_line_breaks_escaped_and_as_json_and_python_q
     );
 }
 
+/// A key of plain printable ASCII is spelled the same by every tool that writes ASCII, so it gets
+/// the three forms it always had and no more.
+#[test]
+fn a_key_of_printable_ascii_gets_only_its_own_three_forms() {
+    assert_eq!(
+        key_forms("sk-test-plain-not-real"),
+        ["sk-test-plain-not-real"]
+    );
+    assert_eq!(
+        key_forms("sk-a\"b\\c'd"),
+        ["sk-a\"b\\c'd", "sk-a\\\"b\\\\c'd", "sk-a\"b\\\\c'd"]
+    );
+}
+
+/// A character outside printable ASCII is what Python's `json.dumps` (the worker's own), `repr`
+/// of the UTF-8 bytes (what `http.client` prints) and `ascii()` each spell their own way.
+#[test]
+fn a_key_with_a_character_outside_ascii_is_hidden_as_python_writes_it_in_ascii() {
+    assert_eq!(
+        key_forms("sk-a\u{2011}b"),
+        ["sk-a\u{2011}b", "sk-a\\u2011b", "sk-a\\xe2\\x80\\x91b"]
+    );
+    // Above U+FFFF: a pair of \u escapes in json.dumps, one \U in ascii().
+    assert_eq!(
+        key_forms("sk-\u{1F600}"),
+        [
+            "sk-\u{1F600}",
+            "sk-\\ud83d\\ude00",
+            "sk-\\xf0\\x9f\\x98\\x80",
+            "sk-\\U0001f600"
+        ]
+    );
+    // DEL, a character below U+0100, and a line break and a quote with them.
+    assert_eq!(
+        key_forms("sk-\u{7f}\u{e9}\"\n"),
+        [
+            "sk-\u{7f}\u{e9}\"",
+            "sk-\u{7f}\u{e9}\\\"",
+            "sk-\\u007f\\u00e9\\\"",
+            "sk-\\x7f\\xc3\\xa9\"",
+            "sk-\\x7f\\xe9\""
+        ]
+    );
+}
+
+#[test]
+fn a_key_with_a_character_outside_ascii_is_hidden_as_json_dumps_writes_it_in_a_log_line() {
+    let scratch = Scratch::new();
+    let log = open(&scratch);
+    log.register_secret("sk-test-hyphen\u{2011}emoji\u{1F600}-not-real\n");
+    log.log(
+        Level::Info,
+        "m",
+        r#"{"message": "bad key sk-test-hyphen\u2011emoji\ud83d\ude00-not-real"}"#,
+    );
+    assert_eq!(
+        lines(&scratch),
+        vec!["2026-12-23T10:11:12.345Z INFO m {\"message\": \"bad key ***\"}".to_string()]
+    );
+}
+
 /// The redactor on its own, given keys the writer would never register.
 #[test]
 fn redact_ignores_empty_and_blank_keys_itself() {

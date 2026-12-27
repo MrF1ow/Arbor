@@ -9,10 +9,22 @@ pub const MASK: &str = "***";
 ///
 /// The key is trimmed first: a key saved with a line break or a space at an end is repeated
 /// without it by most tools. Then, for the key and for the key with its line breaks written as
-/// `\n` and `\r` (as a log line shows it, and as Python quotes a header value), three spellings:
-/// the text itself, the text as a JSON string holds it (`"` as `\"`, `\` as `\\`, a control
-/// character escaped) and the text with only its backslashes doubled (as Python's `repr` shows
-/// a string with a `\` in it). Empty for a key that is empty or only whitespace.
+/// `\n` and `\r` (as a log line shows it, and as Python quotes a header value), these spellings:
+///
+/// - the text itself;
+/// - the text as a JSON string holds it (`"` as `\"`, `\` as `\\`, a control character escaped);
+/// - the text with only its backslashes doubled (as Python's `repr` shows a string with a `\` in
+///   it);
+/// - the text as Python's `json.dumps` writes it by default, which is the JSON form with every
+///   character outside printable ASCII (DEL included) as a lowercase `\uXXXX`, a pair of them
+///   above U+FFFF;
+/// - the text as Python's `repr` shows its UTF-8 bytes (`b'...'`, as `http.client` prints a
+///   header), every byte outside printable ASCII as `\xXX`;
+/// - the text as Python's `ascii()` shows it: `\xXX`, `\uXXXX` or `\UXXXXXXXX` for each character
+///   outside printable ASCII.
+///
+/// A key of printable ASCII gets the first three only, as the others spell it the same. Empty for
+/// a key that is empty or only whitespace.
 pub fn key_forms(secret: &str) -> Vec<String> {
     let secret = secret.trim();
     if secret.is_empty() {
@@ -25,6 +37,9 @@ pub fn key_forms(secret: &str) -> Vec<String> {
             text.to_string(),
             json_escaped(text),
             text.replace('\\', "\\\\"),
+            json_ascii(text),
+            utf8_bytes_repr(text),
+            ascii_repr(text),
         ] {
             if !forms.contains(&form) {
                 forms.push(form);
@@ -47,6 +62,66 @@ fn json_escaped(text: &str) -> String {
         .and_then(|q| q.strip_suffix('"'))
         .unwrap_or_default()
         .to_string()
+}
+
+/// What Python's `json.dumps` writes for `text` with its default (`ensure_ascii=True`), without the
+/// quotes around it.
+fn json_ascii(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What Python's `repr` shows for the UTF-8 bytes of `text`, without the `b'` and `'` around it.
+fn utf8_bytes_repr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b' '..=b'~' => out.push(char::from(byte)),
+            _ => out.push_str(&format!("\\x{byte:02x}")),
+        }
+    }
+    out
+}
+
+/// What Python's `ascii()` shows for `text`, without the quotes around it.
+fn ascii_repr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ' '..='~' => out.push(c),
+            _ => match u32::from(c) {
+                code @ 0..=0xff => out.push_str(&format!("\\x{code:02x}")),
+                code @ 0x100..=0xffff => out.push_str(&format!("\\u{code:04x}")),
+                code => out.push_str(&format!("\\U{code:08x}")),
+            },
+        }
+    }
+    out
 }
 
 /// `text` with every occurrence of a key, and the user information (`user:password@`) of every

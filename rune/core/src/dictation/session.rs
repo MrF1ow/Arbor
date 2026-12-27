@@ -209,6 +209,11 @@ impl Dictation {
     ///
     /// Errors: `Busy` "Dictation is already running." while a session is, and `Busy` "Arbor is
     /// quitting." once Core is ending; `Io` on a system that has no dictation.
+    ///
+    /// Unlike v0.6.3, which ended the old session and started the new one, a start while a
+    /// session runs (a stopping one too) is refused: there is one session at a time, and the
+    /// first of a stop, a cancel and the auto-stop to reach it wins, so the text of a session
+    /// that was stopped is never thrown away by a later press.
     pub fn start(&self) -> Result<(), ApiError> {
         let shared = &self.shared;
         if let Some(error) = shared.platform.refusal() {
@@ -247,6 +252,9 @@ impl Dictation {
 
     /// Ends the session and sends nothing. Does nothing when no session runs, or one has been
     /// stopped already.
+    ///
+    /// Unlike v0.6.3, whose cancel tore down any session, this leaves one that is already
+    /// stopping alone, for the same reason: the stop won, and its text is still to be sent.
     pub fn cancel(&self) {
         let shared = &self.shared;
         let taken = {
