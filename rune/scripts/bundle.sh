@@ -31,7 +31,7 @@ out="$root/target/bundle"
 
 # One run at a time. The lock is on a file under target/bundle, held on descriptor 8 by this script
 # itself: every program it starts inherits the descriptor, so the lock lasts until the last of them
-# ends, even if this script is killed first. (Not 9: the cargo wrapper opens that one.)
+# ends, even if this script is killed first. (Not 9: a `cargo` wrapper that serialises builds, as some setups put on PATH, opens that one.)
 mkdir -p -- "$out" || fail "cannot create $out"
 exec 8>>"$out/.lock" || fail "cannot open the lock file $out/.lock"
 /usr/bin/lockf -s -t 0 8
@@ -46,8 +46,9 @@ fi
 cd -- "$root" || fail "cannot enter $root"
 
 # `rune bundle` runs the `cargo` it finds on PATH unless CARGO says otherwise. An inherited CARGO
-# (a cargo that started this script sets it to the real binary) would skip the build lock wrapper that
-# plain `cargo` goes through, so the one this script calls and the one `rune bundle` calls are the same.
+# (a cargo that started this script sets it to the real binary) would skip any wrapper around `cargo`
+# on PATH (one that serialises builds, say), so the `cargo` this script calls and the one `rune bundle`
+# calls are the same.
 unset CARGO
 
 command -v cargo >/dev/null 2>&1 || fail "cargo is not on PATH; install Rust first (https://rustup.rs)"

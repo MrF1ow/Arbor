@@ -18,9 +18,9 @@ pub fn spec() -> AppSpec<State> {
 
 /// The app for a checked run. A headless run (`--snap`, `--script`, `--tree`) gets `CpuFirst::Off`:
 /// under Rune's default (`Auto`) a host with no adapter falls back to its CPU painter, prints a line,
-/// and still exits 0 with a PNG, where D32 wants exit 1 with Rune's error and no PNG. The window keeps
-/// Rune's default start, which opens on the CPU painter and hands over to the GPU in the background.
-/// `RUNE_CPU_FIRST` still overrides either.
+/// and still exits 0 with a PNG, where a headless run with no adapter should exit 1 with Rune's error
+/// and no PNG. The window keeps Rune's default start, which opens on the CPU painter and hands over to
+/// the GPU in the background. `RUNE_CPU_FIRST` still overrides either.
 pub fn app(run: Run) -> App<State> {
     let app = App::new(spec()).centered();
     match run {

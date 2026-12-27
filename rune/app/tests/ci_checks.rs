@@ -1,6 +1,6 @@
-//! B55, B56, B130: the three `rune/` checks in the profile and in CI, and `rune/scripts/ci-test.sh`,
-//! the CI test step. The profile and the workflow are read as text (no YAML crate). The script runs
-//! against a stub `cargo` that comes first on PATH: no test here starts the real cargo.
+//! The three `rune/` checks in the profile and in CI, and `rune/scripts/ci-test.sh`, the CI test
+//! step. The profile and the workflow are read as text (no YAML crate). The script runs against a
+//! stub `cargo` that comes first on PATH: no test here starts the real cargo.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -102,7 +102,7 @@ fn position(haystack: &str, needle: &str) -> usize {
         .unwrap_or_else(|| panic!("missing `{needle}` in:\n{haystack}"))
 }
 
-// B55: the profile runs the three checks, after another one, and has the two rules.
+// The profile runs the three checks, after another one, and has the two rules.
 #[test]
 fn the_profile_has_the_three_rune_checks_in_order_after_another_check_and_the_two_rune_rules() {
     assert_eq!(rune_profile_problem(&repo_file(".flow/profile.yaml")), None);
@@ -118,7 +118,7 @@ fn made_up_profile() -> String {
     )
 }
 
-// B55: edits that belong to `desktop/` leave the `rune/` check alone, whatever they do to the numbers.
+// Edits that belong to `desktop/` leave the `rune/` check alone, whatever they do to the numbers.
 #[test]
 fn the_profile_check_ignores_what_desktop_changes() {
     let base = made_up_profile();
@@ -197,7 +197,7 @@ fn the_profile_check_ignores_what_desktop_changes() {
     }
 }
 
-// B55: what `rune/` owns is pinned word for word.
+// What `rune/` owns is pinned word for word.
 #[test]
 fn the_profile_check_catches_what_changes_the_rune_checks_or_rules() {
     let base = made_up_profile();
@@ -266,7 +266,7 @@ fn the_profile_check_catches_what_changes_the_rune_checks_or_rules() {
     }
 }
 
-// B55: the CI job runs the same three checks on macos-latest, with the allow switch, uv first.
+// The CI job runs the same three checks on macos-latest, with the allow switch, uv first.
 #[test]
 fn the_ci_rune_job_runs_the_same_three_checks_on_macos_with_the_allow_switch() {
     let job = job("rune");
@@ -398,7 +398,7 @@ printf '\ntest result: ok. 3 passed\n\n'
 printf '   Doc-tests arbor_core\n\nrunning 0 tests\n\ntest result: ok. 0 passed\n'
 "#;
 
-// B56: no Metal adapter on the runner → the scenes skip and the job lists them, once per binary.
+// No Metal adapter on the runner → the scenes skip and the job lists each by test program and test name.
 #[test]
 fn ci_test_lists_the_gpu_scenes_that_skipped_and_exits_0() {
     let run = run_script(&format!("{SKIPS}exit 0"));
@@ -417,7 +417,7 @@ fn ci_test_lists_the_gpu_scenes_that_skipped_and_exits_0() {
     );
 }
 
-// B56: the script gives cargo one test at a time and no colour, whatever the environment asks for, so a
+// The script gives cargo one test at a time and no colour, whatever the environment asks for, so a
 // skip line can't be split by another test and the "Running" line has no colour codes before it.
 #[test]
 fn ci_test_runs_the_tests_one_at_a_time_with_cargo_s_colours_off() {
@@ -446,7 +446,7 @@ fn ci_test_says_so_when_no_scene_skipped() {
     );
 }
 
-// B130: a failing, timed-out or killed cargo never turns green through the pipe.
+// A failing, timed-out or killed cargo never turns green through the pipe.
 #[test]
 fn ci_test_passes_cargo_s_failure_through_with_its_exit_code() {
     for (stub, code) in [

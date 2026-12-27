@@ -1,7 +1,7 @@
 //! `rune/scripts/bundle.sh`, run from a copy in a temp checkout with stub `cargo`, `rune`, `codesign` and
 //! `mv` programs first on PATH. Nothing here calls the real cargo, downloads anything or builds a
-//! release (`cargo test` already holds the build lock, and a real bundle takes minutes); the real
-//! script is run by hand, with its output in the PR.
+//! release (`cargo test` is already running, and a real bundle takes minutes); the real script is run
+//! by hand.
 
 #[cfg(not(target_os = "macos"))]
 #[test]
@@ -937,7 +937,7 @@ exec /bin/mv "$@"
         no_leftovers(&tree);
     }
 
-    /// The awkward paths (B128) that can't be a folder name are named here with why; the rest each host a
+    /// The awkward paths that can't be a folder name are named here with why; the rest each host a
     /// whole checkout and a build.
     #[test]
     fn awkward_checkout_paths_still_build() {
@@ -1075,7 +1075,7 @@ exec /bin/mv "$@"
         );
     }
 
-    /// Awkward text (B128) where the script reads text from Cargo.toml: none of it is a version, a Rune URL
+    /// Awkward text where the script reads text from Cargo.toml: none of it is a version, a Rune URL
     /// or a rev, so each is refused with its own message before anything is installed or built.
     #[test]
     fn awkward_text_in_cargo_toml_is_refused_before_anything_runs() {
