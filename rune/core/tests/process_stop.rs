@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use arbor_core::process::{run, CancelToken, Command, End, RunOptions};
-use common::standin::{is_reaped, pid_exists, pid_in, sh, wait_until_dead};
+use common::standin::{is_reaped, pid_exists, pid_in, python, sh, wait_until_dead};
 use common::Scratch;
 
 /// A generous bound for calls that must not wait for their child's own long sleep.
@@ -219,14 +219,34 @@ fn a_cancel_during_the_drain_grace_ends_the_call_as_cancelled_at_once_and_signal
 /// How long the gentle stop gives the leader to end after the first signal.
 const GENTLE_GRACE: Duration = Duration::from_millis(500);
 
-/// A leader that leaves `terms` when it is asked to stop and then ends, and a child that ignores
-/// the request. It writes its child's id to `child-pid` and says `ready`.
-const OBEYS_CHILD_IGNORES: &str = r#"here="$(dirname "$0")"
-trap 'echo term >> "$here/terms"; exit 0' TERM
-( trap '' TERM; exec sleep 30 ) &
-echo $! > "$here/child-pid"
-echo ready
-while :; do sleep 0.05; done"#;
+/// A leader that leaves `terms` when it is asked to stop, ends by itself and leaves `exits` as it
+/// does (a leader that is killed leaves neither), and a child that ignores the request. It
+/// writes its child's id to `child-pid` and says `ready`. It is a Python program, not a shell
+/// script: a shell runs the trap of a signal only after the command it is running has ended (a
+/// loop of `sleep`s starts one program each time round, which a busy machine delays past the
+/// grace) or, in `wait`, can miss a signal that arrives as it begins to wait, and the stop of
+/// this test arrives the moment `ready` is read. Python runs its handler as soon as it is
+/// scheduled and looks for a signal every few milliseconds.
+const OBEYS_CHILD_IGNORES: &str = r#"
+import os, signal, subprocess, sys, time
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+def mark(name, text):
+    with open(os.path.join(here, name), "a") as f:
+        f.write(text + "\n")
+def asked(*_):
+    mark("terms", "term")
+    mark("exits", "exited")
+    os._exit(0)
+signal.signal(signal.SIGTERM, asked)
+child = subprocess.Popen(
+    ["sleep", "30"], preexec_fn=lambda: signal.signal(signal.SIGTERM, signal.SIG_IGN)
+)
+with open(os.path.join(here, "child-pid"), "w") as f:
+    f.write(str(child.pid) + "\n")
+print("ready", flush=True)
+while True:
+    time.sleep(0.005)
+"#;
 
 /// A leader and a child that both ignore the request to stop.
 const IGNORES_ALL: &str = r#"here="$(dirname "$0")"
@@ -235,6 +255,16 @@ sleep 30 &
 echo $! > "$here/child-pid"
 echo ready
 while :; do sleep 0.05; done"#;
+
+/// How many times the leader left its `exits` mark: it ended by itself.
+fn exits(root: &Path) -> usize {
+    fs::read_to_string(root.join("exits")).map_or(0, |text| text.lines().count())
+}
+
+/// How many times a stop is tried when what is claimed is that it did not wait for the grace. A
+/// stop that waits for the grace takes the grace every time, and a busy machine only ever adds to
+/// a time, so the least of the tries is the one that shows whether it waited.
+const TRIES: usize = 3;
 
 fn terms(root: &Path) -> usize {
     fs::read_to_string(root.join("terms")).map_or(0, |text| text.lines().count())
@@ -251,6 +281,7 @@ fn stop_with(
 ) -> (End, Duration, Option<u32>) {
     let _ = fs::remove_file(root.join("child-pid"));
     let _ = fs::remove_file(root.join("terms"));
+    let _ = fs::remove_file(root.join("exits"));
     let token = CancelToken::new();
     let cancelled_at = std::cell::Cell::new(None);
     let mut on_line = |line: &[u8]| {
@@ -282,35 +313,46 @@ fn stop_with(
 fn a_gentle_stop_asks_the_group_first_and_a_leader_that_obeys_ends_at_once_and_its_child_is_killed_all_the_same(
 ) {
     for by_cancel in [false, true] {
-        let scratch = Scratch::new();
-        let script = sh(&scratch.root, "obeys.sh", OBEYS_CHILD_IGNORES);
-        let (end, past, child) = common::standin::until_written(
-            Duration::from_millis(800),
-            || pid_in(&scratch.root.join("child-pid")).is_some(),
-            |_| stop_with(&scratch.root, &script, true, by_cancel),
-        );
         let what = if by_cancel { "a cancel" } else { "a deadline" };
-        assert_eq!(
-            end,
-            if by_cancel {
-                End::Cancelled
-            } else {
-                End::Deadline
-            },
-            "{what}"
-        );
-        assert_eq!(
-            terms(&scratch.root),
-            1,
-            "{what}: the leader was asked to stop"
-        );
+        let mut least = Duration::MAX;
+        for _ in 0..TRIES {
+            let scratch = Scratch::new();
+            let script = python(&scratch.root, "obeys.py", OBEYS_CHILD_IGNORES);
+            let (end, past, child) = common::standin::until_written(
+                Duration::from_millis(800),
+                || pid_in(&scratch.root.join("child-pid")).is_some(),
+                |_| stop_with(&scratch.root, &script, true, by_cancel),
+            );
+            assert_eq!(
+                end,
+                if by_cancel {
+                    End::Cancelled
+                } else {
+                    End::Deadline
+                },
+                "{what}"
+            );
+            // In order: the leader was asked to stop, and it ended by its own exit; it was not
+            // killed, so nothing was waited out for it.
+            assert_eq!(
+                terms(&scratch.root),
+                1,
+                "{what}: the leader was asked to stop"
+            );
+            assert_eq!(
+                exits(&scratch.root),
+                1,
+                "{what}: the leader that was asked did not end by itself"
+            );
+            let child = child.expect("the child started");
+            assert!(
+                wait_until_dead(child, Duration::from_secs(10)),
+                "{what}: the child that ignored the request is still running"
+            );
+            least = least.min(past);
+        }
         // The leader ended at once, so nothing waited out the grace.
-        assert!(past < GENTLE_GRACE, "{what}: {past:?} past the stop");
-        let child = child.expect("the child started");
-        assert!(
-            wait_until_dead(child, Duration::from_secs(10)),
-            "{what}: the child that ignored the request is still running"
-        );
+        assert!(least < GENTLE_GRACE, "{what}: {least:?} past the stop");
     }
 }
 
@@ -354,28 +396,35 @@ fn a_gentle_stop_kills_a_group_that_ignores_the_request_within_about_the_grace_a
 #[test]
 fn every_other_stop_is_still_a_kill_at_once_and_the_leader_is_never_asked() {
     for by_cancel in [false, true] {
-        let scratch = Scratch::new();
-        let script = sh(&scratch.root, "ignores.sh", IGNORES_ALL);
-        let (end, past, child) = common::standin::until_written(
-            Duration::from_millis(800),
-            || pid_in(&scratch.root.join("child-pid")).is_some(),
-            |_| stop_with(&scratch.root, &script, false, by_cancel),
-        );
         let what = if by_cancel { "a cancel" } else { "a deadline" };
-        assert_eq!(
-            end,
-            if by_cancel {
-                End::Cancelled
-            } else {
-                End::Deadline
-            },
-            "{what}"
-        );
-        assert!(past < GENTLE_GRACE, "{what}: {past:?} past the stop");
-        assert_eq!(terms(&scratch.root), 0, "{what}");
-        let child = child.expect("the child started");
-        assert!(wait_until_dead(child, Duration::from_secs(10)), "{what}");
-        assert!(!pid_exists(child) || wait_until_dead(child, Duration::from_secs(1)));
+        let mut least = Duration::MAX;
+        for _ in 0..TRIES {
+            let scratch = Scratch::new();
+            let script = sh(&scratch.root, "ignores.sh", IGNORES_ALL);
+            let (end, past, child) = common::standin::until_written(
+                Duration::from_millis(800),
+                || pid_in(&scratch.root.join("child-pid")).is_some(),
+                |_| stop_with(&scratch.root, &script, false, by_cancel),
+            );
+            assert_eq!(
+                end,
+                if by_cancel {
+                    End::Cancelled
+                } else {
+                    End::Deadline
+                },
+                "{what}"
+            );
+            // The leader is never asked: the group is killed outright.
+            assert_eq!(terms(&scratch.root), 0, "{what}");
+            let child = child.expect("the child started");
+            assert!(wait_until_dead(child, Duration::from_secs(10)), "{what}");
+            assert!(!pid_exists(child) || wait_until_dead(child, Duration::from_secs(1)));
+            least = least.min(past);
+        }
+        // And nothing is waited for before the kill: a stop that asked first would have taken
+        // the grace in every try.
+        assert!(least < GENTLE_GRACE, "{what}: {least:?} past the stop");
     }
 }
 
