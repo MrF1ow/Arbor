@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use arbor_core::process::{run, CancelToken, Command, End, RunOptions};
-use common::standin::{is_reaped, pid_exists, pid_in, python, sh, wait_until_dead};
+use common::standin::{is_reaped, pid_exists, pid_in, python, sh, wait_until_dead, Starts};
 use common::Scratch;
 
 /// A generous bound for calls that must not wait for their child's own long sleep.
@@ -270,15 +270,30 @@ fn terms(root: &Path) -> usize {
     fs::read_to_string(root.join("terms")).map_or(0, |text| text.lines().count())
 }
 
-/// A stand-in is started with `options` and ended by a deadline of `deadline`, or by a cancel
-/// once it says `ready`: the end, how long the call took past the moment it was to stop, and
-/// the id of the child it left.
+/// What [`stop_with`] saw.
+struct Stopped {
+    end: End,
+    /// How long the call took past the moment it was to stop: at least this long...
+    at_least: Duration,
+    /// ...and at most this long. A deadline counts from the child's start, which the test sees a
+    /// moment late and which ends some time after the call began, so neither is the time itself.
+    at_most: Duration,
+    /// The id of the child the stand-in left.
+    child: Option<u32>,
+}
+
+/// How far below the grace a stop that did not wait for it must be: more than [`Starts`] is late.
+const MARGIN: Duration = Duration::from_millis(50);
+
+/// A stand-in is started and ended by a deadline of `deadline`, or by a cancel once it says
+/// `ready`.
 fn stop_with(
     root: &Path,
     script: &Path,
     gentle: bool,
     by_cancel: bool,
-) -> (End, Duration, Option<u32>) {
+    deadline: Duration,
+) -> Stopped {
     let _ = fs::remove_file(root.join("child-pid"));
     let _ = fs::remove_file(root.join("terms"));
     let _ = fs::remove_file(root.join("exits"));
@@ -290,7 +305,7 @@ fn stop_with(
             token.cancel();
         }
     };
-    let deadline = Duration::from_millis(800);
+    let starts = Starts::new();
     let mut options = RunOptions::new().on_line(&mut on_line);
     options = if by_cancel {
         options.cancel(&token)
@@ -301,12 +316,27 @@ fn stop_with(
         options = options.stop_gently();
     }
     let begun = Instant::now();
-    let finished = run(Command::new(script).current_dir(root), options).unwrap();
-    let past = match cancelled_at.get() {
-        Some(at) => at.elapsed(),
-        None => begun.elapsed().saturating_sub(deadline),
+    let command = Command::new(script)
+        .current_dir(root)
+        .in_fleet(starts.fleet(), false);
+    let finished = run(command, options).unwrap();
+    let back = Instant::now();
+    let (at_least, at_most) = match cancelled_at.get() {
+        Some(at) => (back - at, back - at),
+        None => {
+            let started = finished.pid.and_then(|pid| starts.of(pid)).unwrap_or(begun);
+            (
+                (back - started).saturating_sub(deadline),
+                (back - begun).saturating_sub(deadline),
+            )
+        }
     };
-    (finished.end, past, pid_in(&root.join("child-pid")))
+    Stopped {
+        end: finished.end,
+        at_least,
+        at_most,
+        child: pid_in(&root.join("child-pid")),
+    }
 }
 
 #[test]
@@ -318,13 +348,13 @@ fn a_gentle_stop_asks_the_group_first_and_a_leader_that_obeys_ends_at_once_and_i
         for _ in 0..TRIES {
             let scratch = Scratch::new();
             let script = python(&scratch.root, "obeys.py", OBEYS_CHILD_IGNORES);
-            let (end, past, child) = common::standin::until_written(
+            let stopped = common::standin::until_written(
                 Duration::from_millis(800),
                 || pid_in(&scratch.root.join("child-pid")).is_some(),
-                |_| stop_with(&scratch.root, &script, true, by_cancel),
+                |deadline| stop_with(&scratch.root, &script, true, by_cancel, deadline),
             );
             assert_eq!(
-                end,
+                stopped.end,
                 if by_cancel {
                     End::Cancelled
                 } else {
@@ -344,15 +374,18 @@ fn a_gentle_stop_asks_the_group_first_and_a_leader_that_obeys_ends_at_once_and_i
                 1,
                 "{what}: the leader that was asked did not end by itself"
             );
-            let child = child.expect("the child started");
+            let child = stopped.child.expect("the child started");
             assert!(
                 wait_until_dead(child, Duration::from_secs(10)),
                 "{what}: the child that ignored the request is still running"
             );
-            least = least.min(past);
+            least = least.min(stopped.at_least);
         }
         // The leader ended at once, so nothing waited out the grace.
-        assert!(least < GENTLE_GRACE, "{what}: {least:?} past the stop");
+        assert!(
+            least < GENTLE_GRACE - MARGIN,
+            "{what}: {least:?} past the stop"
+        );
     }
 }
 
@@ -362,14 +395,14 @@ fn a_gentle_stop_kills_a_group_that_ignores_the_request_within_about_the_grace_a
     for by_cancel in [false, true] {
         let scratch = Scratch::new();
         let script = sh(&scratch.root, "ignores.sh", IGNORES_ALL);
-        let (end, past, child) = common::standin::until_written(
+        let stopped = common::standin::until_written(
             Duration::from_millis(800),
             || pid_in(&scratch.root.join("child-pid")).is_some(),
-            |_| stop_with(&scratch.root, &script, true, by_cancel),
+            |deadline| stop_with(&scratch.root, &script, true, by_cancel, deadline),
         );
         let what = if by_cancel { "a cancel" } else { "a deadline" };
         assert_eq!(
-            end,
+            stopped.end,
             if by_cancel {
                 End::Cancelled
             } else {
@@ -378,14 +411,16 @@ fn a_gentle_stop_kills_a_group_that_ignores_the_request_within_about_the_grace_a
             "{what}"
         );
         assert!(
-            past >= GENTLE_GRACE - Duration::from_millis(50),
-            "{what}: killed after {past:?}, before the grace ran out"
+            stopped.at_most >= GENTLE_GRACE - MARGIN,
+            "{what}: killed after {:?}, before the grace ran out",
+            stopped.at_most
         );
         assert!(
-            past < GENTLE_GRACE + Duration::from_secs(2),
-            "{what}: {past:?} past the stop"
+            stopped.at_least < GENTLE_GRACE + Duration::from_secs(2),
+            "{what}: {:?} past the stop",
+            stopped.at_least
         );
-        let child = child.expect("the child started");
+        let child = stopped.child.expect("the child started");
         assert!(
             wait_until_dead(child, Duration::from_secs(10)),
             "{what}: the child is still running"
@@ -401,13 +436,13 @@ fn every_other_stop_is_still_a_kill_at_once_and_the_leader_is_never_asked() {
         for _ in 0..TRIES {
             let scratch = Scratch::new();
             let script = sh(&scratch.root, "ignores.sh", IGNORES_ALL);
-            let (end, past, child) = common::standin::until_written(
+            let stopped = common::standin::until_written(
                 Duration::from_millis(800),
                 || pid_in(&scratch.root.join("child-pid")).is_some(),
-                |_| stop_with(&scratch.root, &script, false, by_cancel),
+                |deadline| stop_with(&scratch.root, &script, false, by_cancel, deadline),
             );
             assert_eq!(
-                end,
+                stopped.end,
                 if by_cancel {
                     End::Cancelled
                 } else {
@@ -417,14 +452,17 @@ fn every_other_stop_is_still_a_kill_at_once_and_the_leader_is_never_asked() {
             );
             // The leader is never asked: the group is killed outright.
             assert_eq!(terms(&scratch.root), 0, "{what}");
-            let child = child.expect("the child started");
+            let child = stopped.child.expect("the child started");
             assert!(wait_until_dead(child, Duration::from_secs(10)), "{what}");
             assert!(!pid_exists(child) || wait_until_dead(child, Duration::from_secs(1)));
-            least = least.min(past);
+            least = least.min(stopped.at_least);
         }
         // And nothing is waited for before the kill: a stop that asked first would have taken
         // the grace in every try.
-        assert!(least < GENTLE_GRACE, "{what}: {least:?} past the stop");
+        assert!(
+            least < GENTLE_GRACE - MARGIN,
+            "{what}: {least:?} past the stop"
+        );
     }
 }
 

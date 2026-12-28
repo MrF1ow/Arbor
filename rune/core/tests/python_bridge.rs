@@ -667,6 +667,13 @@ fn a_stream_can_be_stopped_and_its_whole_group_dies() {
         })
     };
     started.wait(PROMPT);
+    // The worker wrote its line before it said so, but the call may not have read it yet, and a
+    // cancel passes no line on.
+    let begun = Instant::now();
+    while lines.lock().unwrap().is_empty() {
+        assert!(begun.elapsed() < PROMPT, "the line was never passed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     token.cancel();
     let call = thread.join().unwrap();
     let error = call.result.unwrap_err();

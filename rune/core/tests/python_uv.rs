@@ -809,18 +809,19 @@ fn held_uv(started: &Fifo, release: &Fifo) -> String {
     )
 }
 
-type Streamed =
-    std::sync::mpsc::Receiver<(Result<serde_json::Value, arbor_core::ApiError>, Duration)>;
+type Streamed = std::sync::mpsc::Receiver<(
+    Result<serde_json::Value, arbor_core::ApiError>,
+    std::time::Instant,
+)>;
 
-/// A streamed call on a thread of its own. What it answered comes through the channel, with how
-/// long it took from the start of the call.
+/// A streamed call on a thread of its own. What it answered comes through the channel, with when
+/// it came back.
 fn stream_in_thread(bridge: &PythonBridge, token: &arbor_core::process::CancelToken) -> Streamed {
     let (send, receive) = std::sync::mpsc::channel();
     let (bridge, token) = (bridge.clone(), token.clone());
     std::thread::spawn(move || {
-        let start = std::time::Instant::now();
         let call = bridge.run_stream_lines(&probe(), None, &token, &mut |_, _| {});
-        let _ = send.send((call.result, start.elapsed()));
+        let _ = send.send((call.result, std::time::Instant::now()));
     });
     receive
 }
@@ -855,11 +856,13 @@ fn a_streamed_call_that_started_the_sync_comes_back_cancelled_and_the_sync_goes_
     let token = arbor_core::process::CancelToken::new();
     let call = stream_in_thread(&bridge, &token);
     started.wait(PROMPT);
+    let cancelled = std::time::Instant::now();
     token.cancel();
-    let (result, took) = call.recv_timeout(PROMPT).expect("the call came back");
+    let (result, back) = call.recv_timeout(PROMPT).expect("the call came back");
     let error = result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Cancelled, "{error}");
     assert_eq!(error.message, "worker cancelled: probe");
+    let took = back.duration_since(cancelled);
     assert!(took < CANCEL_BACK, "came back after {took:?}");
     // The sync is still running: it was not stopped, and the worker was never started.
     assert!(!bridge.is_synced());
@@ -897,15 +900,14 @@ fn a_streamed_call_that_waits_for_another_callers_sync_comes_back_cancelled_and_
     // The second call is waiting for the sync the first one started (the sync is held, so it can
     // do nothing else); the pause only gives it the time to get that far.
     std::thread::sleep(Duration::from_millis(300));
+    let cancelled = std::time::Instant::now();
     token.cancel();
-    let (result, took) = call.recv_timeout(PROMPT).expect("the call came back");
+    let (result, back) = call.recv_timeout(PROMPT).expect("the call came back");
     let error = result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Cancelled, "{error}");
     assert_eq!(error.message, "worker cancelled: probe");
-    assert!(
-        took < CANCEL_BACK + Duration::from_millis(300),
-        "came back after {took:?}"
-    );
+    let took = back.duration_since(cancelled);
+    assert!(took < CANCEL_BACK, "came back after {took:?}");
     assert!(
         !first.is_finished(),
         "the other caller's sync was cut short"

@@ -2089,6 +2089,12 @@ fn a_job_the_quit_stops_by_killing_its_worker_ends_cancelled_and_is_not_notified
     let root = f.library("bio");
     let id = f.update(&root, "Bio", 1);
     started.wait(WAIT);
+    // The worker listed the file before it said so, but the runner may not have read the line yet.
+    f.sink.wait_until("the listed file", |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::Progress { job: Some(job), .. } if job.as_str() == id))
+    });
     f.runner.stop_for_quit();
     f.bridge.shutdown();
     f.wait_ended(&id);

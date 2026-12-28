@@ -456,7 +456,11 @@ fn a_commit_whose_process_is_being_made_at_the_grace_is_let_finish_too() {
 
 #[test]
 fn a_commit_under_way_is_let_finish_while_the_other_children_are_killed_and_nothing_new_starts() {
-    let setup = Setup::new();
+    // The ceiling would kill the commit too, so it is far away: only the grace runs out here.
+    let setup = Setup::new().with_timings(Timings {
+        quit_ceiling: AN_HOUR,
+        ..Timings::fast()
+    });
     let began = Fifo::new(&setup.scratch.root, "commit-began");
     let go = Fifo::new(&setup.scratch.root, "commit-go");
     let jobs = Jobs::start_with(setup, &worker(HANGS, &commit_waiting_for(&began, &go)));
@@ -498,12 +502,21 @@ fn a_commit_under_way_is_let_finish_while_the_other_children_are_killed_and_noth
 
 #[test]
 fn a_commit_that_goes_on_past_the_ceiling_is_killed_there_with_nothing_left() {
-    let jobs = Jobs::start(&worker(HANGS, COMMIT_FOR_EVER));
+    // Far enough away for a slow machine to look at the commit between the grace and the ceiling:
+    // each look starts a `ps`.
+    let timings = Timings {
+        quit_ceiling: Duration::from_secs(6),
+        ..Timings::fast()
+    };
+    let jobs = Jobs::start_with(
+        Setup::new().with_timings(timings),
+        &worker(HANGS, COMMIT_FOR_EVER),
+    );
     let id = submit_update(&jobs.run.core, &jobs.alpha, "Bio", 1);
     let commit_pid = jobs.pid("commit-pid");
     assert!(is_own_child(commit_pid));
     jobs.run.core.begin_quit();
-    assert!(until(WAIT, || jobs.run.core.fleet().counts() == (1, 1)));
+    assert!(until(WAIT, || jobs.run.log().contains("the grace is over")));
     assert!(alive(commit_pid), "killed at the grace, not at the ceiling");
     jobs.run.core.shutdown();
     assert!(dead(commit_pid), "the commit outlived the ceiling");
