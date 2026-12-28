@@ -1120,3 +1120,87 @@ fn after_a_panic_in_one_call_later_calls_from_every_thread_work_and_leave_nothin
         );
     });
 }
+
+#[test]
+fn a_database_folder_that_cannot_be_looked_into_is_an_io_error_that_says_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::new();
+    let root = library_in(&scratch, "locked");
+    let (log, _) = capture_log();
+    with_connection(&root, &log, |_| Ok(())).unwrap();
+    let dir = root.join(".arbor");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let answer = with_connection(&root, &log, |_| Ok(()));
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = answer.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Io, "{error}");
+    assert!(
+        error.message.starts_with("unable to open database file: ")
+            && error.message.contains("Permission denied"),
+        "{error}"
+    );
+    with_connection(&root, &log, |_| Ok(())).unwrap();
+
+    // Nor can a plain file where the folder should be: it leads nowhere else.
+    let plain = library_in(&scratch, "plain");
+    fs::write(plain.join(".arbor"), "x").unwrap();
+    let error = with_connection(&plain, &log, |_| Ok(())).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Io, "{error}");
+    assert!(error.message.contains("Not a directory"), "{error}");
+
+    // A link into a folder that cannot be looked into is refused as a link: nothing says that it
+    // stays in the library.
+    let closed = scratch.dir.path().join("closed");
+    fs::create_dir_all(closed.join("inner")).unwrap();
+    let linked = library_in(&scratch, "linked");
+    std::os::unix::fs::symlink(closed.join("inner"), linked.join(".arbor")).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let answer = with_connection(&linked, &log, |_| Ok(()));
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    let error = answer.unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::Invalid, "Invalid path")
+    );
+}
+
+#[test]
+fn a_database_that_is_a_link_out_of_the_library_is_refused_before_anything_is_made_opened_or_removed(
+) {
+    for at in [
+        ".arbor",
+        ".arbor/arbor.db",
+        ".arbor/arbor.db-wal",
+        ".arbor/arbor.db-shm",
+        ".arbor/arbor.db-journal",
+    ] {
+        let scratch = Scratch::new();
+        let root = library_in(&scratch, "linked");
+        let outside = common::link_out(&scratch, &root, at);
+        // The retired index sits out there too, for the clean-up to find through a link.
+        for name in ["vectors.sqlite", "vectors.sqlite-wal"] {
+            fs::write(outside.join(name), "old").unwrap();
+        }
+        let before = common::tree_of(&outside);
+        let (log, lines) = capture_log();
+
+        let error = with_connection(&root, &log, |_| Ok(())).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{at}: {error}");
+        assert_eq!(error.message, "Invalid path", "{at}");
+        remove_stale_vector_index(&root, &log);
+
+        assert_eq!(
+            common::tree_of(&outside),
+            before,
+            "{at}: something was made, changed or removed outside the library"
+        );
+        assert!(
+            lines
+                .lines()
+                .iter()
+                .any(|line| line.contains("did not remove the retired index")),
+            "{at}: the clean-up did not say it stood down: {:?}",
+            lines.lines()
+        );
+    }
+}

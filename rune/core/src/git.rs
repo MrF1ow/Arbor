@@ -40,7 +40,8 @@ use std::time::Duration;
 use crate::error::ApiError;
 use crate::process::path::ToolPath;
 use crate::process::{
-    run, size_text, CancelToken, Command, End, Fleet, RunOptions, SpawnError, OUTPUT_LIMIT,
+    run, size_text, CancelToken, Command, End, Fleet, RunOptions, Sequence, SpawnError,
+    OUTPUT_LIMIT,
 };
 use crate::redact::redact;
 
@@ -113,6 +114,8 @@ pub struct Git {
     output_limit: usize,
     /// Where every `git` this starts is entered, so that a quit can end it.
     fleet: Option<Fleet>,
+    /// The sequence every call is part of, when it is one.
+    sequence: Option<Sequence>,
 }
 
 impl fmt::Debug for Git {
@@ -126,6 +129,7 @@ impl fmt::Debug for Git {
             .field("cancel", &self.cancel)
             .field("output_limit", &self.output_limit)
             .field("fleet", &self.fleet.is_some())
+            .field("sequence", &self.sequence.is_some())
             .finish()
     }
 }
@@ -141,6 +145,7 @@ impl Git {
             cancel: None,
             output_limit: OUTPUT_LIMIT,
             fleet: None,
+            sequence: None,
         }
     }
 
@@ -178,6 +183,14 @@ impl Git {
     pub fn with_fleet(mut self, fleet: Fleet) -> Git {
         self.fleet = Some(fleet);
         self
+    }
+
+    /// Makes every call of this runner a call of `sequence`: spared by a quit, and made even after
+    /// the quit's grace, until the sequence is dropped (see [`Fleet::sequence`]).
+    pub(crate) fn in_sequence(&self, sequence: &Sequence) -> Git {
+        let mut git = self.clone();
+        git.sequence = Some(sequence.clone());
+        git
     }
 
     /// Ends calls in flight, and every later one, as cancelled: used when Arbor quits.
@@ -237,7 +250,9 @@ impl Git {
         for (name, value) in &self.env {
             command = command.env(name, value);
         }
-        if let Some(fleet) = &self.fleet {
+        if let Some(sequence) = &self.sequence {
+            command = command.in_sequence(sequence);
+        } else if let Some(fleet) = &self.fleet {
             command = command.in_fleet(fleet, changes_the_library(args));
         }
         let shown = shown_command(args, paths);

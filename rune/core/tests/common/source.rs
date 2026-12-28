@@ -193,6 +193,118 @@ pub fn names_a_core_start(code: &str) -> bool {
         })
 }
 
+/// `code` with the white space around `::`, braces, commas and `*` taken out and any other run of
+/// white space made one space, so that `db as store` stays three words and `a :: { b }` is `a::{b}`.
+fn tight(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let punctuation = [':', '{', '}', ',', '*'];
+    for word in code.split_whitespace() {
+        if !out.is_empty() && !out.ends_with(punctuation) && !word.starts_with(punctuation) {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// The paths a `use` tree brings in, written out in full: `a::{b, c::{self, d as e}}` is `a::b`,
+/// `a::c`, `a::c::d`; a glob is `a::*`. `prefix` is what stands before the tree.
+fn expand_use(prefix: &str, tree: &str, out: &mut Vec<String>) {
+    let (mut depth, mut start) = (0_usize, 0);
+    let mut items = Vec::new();
+    for (at, c) in tree.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                items.push(&tree[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push(&tree[start..]);
+    for item in items {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(open) = item.find('{') {
+            let head = item[..open].trim_end_matches(':');
+            let close = item.rfind('}').unwrap_or(item.len());
+            let inner = &item[open + 1..close];
+            expand_use(&join_path(prefix, head), inner, out);
+            continue;
+        }
+        let name = item.split(" as ").next().unwrap_or(item).trim();
+        out.push(if name == "self" {
+            prefix.to_string()
+        } else {
+            join_path(prefix, name)
+        });
+    }
+}
+
+fn join_path(prefix: &str, name: &str) -> String {
+    let name = name.trim_start_matches(':');
+    match (prefix.is_empty(), name.is_empty()) {
+        (true, _) => name.to_string(),
+        (_, true) => prefix.to_string(),
+        _ => format!("{prefix}::{name}"),
+    }
+}
+
+/// Every path the `use` declarations of `code` (as [`code_only`] gives it) bring in, written out in
+/// full whatever the nesting, the line breaks, a leading `::`, `pub`, `self`, `as` or a glob:
+/// `use std::{fs, process::Command};` gives `std::fs` and `std::process::Command`.
+pub fn use_paths(code: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for at in word_positions(code, "use") {
+        // A `use` that starts an item: after `;`, `{`, `}`, `]` (an attribute), or the start, with
+        // an optional visibility before it.
+        let before = code[..at].trim_end();
+        let before = match before.strip_suffix(')') {
+            Some(inner) => inner.rfind("pub").map_or(before, |p| inner[..p].trim_end()),
+            None => before.strip_suffix("pub").unwrap_or(before).trim_end(),
+        };
+        if !(before.is_empty() || before.ends_with([';', '{', '}', ']'])) {
+            continue;
+        }
+        let (mut depth, mut end) = (0_usize, code.len());
+        for (offset, c) in code[at..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => {
+                    end = at + offset;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let tree = tight(&code[at + "use".len()..end]);
+        expand_use("", &tree, &mut found);
+    }
+    found
+}
+
+/// Whether `code` (as [`code_only`] gives it) names `path` (`arbor_core::api`, `std::process`): as
+/// a path written out where it is used, or as an item of a `use`, in any form of `use`
+/// (`use arbor_core::{Core, api::settings::get_settings};`). A longer name that only starts the same
+/// is not the path.
+pub fn names_path(code: &str, path: &str) -> bool {
+    let named = |found: &str| {
+        found
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    };
+    let tight_code = tight(code);
+    let written = tight_code.match_indices(path).any(|(at, _)| {
+        !tight_code[..at].chars().next_back().is_some_and(is_ident) && named(&tight_code[at..])
+    });
+    written || use_paths(code).iter().any(|found| named(found))
+}
+
 /// The identifier that starts `text`, if one does.
 pub fn identifier(text: &str) -> &str {
     let end = text.find(|c: char| !is_ident(c)).unwrap_or(text.len());
@@ -344,6 +456,79 @@ mod tests {
     fn string_literals_gives_the_texts_of_literals_and_not_of_comments() {
         let source = "let a = \"x/y\"; // \"no\"\nlet b = r#\"p \"q\" r\"#; let c = '\"'; f(\"z\")";
         assert_eq!(string_literals(source), ["x/y", "p \"q\" r", "z"]);
+    }
+
+    #[test]
+    fn use_paths_writes_out_every_form_of_use_in_full() {
+        let paths = |source: &str| use_paths(&code_only(source));
+        assert_eq!(paths("use std::fs;"), ["std::fs"]);
+        assert_eq!(
+            paths("use std::{fs, process::Command};"),
+            ["std::fs", "std::process::Command"]
+        );
+        assert_eq!(
+            paths("use std::{\n    io::{self, Read},\n    process::{Command as C, Stdio},\n};"),
+            [
+                "std::io",
+                "std::io::Read",
+                "std::process::Command",
+                "std::process::Stdio"
+            ]
+        );
+        assert_eq!(
+            paths("pub(crate) use ::std::process as p;"),
+            ["std::process"]
+        );
+        assert_eq!(paths("pub use std::*;"), ["std::*"]);
+        assert_eq!(paths("use std as s;"), ["std"]);
+        assert_eq!(
+            paths("fn f() { use libc::kill; }\n#[allow(x)] use a::b;"),
+            ["libc::kill", "a::b"]
+        );
+        // A word that only ends in `use`, or a `use` in a comment, is none.
+        assert_eq!(
+            paths("let reuse = 1; // use std::process;\nlet o = Use::x;"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn names_path_sees_a_path_written_out_and_one_of_a_use_in_any_form() {
+        let yes = [
+            (
+                "arbor_core::api",
+                "use arbor_core::api::settings::get_settings;",
+            ),
+            (
+                "arbor_core::api",
+                "use arbor_core::{Core, api::settings::get_settings};",
+            ),
+            (
+                "arbor_core::api",
+                "use arbor_core::{\n    Core,\n    api::{self, library::*},\n};",
+            ),
+            ("arbor_core::api", "use arbor_core::{self, api};"),
+            (
+                "arbor_core::api",
+                "arbor_core :: api :: settings :: get_settings(&c)",
+            ),
+            ("std::process", "use std::{fs, process::Command};"),
+            ("std::process", "use std::{fs, process};"),
+            ("std::process", "std::process::exit(1)"),
+        ];
+        for (path, source) in yes {
+            assert!(names_path(&code_only(source), path), "{path} in {source}");
+        }
+        let no = [
+            ("arbor_core::api", "use arbor_core::{Core, CoreConfig};"),
+            ("arbor_core::api", "use arbor_core::apis::x;"),
+            ("arbor_core::api", "// use arbor_core::api::x;"),
+            ("std::process", "use crate::process::{self, Fleet};"),
+            ("std::process", "use std::{fs, processes::Command};"),
+        ];
+        for (path, source) in no {
+            assert!(!names_path(&code_only(source), path), "{path} in {source}");
+        }
     }
 
     #[test]

@@ -87,6 +87,49 @@ fn reconcile(rows: &JobRows, root: &Path, running: &[String], queued: &[String],
 const CLOSED: &str = "Arbor closed before this job finished";
 const NOT_STARTED: &str = "Not started: Arbor was closed";
 
+/// The places a link out of the library can stand for the database: `.arbor` itself, the file, and
+/// each file SQLite keeps beside it.
+const DATABASE_PLACES: [&str; 5] = [
+    ".arbor",
+    ".arbor/arbor.db",
+    ".arbor/arbor.db-wal",
+    ".arbor/arbor.db-shm",
+    ".arbor/arbor.db-journal",
+];
+
+#[test]
+fn a_job_row_method_on_a_library_whose_database_is_a_link_out_fails_as_invalid_path_and_writes_nothing_there(
+) {
+    for at in DATABASE_PLACES {
+        let scratch = Scratch::new();
+        let root = library_in(&scratch, "linked");
+        let outside = common::link_out(&scratch, &root, at);
+        let before = common::tree_of(&outside);
+        let (rows, _log) = rows();
+        let refused = |what: &str, error: ApiError| {
+            assert_eq!(error.kind, ErrorKind::Invalid, "{at}: {what}: {error}");
+            assert_eq!(error.message, "Invalid path", "{at}: {what}");
+        };
+        refused(
+            "create",
+            rows.create(&root, JobTrigger::Manual, "m", PLAN, RowStatus::Running)
+                .unwrap_err(),
+        );
+        refused("list", rows.list(&root, 10).unwrap_err());
+        refused(
+            "append_event",
+            rows.append_event(&root, "job", r#"{"type":"run_started"}"#)
+                .unwrap_err(),
+        );
+        refused("events", rows.events(&root, "job").unwrap_err());
+        assert_eq!(
+            common::tree_of(&outside),
+            before,
+            "{at}: a job row method wrote outside the library"
+        );
+    }
+}
+
 #[test]
 fn create_list_and_finish_job() {
     let scratch = Scratch::new();

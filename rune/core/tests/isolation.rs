@@ -29,8 +29,8 @@ use arbor_core::python::{Links, PythonBridge};
 use arbor_core::{Level, LogWriter, MemorySecretStore, Settings};
 use common::real::Home;
 use common::source::{
-    code_only, field_values, first_argument, identifier, names_a_core_start, statement_before,
-    word_positions, workspace_sources,
+    code_only, field_values, first_argument, identifier, names_a_core_start, names_path,
+    statement_before, word_positions, workspace_sources,
 };
 use serde_json::Value;
 
@@ -976,6 +976,140 @@ fn the_scratch_file_check_refuses_a_folder_of_ones_own_and_passes_the_scratch_fo
         scratch_file_problems(
             "// PendingWrites::open(x, log)\nlet t = \"SettingsStore::new(&d, l)\";"
         ),
+        Vec::<String>::new()
+    );
+}
+
+// --- an api function is given only the scratch Core's settings and keys ------------------------------
+
+/// Why a source that calls the api (`arbor_core::api`) could hand a function the owner's settings or
+/// keys: it names `AppDirs`, builds a settings store of its own, or names the Keychain store or the
+/// crate that reaches it. The api reads its settings and keys from the `Core` it is given, so a test
+/// that gets its Core from `core_support` has the scratch folder's and the keys in memory.
+fn api_call_problems(source: &str) -> Vec<String> {
+    let code = code_only(source);
+    let squeezed: String = code.split_whitespace().collect();
+    // The api is named by a path or as an item of a `use` of any shape, as the scan of
+    // `library_scratch` reads it.
+    if !names_path(&code, "arbor_core::api") {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    for word in ["AppDirs", "keyring", "KeychainStore"] {
+        if !word_positions(&code, word).is_empty() {
+            problems.push(format!(
+                "it names {word}: the settings and keys are the Core's"
+            ));
+        }
+    }
+    if squeezed.contains("SettingsStore::new(") {
+        problems.push("it builds a settings store of its own".to_string());
+    }
+    if squeezed.contains("SecretStorefor") {
+        problems.push("it makes a secret store of its own".to_string());
+    }
+    problems
+}
+
+#[test]
+fn every_test_that_calls_the_api_gets_the_settings_and_keys_of_its_scratch_core() {
+    let mut users = Vec::new();
+    let mut found = Vec::new();
+    for (path, source) in workspace_sources() {
+        if !path.contains("/tests/") {
+            continue;
+        }
+        if !api_call_problems(&source).is_empty()
+            || names_path(&code_only(&source), "arbor_core::api")
+        {
+            users.push(path.clone());
+        }
+        for problem in api_call_problems(&source) {
+            found.push(format!("{path}: {problem}"));
+        }
+    }
+    assert_eq!(found, Vec::<String>::new());
+    // The scan reads the tests of each group, so one that stopped being read is noticed.
+    for group in [
+        "library",
+        "digests",
+        "settings",
+        "search",
+        "providers",
+        "tables",
+    ] {
+        let wanted = format!("core/tests/api_{group}.rs");
+        assert!(
+            users.contains(&wanted),
+            "the scan does not read {wanted}: {users:?}"
+        );
+    }
+}
+
+#[test]
+fn the_api_check_flags_an_api_function_given_the_owners_settings_or_keys_and_passes_a_scratch_core()
+{
+    let wrong = [
+        (
+            "AppDirs",
+            "use arbor_core::api::settings::get_settings;\nlet dirs = AppDirs::rooted(&owner, ID);\nlet core = Core::start(config_in(&dirs));\nget_settings(&core);",
+        ),
+        (
+            "KeychainStore",
+            "use arbor_core::api::settings::set_provider_secret;\nlet store = KeychainStore::new();\nset_provider_secret(&core, args);",
+        ),
+        (
+            "keyring",
+            "use arbor_core::api::settings::provider_secret_status;\nlet e = keyring::Entry::new(a, b);",
+        ),
+        (
+            "settings store of its own",
+            "use arbor_core::api::settings::save_settings;\nlet store = SettingsStore::new(&owner_dirs, log);",
+        ),
+        (
+            "secret store of its own",
+            "use arbor_core::{api, SecretStore};\nimpl SecretStore for Mine { }\napi::settings::clear_provider_secret(&core, a);",
+        ),
+        // The api is named as an item of a group, with other items before it.
+        (
+            "AppDirs",
+            "use arbor_core::{Core, api::settings::get_settings};\nlet dirs = AppDirs::rooted(&owner, ID);\nget_settings(&core);",
+        ),
+        (
+            "KeychainStore",
+            "use arbor_core::{\n    Core,\n    events::{CoreEvent, EventSink},\n    api::settings::{set_provider_secret, SetProviderSecretArgs},\n};\nlet store = KeychainStore::new();",
+        ),
+        (
+            "keyring",
+            "use arbor_core::{Core, api::{self, settings::provider_secret_status}};\nlet e = keyring::Entry::new(a, b);",
+        ),
+        (
+            "AppDirs",
+            "use arbor_core::{a::{b::{c, d}}, api::settings::get_settings};\nlet dirs = AppDirs::rooted(&owner, ID);",
+        ),
+        (
+            "settings store of its own",
+            "pub use ::arbor_core::{Core, api::settings::save_settings};\nlet store = SettingsStore::new(&owner_dirs, log);",
+        ),
+    ];
+    for (what, sample) in wrong {
+        let problems = api_call_problems(sample);
+        assert!(
+            problems.iter().any(|p| p.contains(what)),
+            "missed {what:?} in {sample}: {problems:?}"
+        );
+    }
+    let right = "use arbor_core::api::settings::get_settings;\nlet run = Setup::new().start();\nlet shown = get_settings(&run.core);";
+    assert_eq!(api_call_problems(right), Vec::<String>::new());
+    // A mention in a comment or a string opens nothing, and a source that calls no api is not read.
+    assert_eq!(
+        api_call_problems(
+            "use arbor_core::api::settings::get_settings;\n// AppDirs\nlet t = \"KeychainStore\";"
+        ),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        api_call_problems("let d = AppDirs::new(id);"),
         Vec::<String>::new()
     );
 }

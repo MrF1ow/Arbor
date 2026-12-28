@@ -6,6 +6,7 @@
 //! [`AppDirs`] leaves them in the decoy, where [`Scratch::assert_decoy_empty`] sees them.
 #![allow(dead_code)]
 
+pub mod api_values;
 pub mod awkward;
 pub mod dictation;
 pub mod fds;
@@ -86,6 +87,46 @@ pub fn library_in(scratch: &Scratch, name: &str) -> PathBuf {
     fs::create_dir_all(&path).unwrap();
     assert_library_is_scratch(scratch, &path);
     path
+}
+
+/// A folder outside the library, with an empty file in it (the one a database would be made in),
+/// and a link to what is in it
+/// where the library keeps `at` (`.arbor` itself, or a file in it): what a library someone else
+/// shaped can do to steer Core's work out of it. Returns the folder outside, for [`tree_of`].
+pub fn link_out(scratch: &Scratch, root: &Path, at: &str) -> PathBuf {
+    let outside = scratch
+        .dir
+        .path()
+        .join(format!("outside-{}", at.replace(['.', '/'], "_")));
+    fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("victim");
+    fs::write(&victim, "").unwrap();
+    let place = root.join(at);
+    fs::create_dir_all(place.parent().unwrap()).unwrap();
+    let target = if at == ".arbor" { &outside } else { &victim };
+    std::os::unix::fs::symlink(target, &place).unwrap();
+    outside
+}
+
+/// Every file under `dir` with its bytes, by name, and every folder: what a test compares to see
+/// that nothing was made, changed or removed there.
+pub fn tree_of(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    fn walk(dir: &Path, base: &Path, into: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(base).unwrap().to_path_buf();
+            if path.is_dir() {
+                into.push((name, None));
+                walk(&path, base, into);
+            } else {
+                into.push((name, Some(fs::read(&path).unwrap())));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.sort();
+    found
 }
 
 /// `path` with `suffix` written after its text (`"/"` for a trailing slash): another spelling of

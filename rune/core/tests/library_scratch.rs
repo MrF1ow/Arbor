@@ -26,7 +26,7 @@ use std::fs;
 use std::path::Path;
 
 use common::source::{
-    code_only, names_a_core_start, rust_files_under, string_literals, word_positions,
+    code_only, names_a_core_start, names_path, rust_files_under, string_literals, word_positions,
     workspace_sources,
 };
 use common::{assert_library_is_scratch, library_in, Scratch};
@@ -382,6 +382,12 @@ fn group_names_db(group: &str) -> bool {
     false
 }
 
+/// Whether `code` names the api of `arbor_core` (its functions take a library's root, or a path
+/// below it): by its path, or as an item of a `use` in any form (see [`names_path`]).
+fn names_the_api(code: &str) -> bool {
+    names_path(code, "arbor_core::api")
+}
+
 /// Whether `source` starts a `Core` (see [`names_a_core_start`]), which opens every library the
 /// settings list, watches the active one and runs jobs in them. A mention in a comment or a string
 /// is no start.
@@ -398,6 +404,7 @@ fn works_on_libraries(source: &str) -> bool {
         .iter()
         .any(|&at| !code[..at].trim_end().ends_with("mod"));
     names_the_database_module(&code)
+        || names_the_api(&code)
         || starts_a_core(source)
         || uses_the_jobs_module(source)
         || uses_the_member_files(source)
@@ -1342,4 +1349,111 @@ fn the_scan_refuses_a_pending_writes_file_of_ones_own_and_passes_one_in_the_scra
     ] {
         assert!(!names_any(not_read, &STORE_WORDS), "read: {not_read}");
     }
+}
+
+// --- the tests of the api ---------------------------------------------------------------------
+
+#[test]
+fn the_scan_reads_every_source_that_names_the_api() {
+    let mut named = Vec::new();
+    for (name, source) in workspace_sources() {
+        if names_the_api(&code_only(&source)) {
+            assert!(works_on_libraries(&source), "{name}");
+            named.push(name);
+        }
+    }
+    for group in [
+        "library",
+        "digests",
+        "settings",
+        "search",
+        "providers",
+        "tables",
+    ] {
+        let wanted = format!("core/tests/api_{group}.rs");
+        assert!(
+            named.contains(&wanted),
+            "the scan does not read {wanted}: {named:?}"
+        );
+    }
+    for form in [
+        "use arbor_core::api::library::open_folder;",
+        "use arbor_core::{api, Core};",
+        "use arbor_core::{Core, api::digests::list_digests};",
+        "use arbor_core::{\n    Core,\n    api as functions,\n};",
+        "use arbor_core::{events::{CoreEvent, EventSink}, api::{self, library::*}};",
+        "use arbor_core::{\n    Core,\n    events::{CoreEvent, EventSink},\n    api::settings::{get_settings, save_settings},\n};",
+        "pub use arbor_core::api::providers::check_auth;",
+        "use ::arbor_core::{Core, api::search::search_knowledge};",
+        // Nested groups that close together before the api item.
+        "use arbor_core::{a::{b::{c, d}}, api::settings::get_settings};",
+    ] {
+        assert!(names_the_api(&code_only(form)), "passed: {form}");
+    }
+    assert!(!names_the_api(&code_only(
+        "use arbor_core::{Core, apiary};"
+    )));
+    assert!(!names_the_api(&code_only(
+        "// arbor_core::api::open_folder"
+    )));
+}
+
+#[test]
+fn an_api_function_given_a_library_outside_the_scratch_folder_is_refused_and_one_given_the_helpers_passes(
+) {
+    let head = "use arbor_core::api::library::{list_courses, ListCoursesArgs};\n\
+                use common::{assert_library_is_scratch, library_in};\n";
+    let wrong = [
+        (
+            "has the path",
+            "list_courses(&run.core, ListCoursesArgs { root: \"/Users/me/Arbor\".into() });",
+        ),
+        (
+            "has the path",
+            "list_courses(&run.core, ListCoursesArgs { root: \"~/Arbor\".to_string() });",
+        ),
+        (
+            "makes a path with PathBuf::from",
+            "let root = PathBuf::from(spelled_root); list_courses(&run.core, ListCoursesArgs { root: text(&root) });",
+        ),
+        (
+            "makes a path with Path::new",
+            "let root = Path::new(here); list_courses(&run.core, ListCoursesArgs { root: text(root) });",
+        ),
+        (
+            "goes up a folder",
+            "list_courses(&run.core, ListCoursesArgs { root: \"lib/../../other\".into() });",
+        ),
+        (
+            "names temp_dir",
+            "let root = std::env::temp_dir().join(\"lib\"); list_courses(&run.core, ListCoursesArgs { root: text(&root) });",
+        ),
+    ];
+    for (what, sample) in wrong {
+        let source = format!("{head}{sample}");
+        assert!(works_on_libraries(&source), "{sample}");
+        let found = problems("tests/an_api_test.rs", &source);
+        assert!(
+            found.iter().any(|p| p.contains(what)),
+            "missed {what:?} in {sample}: {found:?}"
+        );
+    }
+    // A source that calls the api and never makes its library with the helper is refused too.
+    let found = problems(
+        "tests/an_api_test.rs",
+        "use arbor_core::api::library::list_courses;\nlist_courses(&run.core, args);",
+    );
+    assert!(
+        found.iter().any(|p| p.contains("never makes or checks")),
+        "{found:?}"
+    );
+    let right = format!(
+        "{head}let root = library_in(&run.scratch, \"lib\");\n\
+         list_courses(&run.core, ListCoursesArgs {{ root: text(&root) }});"
+    );
+    assert!(works_on_libraries(&right));
+    assert_eq!(
+        problems("tests/an_api_test.rs", &right),
+        Vec::<String>::new()
+    );
 }

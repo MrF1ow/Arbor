@@ -80,8 +80,10 @@ use quit::Quit;
 use signin::{effective_provider, override_of, SignIn};
 use watch::{notify_setup, WatchHub, SETUP_LIMIT};
 
+use crate::api::library::{FolderOpener, RefusingOpener, SystemOpener};
 use crate::auth_cache::AuthCache;
 use crate::calls::{Call, Calls, How, QUITTING};
+use crate::clock::Clock;
 use crate::config::CoreConfig;
 use crate::db::with_connection;
 use crate::dictation::{self, Dictation, Waits};
@@ -98,9 +100,11 @@ use crate::pending_writes::{self, PendingWrites};
 use crate::process::path::ToolPath;
 use crate::process::Fleet;
 use crate::python::{Links, PythonBridge};
+use crate::secrets::SecretStore;
 use crate::settings::{
     normalize_settings, SaveSettingsArgs, Saved, Settings, SettingsStore, DEFAULT_MAX_RUNNING_JOBS,
 };
+use crate::usage_cache::UsageCache;
 
 /// How long [`Core::shutdown`] gives, past the quit's ceiling (or past its own call, when that
 /// comes later), for everything it waits for after the ceiling: the bridge's stop, the last save of
@@ -112,6 +116,9 @@ pub const THREAD_WAIT: Duration = Duration::from_secs(2);
 /// The backend. Made by [`Core::start`], ended by [`Core::shutdown`].
 pub struct Core {
     inner: Arc<Inner>,
+    /// True for the one `start` makes, whose drop ends Core; false for a handle an api call is
+    /// given to work with, which ends nothing.
+    owner: bool,
 }
 
 struct Inner {
@@ -141,6 +148,14 @@ struct Inner {
     quit: Arc<Quit>,
     /// The speech-to-text session, one at a time.
     dictation: Dictation,
+    /// Where API keys are kept.
+    secrets: Arc<dyn SecretStore>,
+    /// The last usage answer of each provider.
+    usage: UsageCache,
+    /// What the clock says, for what the api dates.
+    clock: Arc<dyn Clock>,
+    /// What opens a folder in the system's file manager.
+    opener: Mutex<Arc<dyn FolderOpener>>,
     /// Whether what a start does has been made for the settings: false while the file was
     /// unreadable at start. Held while the watch of the active library is begun, and never while
     /// the sink is called.
@@ -255,6 +270,14 @@ impl Core {
                 folder.display()
             ))
         })?;
+        let app_clock = clock.clone();
+        let app_secrets = secrets.clone();
+        // A program that was given a test bridge is a test, and no test opens a folder.
+        let opener: Arc<dyn FolderOpener> = if python.test_home().is_some() {
+            Arc::new(RefusingOpener)
+        } else {
+            Arc::new(SystemOpener)
+        };
         let log = LogWriter::open(&dirs, Level::from_environment(), clock.clone());
         let pending = PendingWrites::open(folder.join(pending_writes::FILE), log.clone());
         let fleet = Fleet::new();
@@ -343,6 +366,10 @@ impl Core {
             fleet,
             quit: Arc::new(Quit::new()),
             dictation,
+            secrets: app_secrets,
+            usage: UsageCache::new(),
+            clock: app_clock,
+            opener: Mutex::new(opener),
             started: Mutex::new(false),
             threads: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
@@ -361,7 +388,16 @@ impl Core {
             let every = timings.auth_refresh;
             move || signin.refresh_loop(&settings, every)
         });
-        Ok(Arc::new(Core { inner }))
+        Ok(Arc::new(Core { inner, owner: true }))
+    }
+
+    /// A handle to this Core for a body an api call runs on another thread. Dropping it ends
+    /// nothing: only the `Core` that `start` made ends Core when it is dropped.
+    pub(crate) fn share(&self) -> Core {
+        Core {
+            inner: self.inner.clone(),
+            owner: false,
+        }
     }
 
     /// The log file's writer, which the app uses for its own lines and for its panic hook.
@@ -551,6 +587,58 @@ impl Core {
         })
     }
 
+    /// The sign-in answer kept for `provider`, when one is fresh enough (see [`AuthCache::get`]).
+    /// Starts nothing.
+    pub(crate) fn cached_sign_in(&self, provider: &str) -> Option<Value> {
+        self.inner
+            .auth
+            .get(provider, std::time::Instant::now(), false)
+    }
+
+    /// Starts watching the library at `root` for file changes, and stops watching the one before.
+    /// Tells the app's sink when no thread could be made for it (see [`CoreEvent::WatchError`]).
+    pub(crate) fn start_watch(&self, root: &Path) {
+        if let Some(event) = self.inner.watch.start(root) {
+            self.inner.sink.send(event);
+        }
+    }
+
+    /// Where API keys are kept.
+    pub(crate) fn secrets(&self) -> &Arc<dyn SecretStore> {
+        &self.inner.secrets
+    }
+
+    /// The usage answers kept for the providers.
+    pub(crate) fn usage_cache(&self) -> &UsageCache {
+        &self.inner.usage
+    }
+
+    /// The clock the api dates what it writes and reads by.
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        self.inner.clock.as_ref()
+    }
+
+    /// The runner of `git` Core uses, which a quit ends.
+    pub(crate) fn git(&self) -> &Git {
+        &self.inner.git
+    }
+
+    /// The Python worker's bridge.
+    pub(crate) fn bridge(&self) -> &PythonBridge {
+        &self.inner.bridge
+    }
+
+    /// What opens a folder: the system's, unless a test has put its own in place.
+    pub(crate) fn folder_opener(&self) -> Arc<dyn FolderOpener> {
+        lock(&self.inner.opener).clone()
+    }
+
+    /// Puts `opener` in place of what opens a folder. For a test, which gives it a recorder.
+    #[doc(hidden)]
+    pub fn set_folder_opener(&self, opener: Arc<dyn FolderOpener>) {
+        *lock(&self.inner.opener) = opener;
+    }
+
     /// The grade queue's file. The queue's lanes change it through [`PendingWrites::change`]; the
     /// quit and the shutdown save it.
     pub fn pending_writes(&self) -> &Arc<PendingWrites> {
@@ -572,6 +660,9 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if !self.owner {
+            return;
+        }
         // A Core that goes without a shutdown ends as a `quit_now` ends it: its children are
         // killed (a worker would otherwise run on for as long as it likes), its queue saved. Core's
         // threads end by themselves once told; nothing here waits for them.

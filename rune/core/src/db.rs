@@ -23,6 +23,7 @@
 //! fails as "database is locked".
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -53,9 +54,64 @@ pub fn db_path(knowledge_root: &Path) -> PathBuf {
     arbor_dir(knowledge_root).join("arbor.db")
 }
 
+/// The files SQLite keeps for the database, beside it: the log of a write-ahead database, its
+/// shared memory and the rollback journal. A connection makes, opens and deletes them where they
+/// stand, so a link at any of them leads its work out of the library as one at the database does.
+const DATABASE_FILES: [&str; 4] = [
+    "arbor.db",
+    "arbor.db-wal",
+    "arbor.db-shm",
+    "arbor.db-journal",
+];
+
+/// Fails as "Invalid path" when `.arbor`, the database file in it or a file SQLite keeps beside it
+/// (`-wal`, `-shm`, `-journal`) is a link that leads out of the library: they are made, opened and
+/// removed where the link leads, and nothing may be made, opened or removed there. Nothing is made
+/// here. One that cannot be looked at (no permission, a volume that fails) is `Io`, with the
+/// system's reason. [`open_connection`] runs it before it makes, opens or removes anything, so
+/// every way to a connection, Core's own and the api's, is checked. It is also run by what hands
+/// the database to the Python worker without opening it here (the reindex).
+pub(crate) fn stays_inside(knowledge_root: &Path) -> Result<(), ApiError> {
+    for name in DATABASE_FILES {
+        let relative = Path::new(".arbor").join(name);
+        crate::library_paths::resolve_for_write(knowledge_root, &relative)
+            .map_err(|refused| cannot_look_at(&knowledge_root.join(relative)).unwrap_or(refused))?;
+    }
+    Ok(())
+}
+
+/// Why `path` cannot be looked at, when that is the reason it was refused and not where it leads.
+/// `None` when it or its folder is a link: where that leads is then not known to be the library.
+fn cannot_look_at(path: &Path) -> Option<ApiError> {
+    if path.is_symlink() || path.parent().is_some_and(Path::is_symlink) {
+        return None;
+    }
+    let error = path.canonicalize().err()?;
+    let leads_wrong =
+        error.kind() == ErrorKind::NotFound || error.raw_os_error() == Some(libc::ELOOP);
+    (!leads_wrong).then(|| {
+        ApiError::io(format!(
+            "unable to open database file: {}: {error}",
+            path.display()
+        ))
+    })
+}
+
 /// Delete the old semantic index when a library opens. Errors are logged and ignored; nothing
-/// but those exact files is touched.
+/// but those exact files is touched, and nothing at all when `.arbor` is a link that leads out of
+/// the library (see [`stays_inside`]): the files in it are not the library's.
 pub fn remove_stale_vector_index(knowledge_root: &Path, log: &LogWriter) {
+    if let Err(error) = stays_inside(knowledge_root) {
+        log.log(
+            Level::Warn,
+            "db",
+            &format!(
+                "did not remove the retired index of {}: {error}",
+                knowledge_root.display()
+            ),
+        );
+        return;
+    }
     let dir = arbor_dir(knowledge_root);
     for name in STALE_VECTOR_FILES {
         let path = dir.join(name);
@@ -78,6 +134,10 @@ pub fn remove_stale_vector_index(knowledge_root: &Path, log: &LogWriter) {
 /// The library root is the user's folder and is never recreated: a deleted library is a
 /// `NotFound` error, not an empty folder that comes back. Two threads or processes may open a
 /// new library at the same moment; both succeed.
+///
+/// Errors: `Invalid` "Invalid path" when `.arbor`, the database or a file SQLite keeps beside it is
+/// a link that leads out of the library (see [`stays_inside`]); nothing is made, opened or removed
+/// then.
 pub fn with_connection<T>(
     knowledge_root: &Path,
     log: &LogWriter,
@@ -136,6 +196,7 @@ fn open_connection(knowledge_root: &Path, log: &LogWriter) -> Result<Open, ApiEr
             knowledge_root.display()
         )));
     }
+    stays_inside(knowledge_root)?;
     let dir = arbor_dir(knowledge_root);
     if !dir.is_dir() {
         match std::fs::create_dir(&dir) {

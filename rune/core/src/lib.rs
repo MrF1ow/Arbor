@@ -2,6 +2,7 @@
 //! them, and the log file. Core takes every folder from the [`CoreConfig`] it is started with and
 //! never looks for a home folder itself.
 
+pub mod api;
 pub mod atomic_file;
 pub mod auth_cache;
 pub mod backend;

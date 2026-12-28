@@ -16,6 +16,7 @@ rune-core.workspace = true
 rusqlite = { version = "0.30", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+sha2 = "0.10"
 
 # What dictation asks macOS for: the speech recogniser, the microphone and the audio engine.
 [target.'cfg(target_os = "macos")'.dependencies]

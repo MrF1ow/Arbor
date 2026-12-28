@@ -1,0 +1,547 @@
+//! What the tests of the api share: a library of a scratch folder with classes, digests and study
+//! files, a folder outside it that a link can lead to, and the table of functions the table tests
+//! run over (one line for each function, so a later group adds its own).
+//!
+//! Nothing here names a folder that is not under the scratch folder: a library comes from
+//! `library_in`, and what lies outside it is a sibling in the same scratch folder.
+#![allow(dead_code)]
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+use arbor_core::api::digests::*;
+use arbor_core::api::library::*;
+use arbor_core::api::providers::*;
+use arbor_core::api::search::*;
+use arbor_core::{ApiError, Core};
+
+use crate::common::library_in;
+use crate::core_support::Running;
+
+/// The text of `root` as an api argument.
+pub fn text(path: &Path) -> String {
+    path.to_str().expect("a scratch path is UTF-8").to_string()
+}
+
+/// Writes `text` to `root/relative`, making the folders on the way.
+pub fn put(root: &Path, relative: &str, text: &str) {
+    let path = root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+/// A library with two classes, one digest in each, a study file and a manifest.
+pub fn library(run: &Running, name: &str) -> PathBuf {
+    let root = library_in(&run.scratch, name);
+    put(
+        &root,
+        "Bio/digests/2026-01-02T0930.md",
+        "# Cells\n\nBody.\n",
+    );
+    put(&root, "Bio/digests/2026-01-01.md", "No heading here\n");
+    put(&root, "Chem/digests/a.md", "# Bonds\n");
+    put(
+        &root,
+        "Bio/study/flashcards.json",
+        r#"{"schema_version":1,"course":"Bio","cards":[{"id":"fc_1","front":"Q","back":"A","tags":["x"]}],"note":"kept"}"#,
+    );
+    root
+}
+
+/// A folder next to the libraries, with one file: what a link that leaves a library leads to.
+pub fn outside(run: &Running) -> PathBuf {
+    let outside = run.scratch.dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.md"), "# Secret\n").unwrap();
+    fs::write(outside.join("secret.json"), r#"{"cards":[]}"#).unwrap();
+    outside
+}
+
+/// Makes `at` (under `root`) a link to `target`, making its folder.
+pub fn link(root: &Path, at: &str, target: &Path) {
+    let path = root.join(at);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = fs::remove_dir_all(&path);
+    let _ = fs::remove_file(&path);
+    symlink(target, path).unwrap();
+}
+
+/// One api function that takes a class, for the tables: what it is called with, and whether it
+/// works on a path below the library.
+pub struct WithCourse {
+    pub name: &'static str,
+    /// A value of this argument that is valid.
+    pub valid: &'static str,
+    pub call: fn(&Core, &str, &str) -> Result<(), ApiError>,
+}
+
+fn done<T>(result: Result<T, ApiError>) -> Result<(), ApiError> {
+    result.map(drop)
+}
+
+/// Every function that takes a class name, with the root and the name given.
+pub fn with_course() -> Vec<WithCourse> {
+    vec![
+        WithCourse {
+            name: "create_course",
+            valid: "Bio2",
+            call: |core, root, name| {
+                done(create_course(
+                    core,
+                    CreateCourseArgs {
+                        root: root.into(),
+                        name: name.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "list_digests",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(list_digests(
+                    core,
+                    ListDigestsArgs {
+                        root: root.into(),
+                        course: course.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "read_study_json",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(read_study_json(
+                    core,
+                    ReadStudyJsonArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        file: "flashcards.json".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "study_artifact_stale",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(study_artifact_stale(
+                    core,
+                    StudyArtifactStaleArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        skill: "flashcards".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "write_reading_state",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(write_reading_state(
+                    core,
+                    WriteReadingStateArgs {
+                        root: root.into(),
+                        digest: format!("{course}/digests/a.md"),
+                        fraction: 0.5,
+                    },
+                ))
+            },
+        },
+    ]
+}
+
+/// Every function that takes another plain name besides the class: the name goes in the place
+/// each takes it.
+pub fn with_name() -> Vec<WithCourse> {
+    vec![
+        WithCourse {
+            name: "read_study_json (file)",
+            valid: "flashcards.json",
+            call: |core, root, name| {
+                done(read_study_json(
+                    core,
+                    ReadStudyJsonArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        file: name.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "study_artifact_stale (skill)",
+            valid: "flashcards",
+            call: |core, root, name| {
+                done(study_artifact_stale(
+                    core,
+                    StudyArtifactStaleArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        skill: name.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "write_reading_state (digest)",
+            valid: "Bio/digests/a.md",
+            call: |core, root, name| {
+                done(write_reading_state(
+                    core,
+                    WriteReadingStateArgs {
+                        root: root.into(),
+                        digest: name.into(),
+                        fraction: 0.5,
+                    },
+                ))
+            },
+        },
+    ]
+}
+
+/// Every function that reads or writes below a library, called on `root` with nothing else wrong:
+/// for the table of links. The second field says what the function does when a folder or file it
+/// reads is a link out of the library and it is not refused: nothing outside may be shown.
+pub struct OnLibrary {
+    pub name: &'static str,
+    pub call: fn(&Core, &str) -> Result<String, ApiError>,
+}
+
+fn shown<T: std::fmt::Debug>(result: Result<T, ApiError>) -> Result<String, ApiError> {
+    result.map(|value| format!("{value:?}"))
+}
+
+pub fn on_library() -> Vec<OnLibrary> {
+    vec![
+        OnLibrary {
+            name: "list_digests",
+            call: |core, root| {
+                shown(list_digests(
+                    core,
+                    ListDigestsArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "read_markdown",
+            call: |core, root| {
+                shown(read_markdown(
+                    core,
+                    ReadMarkdownArgs {
+                        root: root.into(),
+                        relative_path: "Bio/digests/2026-01-01.md".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "read_study_json",
+            call: |core, root| {
+                shown(read_study_json(
+                    core,
+                    ReadStudyJsonArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        file: "flashcards.json".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "study_artifact_stale",
+            call: |core, root| {
+                shown(study_artifact_stale(
+                    core,
+                    StudyArtifactStaleArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        skill: "flashcards".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "read_reading_state",
+            call: |core, root| {
+                shown(read_reading_state(
+                    core,
+                    ReadReadingStateArgs { root: root.into() },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "write_reading_state",
+            call: |core, root| {
+                shown(write_reading_state(
+                    core,
+                    WriteReadingStateArgs {
+                        root: root.into(),
+                        digest: "Bio/digests/2026-01-01.md".into(),
+                        fraction: 0.5,
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "get_knowledge_settings",
+            call: |core, root| {
+                shown(get_knowledge_settings(
+                    core,
+                    GetKnowledgeSettingsArgs { root: root.into() },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "save_knowledge_settings",
+            call: |core, root| {
+                shown(save_knowledge_settings(
+                    core,
+                    SaveKnowledgeSettingsArgs {
+                        root: root.into(),
+                        settings: KnowledgeSettings::default(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "init_arbor_db",
+            call: |core, root| shown(init_arbor_db(core, InitArborDbArgs { root: root.into() })),
+        },
+        OnLibrary {
+            name: "search_knowledge",
+            call: |core, root| {
+                shown(search_knowledge(
+                    core,
+                    SearchKnowledgeArgs {
+                        root: root.into(),
+                        query: "cells".into(),
+                        limit: None,
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "reindex_knowledge",
+            call: |core, root| {
+                shown(reindex_knowledge(
+                    core,
+                    ReindexKnowledgeArgs { root: root.into() },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "usage_summary",
+            call: |core, root| {
+                shown(usage_summary(
+                    core,
+                    UsageSummaryArgs {
+                        root: root.into(),
+                        days: None,
+                    },
+                ))
+            },
+        },
+    ]
+}
+
+/// One call to each function of the api, with the library `root` and what is valid for the rest.
+/// The tables over the whole api (the function table, the quit) walk this list, and the test of
+/// the table fails for a function that is not in it, so a later function is added by one line here.
+pub struct Every {
+    pub name: &'static str,
+    /// Whether the call is about the library it is given (the others ignore it).
+    pub takes_root: bool,
+    pub call: fn(&Core, &str) -> Result<(), ApiError>,
+}
+
+const ROOTLESS: [&str; 9] = [
+    "get_settings",
+    "save_settings",
+    "set_provider_secret",
+    "clear_provider_secret",
+    "provider_secret_status",
+    "check_auth",
+    "read_provider_usage",
+    "list_models",
+    "list_providers",
+];
+
+pub fn every_function() -> Vec<Every> {
+    use arbor_core::api::settings::*;
+    macro_rules! row {
+        ($name:literal, |$core:ident, $root:ident| $body:expr) => {
+            Every {
+                name: $name,
+                takes_root: !ROOTLESS.contains(&$name),
+                call: |$core, $root| done($body),
+            }
+        };
+    }
+    vec![
+        row!("open_folder", |c, r| open_folder(
+            c,
+            OpenFolderArgs { path: r.into() }
+        )),
+        row!("init_knowledge_repo", |c, r| init_knowledge_repo(
+            c,
+            InitKnowledgeRepoArgs { path: r.into() }
+        )),
+        row!("init_arbor_db", |c, r| init_arbor_db(
+            c,
+            InitArborDbArgs { root: r.into() }
+        )),
+        row!("start_folder_watch", |c, r| start_folder_watch(
+            c,
+            StartFolderWatchArgs { root: r.into() }
+        )),
+        row!("list_courses", |c, r| list_courses(
+            c,
+            ListCoursesArgs { root: r.into() }
+        )),
+        row!("create_course", |c, r| create_course(
+            c,
+            CreateCourseArgs {
+                root: r.into(),
+                name: "New".into()
+            }
+        )),
+        row!("library_show", |c, r| library_show(
+            c,
+            LibraryShowArgs { root: r.into() }
+        )),
+        row!("get_knowledge_settings", |c, r| get_knowledge_settings(
+            c,
+            GetKnowledgeSettingsArgs { root: r.into() }
+        )),
+        row!("save_knowledge_settings", |c, r| save_knowledge_settings(
+            c,
+            SaveKnowledgeSettingsArgs {
+                root: r.into(),
+                settings: KnowledgeSettings::default()
+            }
+        )),
+        row!("list_digests", |c, r| list_digests(
+            c,
+            ListDigestsArgs {
+                root: r.into(),
+                course: "Bio".into()
+            }
+        )),
+        row!("read_markdown", |c, r| read_markdown(
+            c,
+            ReadMarkdownArgs {
+                root: r.into(),
+                relative_path: "Bio/digests/2026-01-01.md".into()
+            }
+        )),
+        row!("read_study_json", |c, r| read_study_json(
+            c,
+            ReadStudyJsonArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                file: "flashcards.json".into()
+            }
+        )),
+        row!("study_artifact_stale", |c, r| study_artifact_stale(
+            c,
+            StudyArtifactStaleArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                skill: "flashcards".into()
+            }
+        )),
+        row!("read_reading_state", |c, r| read_reading_state(
+            c,
+            ReadReadingStateArgs { root: r.into() }
+        )),
+        row!("write_reading_state", |c, r| write_reading_state(
+            c,
+            WriteReadingStateArgs {
+                root: r.into(),
+                digest: "Bio/digests/2026-01-01.md".into(),
+                fraction: 0.5
+            }
+        )),
+        row!("get_settings", |c, _r| get_settings(c)),
+        row!("save_settings", |c, _r| {
+            let loaded = get_settings(c)?;
+            save_settings(
+                c,
+                arbor_core::SaveSettingsArgs {
+                    loaded: loaded.clone(),
+                    edited: loaded,
+                },
+            )
+        }),
+        row!("set_provider_secret", |c, _r| set_provider_secret(
+            c,
+            SetProviderSecretArgs {
+                provider_id: "openai_api".into(),
+                secret: "sk-test-arbor-not-a-real-key".into()
+            }
+        )),
+        row!("clear_provider_secret", |c, _r| clear_provider_secret(
+            c,
+            ClearProviderSecretArgs {
+                provider_id: "openai_api".into()
+            }
+        )),
+        row!("provider_secret_status", |c, _r| provider_secret_status(
+            c,
+            ProviderSecretStatusArgs {
+                provider_id: "openai_api".into()
+            }
+        )),
+        row!("search_knowledge", |c, r| search_knowledge(
+            c,
+            SearchKnowledgeArgs {
+                root: r.into(),
+                query: "cells".into(),
+                limit: None
+            }
+        )),
+        row!("reindex_knowledge", |c, r| reindex_knowledge(
+            c,
+            ReindexKnowledgeArgs { root: r.into() }
+        )),
+        row!("check_auth", |c, _r| check_auth(
+            c,
+            CheckAuthArgs {
+                provider: Some("claude".into()),
+                force: None
+            }
+        )),
+        row!("read_provider_usage", |c, _r| read_provider_usage(
+            c,
+            ReadProviderUsageArgs {
+                provider: "claude".into(),
+                force: None
+            }
+        )),
+        row!("list_models", |c, _r| list_models(
+            c,
+            ListModelsArgs {
+                root: None,
+                provider: Some("claude".into())
+            }
+        )),
+        row!("list_providers", |c, _r| list_providers(
+            c,
+            ListProvidersArgs { root: None }
+        )),
+        row!("usage_summary", |c, r| usage_summary(
+            c,
+            UsageSummaryArgs {
+                root: r.into(),
+                days: None
+            }
+        )),
+    ]
+}
