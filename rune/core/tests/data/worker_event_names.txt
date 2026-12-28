@@ -1,0 +1,45 @@
+# The `type` of every progress line the Python worker writes (a `.emit("<name>"` call under
+# python/src/arbor_worker), and the lines Core writes itself. tests/types.rs compares the first
+# list with the worker's sources whenever they are present, and checks the whole list always.
+worker auth_failed
+worker cancelled
+worker chat_delta
+worker chat_done
+worker chat_retrieved
+worker chunk_done
+worker chunk_failed
+worker chunk_started
+worker citation_failed
+worker commit_paths
+worker committed
+worker course_done
+worker course_started
+worker course_synthesis_done
+worker course_synthesis_failed
+worker course_synthesis_started
+worker error
+worker nothing_to_process
+worker parts_dropped
+worker parts_reseeded
+worker planned
+worker run_done
+worker run_started
+worker skill_done
+worker skill_failed
+worker skill_progress
+worker skill_stale_skipped
+worker skill_started
+worker skipped_already_digested
+worker source_deleted
+worker source_done
+worker source_failed
+worker source_started
+worker stage
+worker sync_conflict
+worker sync_deferred
+worker sync_done
+worker synthesis_done
+worker synthesis_failed
+worker synthesis_started
+worker warning
+core worker_exit

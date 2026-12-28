@@ -1,0 +1,3 @@
+{"content":"Why does the sodium potassium pump matter so much for the resting membrane potential of a neuron in the brain","mode":"ask","role":"user","ts":"2026-12-01T10:00:00Z"}
+{"content":"Because it keeps the gradient — ½ the ATP of a neuron goes there. 神経 ✓","mode":"ask","role":"assistant","sources":[{"heading":"Ion pumps","pages":{"from":3,"to":5},"path":"Biology/digests/2026-11-30.md"}],"ts":"2026-12-01T10:00:05Z","usage":{"input_tokens":2048,"output_tokens":120}}
+{"content":"  Short\n follow-up  ","focus":{"digest":"Biology/digests/2026-11-30.md","heading":null,"text":"ATP"},"mode":"ask","role":"user","ts":"2026-12-01T10:05:00Z"}

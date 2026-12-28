@@ -4,9 +4,17 @@ The Rust-only Arbor app, built on the [Rune](https://github.com/anomalyco/rune) 
 
 | Path | Crate | What |
 |---|---|---|
-| `core/` | `arbor-core` | the backend (an empty crate for now) |
+| `core/` | `arbor-core` | the backend: settings, jobs, folder watch, Python bridge, quit (see below) |
 | `app/` | `arbor-rune` | the window and the binary |
 | `tools/golden/` | `arbor-golden` | the golden-diff tool (a stub for now) |
+
+## The backend (`core/`)
+
+`arbor-core` is everything the app needs besides drawing: the settings store, the job hub and runner, the folder watch of the active library, the bridge to the Python worker, the search database, chat threads, reading state and usage log, the queue of grades not saved yet, dictation (macOS), the log, and the quit that ends children without losing a grade or a commit. [`Core::start`](core/src/backend/mod.rs) makes it all from a `CoreConfig` the app hands it; Core never looks for a home folder itself. The app does not start it yet.
+
+It reads and writes the same `settings.json` and the same libraries as the Tauri app in `desktop/`, so the two can be used on one machine; its tests compare the files it writes with ones the Tauri app (v0.6.3) made, byte for byte. Until the Python commands are ported, it runs the worker as `uv run --project python arbor-worker`.
+
+Its tests (`core/tests/`, plus unit tests in `core/src/`) use only scratch folders and stand-ins: each test program starts with `HOME` pointing at an empty folder of its own, the provider tools `claude`, `codex` and `grok` are stand-in scripts that are never the real ones, and keys are made-up values in an in-memory store, never the Keychain. Run `uv sync --project python` first. Four test programs (`python_real`, `search_real`, `job_runner_real`, `quit_real`) run the real Python worker; without that sync the bridge runs it itself on the first call, with 300 seconds allowed, so the first of those tests is slow and fails with "The Python worker is needed until the port finishes: …" if `uv` is missing or the sync fails (offline, for one). Other tests don't use `uv`, or use a stand-in for it. Some tests wait for macOS's file events or start many new programs, and are slow on a busy Mac.
 
 ## Checks
 

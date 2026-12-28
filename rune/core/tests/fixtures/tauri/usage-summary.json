@@ -1,0 +1,16 @@
+[
+  {
+    "provider": "claude",
+    "requests": 3,
+    "input_tokens": 1280,
+    "output_tokens": 352,
+    "tokens_known": 2
+  },
+  {
+    "provider": "grok",
+    "requests": 1,
+    "input_tokens": 500,
+    "output_tokens": 0,
+    "tokens_known": 0
+  }
+]

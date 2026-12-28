@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 arbor-core = { path = "../core" }
+keyring = { version = "3", features = ["apple-native"] }
 rune.workspace = true
 rune-kit.workspace = true
 

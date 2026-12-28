@@ -1,0 +1,35 @@
+How these files were made
+=========================
+
+Every file here was made by v0.6.3 itself (commit b8fd130 of this repository), not written by
+hand and not by the Rust code of this crate.
+
+Rust side: the v0.6.3 desktop crate was built from a copy of that commit with one extra test
+module, and the test ran v0.6.3's own functions on a library made for the purpose: a new git
+repository in a neutral folder, with `user.email` set to member@example.com and a HOME and git
+config that held nothing else. The calls were, in order: create_chat_thread (4 threads in
+Biology, 1 in the library-wide ".library" scope), append_chat_thread_lines, rename_chat_thread
+(a 120-character title), set_chat_thread_mode, list_chat_threads on a class kept as one legacy
+file in the user's folder (Chemistry) and on one kept in the old `.arbor/chat/` folder
+(Physics), write_reading_state_sync and remove_reading_entry_sync, then the job functions
+(create_job_with_status, mark_started, append_event, finish_job) for a queued, a running, a
+succeeded, a failed and a cancelled job, and db::open (which makes arbor.db). The database was
+checkpointed and vacuumed, and kept in WAL mode as v0.6.3 leaves it.
+
+Python side: courses.json and local/provider_calls.jsonl are written by the Python worker in
+v0.6.3 (its Rust code only reads them), so they were made by running the worker's own code of
+that commit: apply_course_meta_fields for three classes, and UsageLoggingProvider around a fake
+provider for four calls (one with no output token count, one with neither count).
+
+course-meta-read.json and usage-summary.json are what v0.6.3's read_course_meta_sync and
+usage_summary_at gave for those two files (the summary taken at 2026-12-26T00:00:00Z over
+7 days).
+
+What differs from run to run, and so is masked by the tests that compare against these files:
+the times of writes (chat index stamps with milliseconds, reading.json last_opened) and the six
+random hex digits of a thread id (and its time, for a thread made by create). The order of the
+digests in reading.json is a hash map's order in v0.6.3; this fixture happens to be in key order.
+
+Nothing here has a real name, address, key or path: the library was "lib" in a neutral folder,
+the user is member@example.com, the class names are common school subjects. Job rows hold that
+folder's path as their knowledge_root.

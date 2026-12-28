@@ -1,6 +1,11 @@
 //! The Arbor Rune app: an empty window for now, drawn by Rune.
 
 mod cli;
+#[expect(
+    dead_code,
+    reason = "nothing starts Core yet, so nothing builds the store"
+)]
+mod keychain;
 mod ui;
 
 use std::process::ExitCode;
