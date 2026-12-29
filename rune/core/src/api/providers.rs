@@ -252,7 +252,7 @@ pub fn usage_summary(
         let now: DateTime<Utc> = core.clock().now();
         usage_summary_at(
             &core.user_names(),
-            root,
+            &root,
             args.days.unwrap_or(DEFAULT_DAYS),
             now,
         )

@@ -8,17 +8,19 @@ use crate::error::ApiError;
 use crate::library_paths::resolve_in_root;
 use crate::names::{is_reserved_course_name, validate_path_component};
 
-/// `root` as the path of a library: absolute. The folder need not be there.
+/// `root` as the path of a library: absolute, without the extra slashes and lone dots that Python's
+/// `Path` drops too. The Python worker opens such a short path, so a check on the longer one could
+/// fail as too long for the system where the worker's does not. The folder need not be there.
 ///
 /// Errors: `Invalid` for a path that is not absolute (or holds a NUL byte).
-pub(crate) fn absolute_root(root: &str) -> Result<&Path, ApiError> {
+pub(crate) fn absolute_root(root: &str) -> Result<PathBuf, ApiError> {
     let path = Path::new(root);
     if root.contains('\0') || !path.is_absolute() {
         return Err(ApiError::invalid(format!(
             "The library path must be absolute: {root}"
         )));
     }
-    Ok(path)
+    Ok(path.components().collect())
 }
 
 /// `root` as a library folder: absolute, and a folder.
@@ -33,7 +35,7 @@ pub(crate) fn library_root(
     if !path.is_dir() {
         return Err(ApiError::not_found(missing(root)));
     }
-    Ok(path.to_path_buf())
+    Ok(path)
 }
 
 /// The text of a library that is not there, for the commands that had none of their own.

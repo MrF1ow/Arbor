@@ -74,6 +74,10 @@ case "$1" in
   usage) cat > /dev/null; echo '{"checked_at":"t","windows":[]}' ;;
   list-models) echo '{"models":[]}' ;;
   list-providers) echo '[]' ;;
+  study-today) echo '{"courses":[],"weak_topics":[],"quiz_accuracy":{"this_week":{"correct":0,"total":0},"last_week":{"correct":0,"total":0}},"next_exam":null}' ;;
+  study-plan) echo '{"done":0,"total":0,"tasks":[]}' ;;
+  append-card) echo '{"id":"x","front":"f","back":"b","tags":[],"source":{"digest":"digests/a.md","heading":null}}' ;;
+  course-meta) echo '{}' ;;
 esac"#,
         )
         .start()
@@ -86,7 +90,7 @@ fn invalid(error: &ApiError) -> bool {
 // --- the function table ------------------------------------------------------------------------
 
 /// Each function, the thread it runs on and whether it answers while Arbor quits.
-const EXPECTED: [(&str, Thread, bool); 27] = [
+const EXPECTED: [(&str, Thread, bool); 37] = [
     ("open_folder", Thread::Own, false),
     ("init_knowledge_repo", Thread::Own, false),
     ("init_arbor_db", Thread::Pool, false),
@@ -114,6 +118,16 @@ const EXPECTED: [(&str, Thread, bool); 27] = [
     ("list_models", Thread::Own, false),
     ("list_providers", Thread::Own, true),
     ("usage_summary", Thread::Own, true),
+    ("read_course_meta", Thread::Pool, true),
+    ("set_course_meta", Thread::Own, false),
+    ("read_flashcard_progress", Thread::Own, true),
+    ("write_flashcard_progress", Thread::Own, false),
+    ("read_quiz_progress", Thread::Own, true),
+    ("write_quiz_progress", Thread::Own, false),
+    ("append_card", Thread::Own, false),
+    ("study_today", Thread::Own, true),
+    ("study_plan_toggle", Thread::Own, false),
+    ("study_plan_status", Thread::Own, true),
 ];
 
 #[test]
@@ -215,6 +229,10 @@ case "$1" in
   usage) cat > /dev/null; echo '{"checked_at":"t","windows":[]}' ;;
   list-models) echo '{"models":[]}' ;;
   list-providers) echo '[]' ;;
+  study-today) echo '{"courses":[],"weak_topics":[],"quiz_accuracy":{"this_week":{"correct":0,"total":0},"last_week":{"correct":0,"total":0}},"next_exam":null}' ;;
+  study-plan) echo '{"done":0,"total":0,"tasks":[]}' ;;
+  append-card) echo '{"id":"x","front":"f","back":"b","tags":[],"source":{"digest":"digests/a.md","heading":null}}' ;;
+  course-meta) echo '{}' ;;
 esac"#
                 .replace("PIPES", &text(&pipes)),
         )
@@ -857,7 +875,7 @@ const OPENS_THE_DATABASE: [&str; 4] = [
 
 /// The pairs (level, function) where the function looks into the place and so must refuse the
 /// link as "Invalid path". Every other pair must leave the outside alone and show none of it.
-const REFUSED: [(&str, &str); 41] = [
+const REFUSED: [(&str, &str); 52] = [
     ("class folder", "list_digests"),
     ("class folder", "read_markdown"),
     ("class folder", "read_study_json"),
@@ -899,6 +917,17 @@ const REFUSED: [(&str, &str); 41] = [
     ("database journal", "search_knowledge"),
     ("database journal", "reindex_knowledge"),
     ("database journal", "init_knowledge_repo"),
+    ("settings folder", "read_flashcard_progress"),
+    ("settings folder", "write_flashcard_progress"),
+    ("settings folder", "read_quiz_progress"),
+    ("settings folder", "write_quiz_progress"),
+    ("settings folder", "append_card"),
+    ("settings folder", "study_plan_toggle"),
+    ("settings folder", "read_course_meta"),
+    ("settings folder", "set_course_meta"),
+    ("settings folder", "study_today"),
+    ("study file", "append_card"),
+    ("study folder", "append_card"),
 ];
 
 #[test]
@@ -968,6 +997,11 @@ fn a_write_through_a_link_that_leaves_the_library_makes_nothing_outside_and_a_li
             "write_reading_state",
             "init_arbor_db",
             "create_course",
+            "write_flashcard_progress",
+            "write_quiz_progress",
+            "append_card",
+            "study_plan_toggle",
+            "set_course_meta",
         ] {
             let run = start();
             let root = library(&run, "lib");

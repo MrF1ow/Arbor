@@ -10,10 +10,13 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+use arbor_core::api::courses::*;
 use arbor_core::api::digests::*;
 use arbor_core::api::library::*;
 use arbor_core::api::providers::*;
 use arbor_core::api::search::*;
+use arbor_core::api::study::*;
+use arbor_core::progress_files::ProgressFile;
 use arbor_core::{ApiError, Core};
 
 use crate::common::library_in;
@@ -133,6 +136,123 @@ pub fn with_course() -> Vec<WithCourse> {
                         root: root.into(),
                         course: course.into(),
                         skill: "flashcards".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "read_flashcard_progress",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(read_flashcard_progress(
+                    core,
+                    ReadFlashcardProgressArgs {
+                        root: root.into(),
+                        course: course.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "write_flashcard_progress",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(write_flashcard_progress(
+                    core,
+                    WriteFlashcardProgressArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        data: ProgressFile::default(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "read_quiz_progress",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(read_quiz_progress(
+                    core,
+                    ReadQuizProgressArgs {
+                        root: root.into(),
+                        course: course.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "write_quiz_progress",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(write_quiz_progress(
+                    core,
+                    WriteQuizProgressArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        data: ProgressFile::default(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "append_card",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(append_card(
+                    core,
+                    AppendCardArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        front: "Q".into(),
+                        back: "A".into(),
+                        digest: "digests/2026-01-01.md".into(),
+                        heading: None,
+                        page: None,
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "study_plan_toggle",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(study_plan_toggle(
+                    core,
+                    StudyPlanToggleArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        task: "0123456789".into(),
+                        done: true,
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "study_plan_status",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(study_plan_status(
+                    core,
+                    StudyPlanStatusArgs {
+                        root: root.into(),
+                        course: course.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "set_course_meta",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(set_course_meta(
+                    core,
+                    SetCourseMetaArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        icon: None,
+                        color: None,
+                        exam_date: None,
+                        units: None,
                     },
                 ))
             },
@@ -337,6 +457,136 @@ pub fn on_library() -> Vec<OnLibrary> {
             },
         },
         OnLibrary {
+            name: "read_flashcard_progress",
+            call: |core, root| {
+                shown(read_flashcard_progress(
+                    core,
+                    ReadFlashcardProgressArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "write_flashcard_progress",
+            call: |core, root| {
+                shown(write_flashcard_progress(
+                    core,
+                    WriteFlashcardProgressArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        data: ProgressFile::default(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "read_quiz_progress",
+            call: |core, root| {
+                shown(read_quiz_progress(
+                    core,
+                    ReadQuizProgressArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "write_quiz_progress",
+            call: |core, root| {
+                shown(write_quiz_progress(
+                    core,
+                    WriteQuizProgressArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        data: ProgressFile::default(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "append_card",
+            call: |core, root| {
+                shown(append_card(
+                    core,
+                    AppendCardArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        front: "Q".into(),
+                        back: "A".into(),
+                        digest: "digests/2026-01-01.md".into(),
+                        heading: None,
+                        page: None,
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "study_today",
+            call: |core, root| {
+                shown(study_today(
+                    core,
+                    StudyTodayArgs {
+                        root: root.into(),
+                        now: None,
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "study_plan_toggle",
+            call: |core, root| {
+                shown(study_plan_toggle(
+                    core,
+                    StudyPlanToggleArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        task: "0123456789".into(),
+                        done: true,
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "study_plan_status",
+            call: |core, root| {
+                shown(study_plan_status(
+                    core,
+                    StudyPlanStatusArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "read_course_meta",
+            call: |core, root| {
+                shown(read_course_meta(
+                    core,
+                    ReadCourseMetaArgs { root: root.into() },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "set_course_meta",
+            call: |core, root| {
+                shown(set_course_meta(
+                    core,
+                    SetCourseMetaArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        icon: None,
+                        color: None,
+                        exam_date: None,
+                        units: None,
+                    },
+                ))
+            },
+        },
+        OnLibrary {
             name: "usage_summary",
             call: |core, root| {
                 shown(usage_summary(
@@ -535,6 +785,86 @@ pub fn every_function() -> Vec<Every> {
         row!("list_providers", |c, _r| list_providers(
             c,
             ListProvidersArgs { root: None }
+        )),
+        row!("read_flashcard_progress", |c, r| read_flashcard_progress(
+            c,
+            ReadFlashcardProgressArgs {
+                root: r.into(),
+                course: "Bio".into()
+            }
+        )),
+        row!("write_flashcard_progress", |c, r| write_flashcard_progress(
+            c,
+            WriteFlashcardProgressArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                data: ProgressFile::default()
+            }
+        )),
+        row!("read_quiz_progress", |c, r| read_quiz_progress(
+            c,
+            ReadQuizProgressArgs {
+                root: r.into(),
+                course: "Bio".into()
+            }
+        )),
+        row!("write_quiz_progress", |c, r| write_quiz_progress(
+            c,
+            WriteQuizProgressArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                data: ProgressFile::default()
+            }
+        )),
+        row!("append_card", |c, r| append_card(
+            c,
+            AppendCardArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                front: "Q".into(),
+                back: "A".into(),
+                digest: "digests/2026-01-01.md".into(),
+                heading: None,
+                page: None
+            }
+        )),
+        row!("study_today", |c, r| study_today(
+            c,
+            StudyTodayArgs {
+                root: r.into(),
+                now: None
+            }
+        )),
+        row!("study_plan_toggle", |c, r| study_plan_toggle(
+            c,
+            StudyPlanToggleArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                task: "0123456789".into(),
+                done: true
+            }
+        )),
+        row!("study_plan_status", |c, r| study_plan_status(
+            c,
+            StudyPlanStatusArgs {
+                root: r.into(),
+                course: "Bio".into()
+            }
+        )),
+        row!("read_course_meta", |c, r| read_course_meta(
+            c,
+            ReadCourseMetaArgs { root: r.into() }
+        )),
+        row!("set_course_meta", |c, r| set_course_meta(
+            c,
+            SetCourseMetaArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                icon: None,
+                color: None,
+                exam_date: None,
+                units: None
+            }
         )),
         row!("usage_summary", |c, r| usage_summary(
             c,

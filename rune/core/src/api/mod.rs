@@ -41,12 +41,15 @@ use crate::calls::{How, Thread};
 use crate::error::ApiError;
 use crate::Core;
 
+pub mod courses;
 pub mod digests;
 pub mod library;
 pub mod paths;
 pub mod providers;
 pub mod search;
 pub mod settings;
+pub mod study;
+mod worker_files;
 
 /// Where an api function runs and whether it answers while Arbor quits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +127,27 @@ pub(crate) const READ_READING_STATE: Function = Function::new("read_reading_stat
     .answers();
 pub(crate) const WRITE_READING_STATE: Function =
     Function::new("write_reading_state", "digests").own();
+// courses
+pub(crate) const READ_COURSE_META: Function =
+    Function::new("read_course_meta", "courses").answers();
+// Runs the worker, which commits.
+pub(crate) const SET_COURSE_META: Function = Function::new("set_course_meta", "courses").own();
+// study: each starts the worker or may start `git config`, so none is on the pool of four.
+pub(crate) const READ_FLASHCARD_PROGRESS: Function =
+    Function::new("read_flashcard_progress", "study")
+        .own()
+        .answers();
+pub(crate) const WRITE_FLASHCARD_PROGRESS: Function =
+    Function::new("write_flashcard_progress", "study").own();
+pub(crate) const READ_QUIZ_PROGRESS: Function =
+    Function::new("read_quiz_progress", "study").own().answers();
+pub(crate) const WRITE_QUIZ_PROGRESS: Function =
+    Function::new("write_quiz_progress", "study").own();
+pub(crate) const APPEND_CARD: Function = Function::new("append_card", "study").own();
+pub(crate) const STUDY_TODAY: Function = Function::new("study_today", "study").own().answers();
+pub(crate) const STUDY_PLAN_TOGGLE: Function = Function::new("study_plan_toggle", "study").own();
+pub(crate) const STUDY_PLAN_STATUS: Function =
+    Function::new("study_plan_status", "study").own().answers();
 // settings
 pub(crate) const GET_SETTINGS: Function = Function::new("get_settings", "settings").answers();
 pub(crate) const SAVE_SETTINGS: Function = Function::new("save_settings", "settings");
@@ -178,6 +202,16 @@ pub const FUNCTIONS: &[Function] = &[
     LIST_MODELS,
     LIST_PROVIDERS,
     USAGE_SUMMARY,
+    READ_COURSE_META,
+    SET_COURSE_META,
+    READ_FLASHCARD_PROGRESS,
+    WRITE_FLASHCARD_PROGRESS,
+    READ_QUIZ_PROGRESS,
+    WRITE_QUIZ_PROGRESS,
+    APPEND_CARD,
+    STUDY_TODAY,
+    STUDY_PLAN_TOGGLE,
+    STUDY_PLAN_STATUS,
 ];
 
 /// The functions that still answer while Arbor quits, as the list of the quit names them. A test
@@ -198,6 +232,11 @@ pub const ANSWERS_WHILE_QUITTING: &[&str] = &[
     "list_providers",
     "usage_summary",
     "check_auth",
+    "read_course_meta",
+    "read_flashcard_progress",
+    "read_quiz_progress",
+    "study_today",
+    "study_plan_status",
 ];
 
 /// The row of `name`.
@@ -228,6 +267,32 @@ where
 pub(crate) fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
     serde_json::from_value(value)
         .map_err(|error| ApiError::io(format!("invalid worker json: {error}")))
+}
+
+/// Runs one worker command and gives its answer, with the kind of its error set from its text as
+/// I4 allows for the bridge: the viewer's refusal is `Invalid` (a role taken away between Core's
+/// check and the worker's), and text that starts "The library is busy" is `Busy`. Any other
+/// error keeps the kind the bridge gave it.
+pub(crate) fn worker_json(core: &Core, sub: &[String]) -> Result<Value, ApiError> {
+    core.bridge()
+        .run_json(sub, crate::python::rules::worker_deadline(sub))
+        .map_err(|error| {
+            if error.kind != crate::error::ErrorKind::Io {
+                return error;
+            }
+            let text = error
+                .message
+                .split_once("): ")
+                .filter(|(head, _)| head.starts_with("worker failed to start (exit "))
+                .map_or(error.message.as_str(), |(_, rest)| rest);
+            if text == crate::role::VIEWER_WRITE_DENIED {
+                ApiError::invalid(error.message)
+            } else if text.starts_with("The library is busy") {
+                ApiError::busy(error.message)
+            } else {
+                error
+            }
+        })
 }
 
 /// How long a call may wait for the system's file manager to take a folder.
