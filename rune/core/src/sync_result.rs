@@ -4,6 +4,7 @@
 use serde_json::{json, Value};
 
 use crate::job_scheduler::SyncOutcome;
+use crate::json_keys::sorted_keys;
 
 /// One `sync` call, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +53,7 @@ pub fn classify_sync_result(result: Result<Value, String>) -> SyncRun {
     if is_sync_conflict_event(&value) {
         return SyncRun {
             outcome: SyncOutcome::Conflict,
-            conflict_line: Some(value.to_string()),
+            conflict_line: Some(sorted_keys(&value).to_string()),
             warning: None,
             done_line: None,
         };
@@ -69,11 +70,11 @@ pub fn classify_sync_result(result: Result<Value, String>) -> SyncRun {
                     .join(", ")
             })
             .unwrap_or_default();
-        let line = json!({
+        let line = sorted_keys(&json!({
             "type": "sync_conflict",
             "files": files,
             "message": format!("Sync conflict in: {names}"),
-        })
+        }))
         .to_string();
         return SyncRun {
             outcome: SyncOutcome::Conflict,
@@ -84,11 +85,11 @@ pub fn classify_sync_result(result: Result<Value, String>) -> SyncRun {
     }
     let head_changed = value.get("head_changed").and_then(Value::as_bool) == Some(true);
     let done_line = head_changed.then(|| {
-        json!({
+        sorted_keys(&json!({
             "type": "sync_done",
             "action": value.get("action").cloned().unwrap_or(Value::Null),
             "commit": value.get("commit").cloned().unwrap_or(Value::Null),
-        })
+        }))
         .to_string()
     });
     SyncRun {

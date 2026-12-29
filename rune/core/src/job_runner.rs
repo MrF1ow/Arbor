@@ -637,7 +637,7 @@ impl JobRunner {
             Err(error) => {
                 // A worker that couldn't start still ends the job, with its reason as its last
                 // line.
-                let line = json!({ "type": "error", "message": error.message }).to_string();
+                let line = json!({ "message": error.message, "type": "error" }).to_string();
                 tracker.see(&line, &label);
                 self.show(&ticket, &writer, &line);
                 (-1, line)

@@ -82,3 +82,29 @@ fn reports_sync_conflict_reads_the_conflict_event_and_the_conflict_report_and_no
     assert!(!reports_sync_conflict(&json!({"id": "fc-1"})));
     assert!(!reports_sync_conflict(&json!(["conflict"])));
 }
+
+/// The lines are kept in the library's database, where v0.6.3's stand beside them.
+#[test]
+fn the_lines_have_their_keys_in_the_order_v063_wrote_them_in() {
+    let pulled = classify_sync_result(Ok(json!({
+        "ok": true, "head_changed": true, "commit": "55f96fc", "action": "integrated"
+    })));
+    assert_eq!(
+        pulled.done_line.unwrap(),
+        r#"{"action":"integrated","commit":"55f96fc","type":"sync_done"}"#
+    );
+    let report = classify_sync_result(Ok(
+        json!({"ok": false, "action": "conflict", "files": ["B.md", "A.md"]}),
+    ));
+    assert_eq!(
+        report.conflict_line.unwrap(),
+        r#"{"files":["B.md","A.md"],"message":"Sync conflict in: B.md, A.md","type":"sync_conflict"}"#
+    );
+    let event = classify_sync_result(Ok(
+        json!({"type": "sync_conflict", "ts": "t", "files": ["A.md"], "message": "m"}),
+    ));
+    assert_eq!(
+        event.conflict_line.unwrap(),
+        r#"{"files":["A.md"],"message":"m","ts":"t","type":"sync_conflict"}"#
+    );
+}

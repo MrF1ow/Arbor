@@ -903,6 +903,11 @@ fn a_missing_python_project_ends_the_job_failed_with_the_reason_as_its_last_line
     let line: serde_json::Value = serde_json::from_str(&stored[0]).unwrap();
     assert_eq!(line["type"], "error");
     assert_eq!(line["message"], summary);
+    assert!(
+        stored[0].starts_with(r#"{"message":"#),
+        "the keys in v0.6.3's order: {}",
+        stored[0]
+    );
     assert_eq!(stored[1], r#"{"type":"worker_exit","code":-1}"#);
     assert!(f.calls().is_empty());
     assert_eq!(

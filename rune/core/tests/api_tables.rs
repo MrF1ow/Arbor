@@ -75,7 +75,8 @@ case "$1" in
   list-models) echo '{"models":[]}' ;;
   list-providers) echo '[]' ;;
   study-today) echo '{"courses":[],"weak_topics":[],"quiz_accuracy":{"this_week":{"correct":0,"total":0},"last_week":{"correct":0,"total":0}},"next_exam":null}' ;;
-  study-plan) echo '{"done":0,"total":0,"tasks":[]}' ;;
+  study-plan) case "$*" in *--provider*) echo '{"path":"Bio/study/plan.md","bytes":1}' ;; *) echo '{"done":0,"total":0,"tasks":[]}' ;; esac ;;
+  plan-update) echo '{"synthesis_pending":[],"pending":[]}' ;;
   append-card) echo '{"id":"x","front":"f","back":"b","tags":[],"source":{"digest":"digests/a.md","heading":null}}' ;;
   course-meta) echo '{}' ;;
   classify-import) echo '[]' ;;
@@ -91,7 +92,7 @@ fn invalid(error: &ApiError) -> bool {
 // --- the function table ------------------------------------------------------------------------
 
 /// Each function, the thread it runs on and whether it answers while Arbor quits.
-const EXPECTED: [(&str, Thread, bool); 44] = [
+const EXPECTED: [(&str, Thread, bool); 52] = [
     ("open_folder", Thread::Own, false),
     ("init_knowledge_repo", Thread::Own, false),
     ("init_arbor_db", Thread::Pool, false),
@@ -136,6 +137,14 @@ const EXPECTED: [(&str, Thread, bool); 44] = [
     ("keep_progress", Thread::Own, false),
     ("apply_auto_names", Thread::Own, false),
     ("rename_lecture", Thread::Own, false),
+    ("study_plan", Thread::Own, false),
+    ("plan_update", Thread::Own, false),
+    ("start_update", Thread::Own, false),
+    ("start_study_job", Thread::Own, false),
+    ("list_jobs", Thread::Pool, true),
+    ("get_job_events", Thread::Pool, true),
+    ("cancel_job", Thread::Own, true),
+    ("cancel_all_jobs", Thread::Own, true),
 ];
 
 #[test]
@@ -238,7 +247,8 @@ case "$1" in
   list-models) echo '{"models":[]}' ;;
   list-providers) echo '[]' ;;
   study-today) echo '{"courses":[],"weak_topics":[],"quiz_accuracy":{"this_week":{"correct":0,"total":0},"last_week":{"correct":0,"total":0}},"next_exam":null}' ;;
-  study-plan) echo '{"done":0,"total":0,"tasks":[]}' ;;
+  study-plan) case "$*" in *--provider*) echo '{"path":"Bio/study/plan.md","bytes":1}' ;; *) echo '{"done":0,"total":0,"tasks":[]}' ;; esac ;;
+  plan-update) echo '{"synthesis_pending":[],"pending":[]}' ;;
   append-card) echo '{"id":"x","front":"f","back":"b","tags":[],"source":{"digest":"digests/a.md","heading":null}}' ;;
   course-meta) echo '{}' ;;
   classify-import) echo '[]' ;;
@@ -884,7 +894,7 @@ const OPENS_THE_DATABASE: [&str; 4] = [
 
 /// The pairs (level, function) where the function looks into the place and so must refuse the
 /// link as "Invalid path". Every other pair must leave the outside alone and show none of it.
-const REFUSED: [(&str, &str); 93] = [
+const REFUSED: [(&str, &str); 115] = [
     ("class folder", "list_digests"),
     ("class folder", "read_markdown"),
     ("class folder", "read_study_json"),
@@ -978,6 +988,28 @@ const REFUSED: [(&str, &str); 93] = [
     ("database write-ahead log", "rename_lecture"),
     ("database shared memory", "rename_lecture"),
     ("database journal", "rename_lecture"),
+    ("class folder", "plan_update"),
+    ("digests folder", "plan_update"),
+    ("digest file", "plan_update"),
+    ("settings folder", "plan_update"),
+    ("settings file", "plan_update"),
+    ("course manifest", "plan_update"),
+    ("class folder", "study_plan"),
+    ("digests folder", "study_plan"),
+    ("study folder", "study_plan"),
+    ("study file", "study_plan"),
+    ("settings folder", "study_plan"),
+    ("settings file", "study_plan"),
+    ("settings folder", "list_jobs"),
+    ("database file", "list_jobs"),
+    ("database write-ahead log", "list_jobs"),
+    ("database shared memory", "list_jobs"),
+    ("database journal", "list_jobs"),
+    ("settings folder", "get_job_events"),
+    ("database file", "get_job_events"),
+    ("database write-ahead log", "get_job_events"),
+    ("database shared memory", "get_job_events"),
+    ("database journal", "get_job_events"),
 ];
 
 #[test]

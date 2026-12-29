@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use arbor_core::api::courses::*;
 use arbor_core::api::digests::*;
+use arbor_core::api::jobs::*;
 use arbor_core::api::library::*;
 use arbor_core::api::providers::*;
 use arbor_core::api::search::*;
@@ -241,6 +242,42 @@ pub fn with_course() -> Vec<WithCourse> {
             },
         },
         WithCourse {
+            name: "study_plan",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(study_plan(
+                    core,
+                    StudyPlanArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        provider: None,
+                        model: "m".into(),
+                        exam_date: None,
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "start_study_job",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(start_study_job(
+                    core,
+                    StartStudyJobArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        skill: "flashcards".into(),
+                        force: None,
+                        model: Some("m".into()),
+                        provider: None,
+                        digests: None,
+                        from_text: None,
+                        thorough: None,
+                    },
+                ))
+            },
+        },
+        WithCourse {
             name: "set_course_meta",
             valid: "Bio",
             call: |core, root, course| {
@@ -366,6 +403,19 @@ pub fn with_course() -> Vec<WithCourse> {
 /// each takes it.
 pub fn with_name() -> Vec<WithCourse> {
     vec![
+        WithCourse {
+            name: "get_job_events (job id)",
+            valid: "job-1",
+            call: |core, root, name| {
+                done(get_job_events(
+                    core,
+                    GetJobEventsArgs {
+                        root: root.into(),
+                        job_id: name.into(),
+                    },
+                ))
+            },
+        },
         WithCourse {
             name: "read_study_json (file)",
             valid: "flashcards.json",
@@ -878,7 +928,9 @@ pub struct Every {
     pub call: fn(&Core, &str) -> Result<(), ApiError>,
 }
 
-const ROOTLESS: [&str; 9] = [
+const ROOTLESS: [&str; 11] = [
+    "cancel_job",
+    "cancel_all_jobs",
     "get_settings",
     "save_settings",
     "set_provider_secret",
@@ -1186,6 +1238,68 @@ pub fn every_function() -> Vec<Every> {
         row!("apply_auto_names", |c, r| apply_auto_names(
             c,
             ApplyAutoNamesArgs { root: r.into() }
+        )),
+        row!("plan_update", |c, r| plan_update(
+            c,
+            PlanUpdateArgs { root: r.into() }
+        )),
+        row!("start_update", |c, r| start_update(
+            c,
+            StartUpdateArgs {
+                root: r.into(),
+                model: "m".into(),
+                selections: vec![arbor_core::job_scheduler::Selection {
+                    path: "Bio/a.pdf".into(),
+                    ranges: None
+                }],
+                trigger: None,
+                provider: None
+            }
+        )),
+        row!("start_study_job", |c, r| start_study_job(
+            c,
+            StartStudyJobArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                skill: "flashcards".into(),
+                force: None,
+                model: Some("m".into()),
+                provider: None,
+                digests: None,
+                from_text: None,
+                thorough: None
+            }
+        )),
+        row!("list_jobs", |c, r| list_jobs(
+            c,
+            ListJobsArgs {
+                root: r.into(),
+                limit: None
+            }
+        )),
+        row!("get_job_events", |c, r| get_job_events(
+            c,
+            GetJobEventsArgs {
+                root: r.into(),
+                job_id: "job-1".into()
+            }
+        )),
+        row!("cancel_job", |c, _r| cancel_job(
+            c,
+            CancelJobArgs {
+                job_id: "job-1".into()
+            }
+        )),
+        row!("cancel_all_jobs", |c, _r| cancel_all_jobs(c)),
+        row!("study_plan", |c, r| study_plan(
+            c,
+            StudyPlanArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                provider: None,
+                model: "m".into(),
+                exam_date: None
+            }
         )),
         row!("rename_lecture", |c, r| rename_lecture(
             c,

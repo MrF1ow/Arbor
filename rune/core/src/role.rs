@@ -102,7 +102,14 @@ fn rejects_credential_keys(value: &Value) -> bool {
     }
 }
 
-fn validate_provider(provider: &Value) -> Result<(), ApiError> {
+/// The provider a library file names for its members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryProvider {
+    pub id: String,
+    pub model: String,
+}
+
+fn validate_provider(provider: &Value) -> Result<LibraryProvider, ApiError> {
     let Some(map) = provider.as_object() else {
         return Err(invalid_file());
     };
@@ -127,7 +134,10 @@ fn validate_provider(provider: &Value) -> Result<(), ApiError> {
     {
         return Err(invalid_file());
     }
-    Ok(())
+    Ok(LibraryProvider {
+        id: id.to_string(),
+        model: model.to_string(),
+    })
 }
 
 /// The members of a file that lists them as plain emails: the first role-less form v0.6.3 read.
@@ -213,8 +223,14 @@ fn object_members(members: &[Value]) -> Result<Vec<(String, Role)>, ApiError> {
     Ok(result)
 }
 
-/// The members of a library file, as the worker's `load_library` validates it.
-fn validate_library(data: &Value) -> Result<Vec<(String, Role)>, ApiError> {
+/// What a library file holds once the worker's `load_library` has accepted it.
+struct Library {
+    members: Vec<(String, Role)>,
+    provider: Option<LibraryProvider>,
+}
+
+/// The members and provider of a library file, as the worker's `load_library` validates it.
+fn validate_library(data: &Value) -> Result<Library, ApiError> {
     let Some(map) = data.as_object() else {
         return Err(invalid_file());
     };
@@ -243,10 +259,8 @@ fn validate_library(data: &Value) -> Result<Vec<(String, Role)>, ApiError> {
     } else {
         object_members(members)?
     };
-    if let Some(provider) = map.get("provider") {
-        validate_provider(provider)?;
-    }
-    Ok(members)
+    let provider = map.get("provider").map(validate_provider).transpose()?;
+    Ok(Library { members, provider })
 }
 
 /// Whether `error` says that nothing is there to look at, as the worker's `Path.is_file()` takes
@@ -268,7 +282,7 @@ fn is_nothing_there(error: &io::Error) -> bool {
 /// Errors: `Invalid` "Invalid path" when the file leads out of the library; `Io` "Invalid
 /// library.json" (or the credentials text) for a file the worker refuses, and for one that can't
 /// be looked at (no permission), which is never taken for "not shared".
-fn load_members(root: &Path) -> Result<Option<Vec<(String, Role)>>, ApiError> {
+fn load_library(root: &Path) -> Result<Option<Library>, ApiError> {
     match fs::metadata(root.join(LIBRARY_FILE)) {
         Ok(found) if found.is_file() => {}
         Ok(_) => return Ok(None),
@@ -279,6 +293,18 @@ fn load_members(root: &Path) -> Result<Option<Vec<(String, Role)>>, ApiError> {
     let bytes = fs::read(path).map_err(|_| invalid_file())?;
     let data: Value = serde_json::from_slice(&bytes).map_err(|_| invalid_file())?;
     validate_library(&data).map(Some)
+}
+
+/// The members of the library at `root`; see [`load_library`].
+fn load_members(root: &Path) -> Result<Option<Vec<(String, Role)>>, ApiError> {
+    Ok(load_library(root)?.map(|library| library.members))
+}
+
+/// The provider the library at `root` names for its members, as v0.6.3's window took it from
+/// `library-show`: a library with no file, a file that names none and a file the worker refuses or
+/// that can't be read all give `None`, and the choice goes on to the settings.
+pub fn library_provider(root: &Path) -> Option<LibraryProvider> {
+    load_library(root).ok().flatten()?.provider
 }
 
 /// The email the worker takes for the user: git's `user.email` for the library, or

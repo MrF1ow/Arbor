@@ -319,39 +319,174 @@ pub(crate) fn study_today(root: &Path, area: &UserArea) -> Result<(), ApiError> 
         if !is_class || !worker_lists_as_class(&name) {
             continue;
         }
-        let class = Path::new(&name);
-        worker_may_read(root, class.join("digests"))?;
-        reads_plan(root, me, &name)?;
-        for file in ["flashcards.json", "quiz.json", "concepts.json"] {
-            worker_may_read(root, class.join("study").join(file))?;
-        }
-        for kind in ["flashcards", "quiz"] {
-            let old = Path::new(".arbor")
-                .join("progress")
-                .join(format!("{name}.{kind}.json"));
-            worker_may_read(root, &old)?;
-            may_write(root, old.with_extension("json.bak"))?;
-        }
-        writes_machine_and_locks(
+        study_class(root, me, &name, &users)?;
+    }
+    Ok(())
+}
+
+/// What `study-today` reads and writes for one class `name`, which every user's history it reads
+/// (`users`) the names of: the class's decks, plan and progress files, the older progress files
+/// and their backups, the machine id, the locks and the commit. `study-plan` reads the same for the
+/// class it plans.
+fn study_class(root: &Path, me: &UserArea, name: &str, users: &[PathBuf]) -> Result<(), ApiError> {
+    let class = Path::new(name);
+    worker_may_read(root, class.join("digests"))?;
+    reads_plan(root, me, name)?;
+    for file in ["flashcards.json", "quiz.json", "concepts.json"] {
+        worker_may_read(root, class.join("study").join(file))?;
+    }
+    for kind in ["flashcards", "quiz"] {
+        let old = Path::new(".arbor")
+            .join("progress")
+            .join(format!("{name}.{kind}.json"));
+        worker_may_read(root, &old)?;
+        may_write(root, old.with_extension("json.bak"))?;
+    }
+    writes_machine_and_locks(
+        root,
+        me,
+        &[
+            format!("progress-{name}.lock"),
+            format!("applied-{name}.json"),
+        ],
+    )?;
+    commit_files(root, me, name)?;
+    may_write(root, me.relative(class.join("progress.json")))?;
+    // `lecture_reset` rows of every user's history decide which items a replace removed.
+    for user in users {
+        read_all_ending(root, &user.join(name).join("history"), ".jsonl")?;
+    }
+    if let Some(id) = machine_id(root, me)? {
+        may_write(
             root,
-            me,
-            &[
-                format!("progress-{name}.lock"),
-                format!("applied-{name}.json"),
-            ],
+            me.relative(class.join("history").join(format!("{id}.jsonl"))),
         )?;
-        commit_files(root, me, &name)?;
-        may_write(root, me.relative(class.join("progress.json")))?;
-        // `lecture_reset` rows of every user's history decide which items a replace removed.
-        for user in &users {
-            read_all_ending(root, &user.join(&name).join("history"), ".jsonl")?;
+    }
+    Ok(())
+}
+
+/// What `study-plan` (making a plan) reads and writes for the class `course`: the due cards and
+/// weak topics it works out, which read and migrate the class's progress as `study-today` does,
+/// the exam date it reads from `.arbor/courses.json` (and writes there, through `course-meta`'s
+/// files, when one is given), the plan file it replaces, and the commit of that file.
+pub(crate) fn study_plan(
+    root: &Path,
+    area: &UserArea,
+    course: &str,
+    sets_exam_date: bool,
+) -> Result<(), ApiError> {
+    worker_may_read(root, ".arbor/courses.json")?;
+    worker_may_read(root, ".arbor/users")?;
+    let users = names_ending(root, Path::new(".arbor/users"), "");
+    study_class(root, area, course, &users)?;
+    if sets_exam_date {
+        course_meta(root)?;
+    }
+    let study = Path::new(course).join("study");
+    may_write(root, study.join("plan.md"))?;
+    commits_and_syncs(root, area)
+}
+
+/// What the worker of an Update or a study job reads and writes of the class `course`: the library's
+/// cache folder and `.gitignore`, the class's manifest, notebook, digests and part notes, the study
+/// files, the class's lock, the index, and the commit. (It looks at each part note itself, and
+/// refuses one behind a link.) An Update also reads what [`plan_update`] checks: it plans the whole
+/// library again.
+pub(crate) fn job(root: &Path, area: &UserArea, course: &str) -> Result<(), ApiError> {
+    for path in ["_arbor_cache", ".gitignore"] {
+        may_write(root, path)?;
+    }
+    reindexes(root, course)?;
+    let class = Path::new(course);
+    for file in ["arbor-course.json", "course.md"] {
+        may_write(root, class.join(file))?;
+    }
+    may_write(root, class.join("digests").join("parts"))?;
+    let study = class.join("study");
+    may_write(root, &study)?;
+    for file in REPLACED_STUDY_FILES {
+        may_write(root, study.join(file))?;
+    }
+    may_write(root, study.join("citations.json"))?;
+    writes_locks(root, &[format!("study-{course}.lock")], false)?;
+    commits_and_syncs(root, area)
+}
+
+/// The folders of a class the worker never takes a source from.
+const NOT_SOURCE_FOLDERS: [&str; 5] = [".git", ".arbor", "study", "digests", "_arbor_cache"];
+
+/// Whether the worker takes the file called `name` for a source: a PDF, a slide deck or a Word
+/// document, by its last extension in any case (a name that is only an extension has none).
+fn is_source_name(name: &std::ffi::OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["pdf", "pptx", "docx"]
+                .iter()
+                .any(|source| source.eq_ignore_ascii_case(extension))
+        })
+}
+
+/// Reads every source below `folder` of a class as the worker's discovery does: each file below it
+/// but in a folder of [`NOT_SOURCE_FOLDERS`], a link to a file included, and no folder that is a
+/// link.
+fn reads_sources_in(root: &Path, folder: &Path) -> Result<(), ApiError> {
+    let Ok(entries) = fs::read_dir(root.join(folder)) else {
+        return Ok(());
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let path = folder.join(&name);
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            let skipped = name
+                .to_str()
+                .is_some_and(|name| NOT_SOURCE_FOLDERS.contains(&name));
+            if !skipped {
+                reads_sources_in(root, &path)?;
+            }
+        } else if is_source_name(&name) && root.join(&path).is_file() {
+            worker_may_read(root, &path)?;
         }
-        if let Some(id) = machine_id(root, me)? {
-            may_write(
-                root,
-                me.relative(class.join("history").join(format!("{id}.jsonl"))),
-            )?;
+    }
+    Ok(())
+}
+
+/// What `plan-update` reads and writes for the whole library: the settings, this user's source flags,
+/// every class folder the worker lists (its manifest, the sources it hashes and counts the pages of,
+/// the digest files it compares). When this user's journal holds a record it also finishes the moves
+/// there ([`journal`]), which writes and commits; a viewer's plan does not, and the worker settles
+/// nothing then, but the files a settle would write are checked all the same, since which of the two
+/// it is depends on the role the worker asks.
+pub(crate) fn plan_update(root: &Path, area: &UserArea) -> Result<(), ApiError> {
+    worker_may_read(root, ".arbor/settings.json")?;
+    worker_may_read(root, area.relative("local").join("source-flags.json"))?;
+    let courses = journal_courses(root, area)?;
+    if !journal_records(root, area)?.is_empty() {
+        commits_and_syncs(root, area)?;
+        reads_jobs_marker(root)?;
+        flags_and_journal_files(root, area)?;
+        for course in &courses {
+            journal(root, area, course)?;
         }
+    }
+    for entry in fs::read_dir(root).map_err(|e| ApiError::io(e.to_string()))? {
+        let Ok(entry) = entry else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        // As `Path.is_dir()`: a link to a folder is one.
+        if NOT_SOURCE_FOLDERS.contains(&name.as_str()) || !entry.path().is_dir() {
+            continue;
+        }
+        let class = Path::new(&name);
+        worker_may_read(root, class)?;
+        worker_may_read(root, class.join("arbor-course.json"))?;
+        read_all_ending(root, &class.join("digests"), ".md")?;
+        reads_sources_in(root, class)?;
     }
     Ok(())
 }

@@ -43,6 +43,7 @@ use crate::Core;
 
 pub mod courses;
 pub mod digests;
+pub mod jobs;
 pub mod lectures;
 pub mod library;
 pub mod paths;
@@ -164,6 +165,20 @@ pub(crate) const STUDY_TODAY: Function = Function::new("study_today", "study").o
 pub(crate) const STUDY_PLAN_TOGGLE: Function = Function::new("study_plan_toggle", "study").own();
 pub(crate) const STUDY_PLAN_STATUS: Function =
     Function::new("study_plan_status", "study").own().answers();
+// study_plan makes a plan with a provider, in the worker, which commits.
+pub(crate) const STUDY_PLAN: Function = Function::new("study_plan", "study").own();
+// jobs: the plan runs a child, and the two cancels always get a thread of their own so that a full
+// pool never delays them. The two reads are short and still answer while Arbor quits.
+pub(crate) const PLAN_UPDATE: Function = Function::new("plan_update", "jobs").own();
+// Both ask the library's user (git), wait for a sign-in check and write the job's row and files:
+// on threads of their own, and neither answers while Arbor quits.
+pub(crate) const START_UPDATE: Function = Function::new("start_update", "jobs").own();
+pub(crate) const START_STUDY_JOB: Function = Function::new("start_study_job", "jobs").own();
+pub(crate) const LIST_JOBS: Function = Function::new("list_jobs", "jobs").answers();
+pub(crate) const GET_JOB_EVENTS: Function = Function::new("get_job_events", "jobs").answers();
+pub(crate) const CANCEL_JOB: Function = Function::new("cancel_job", "jobs").own().answers();
+pub(crate) const CANCEL_ALL_JOBS: Function =
+    Function::new("cancel_all_jobs", "jobs").own().answers();
 // settings
 pub(crate) const GET_SETTINGS: Function = Function::new("get_settings", "settings").answers();
 pub(crate) const SAVE_SETTINGS: Function = Function::new("save_settings", "settings");
@@ -235,6 +250,14 @@ pub const FUNCTIONS: &[Function] = &[
     STUDY_TODAY,
     STUDY_PLAN_TOGGLE,
     STUDY_PLAN_STATUS,
+    STUDY_PLAN,
+    PLAN_UPDATE,
+    START_UPDATE,
+    START_STUDY_JOB,
+    LIST_JOBS,
+    GET_JOB_EVENTS,
+    CANCEL_JOB,
+    CANCEL_ALL_JOBS,
 ];
 
 /// The functions that still answer while Arbor quits, as the list of the quit names them. A test
@@ -260,6 +283,10 @@ pub const ANSWERS_WHILE_QUITTING: &[&str] = &[
     "read_quiz_progress",
     "study_today",
     "study_plan_status",
+    "list_jobs",
+    "get_job_events",
+    "cancel_job",
+    "cancel_all_jobs",
 ];
 
 /// The row of `name`.
@@ -320,6 +347,26 @@ pub(crate) fn worker_error(error: ApiError) -> ApiError {
     } else {
         error
     }
+}
+
+/// The provider a job, a chat or a study plan of the library at `root` runs with: the one the caller
+/// named, else, when the caller named none or a blank one, the choice of
+/// [`crate::provider_choice`]: the library's override in the settings, the provider the shared
+/// library names, the settings' own. Either must be one of [`providers::PROVIDER_IDS`] (`Invalid`
+/// otherwise): the library's file may come from a newer Arbor.
+///
+/// Reads the settings and the library's file: not for a call on the pool that must not wait for the
+/// disk.
+pub(crate) fn provider_for(
+    core: &Core,
+    root: &std::path::Path,
+    given: Option<&str>,
+) -> Result<String, ApiError> {
+    if given.map(str::trim).is_some_and(|id| !id.is_empty()) {
+        return providers::provider_id(given);
+    }
+    let chosen = crate::provider_choice::choose(&core.settings()?, root).provider_id;
+    providers::provider_id(Some(&chosen))
 }
 
 /// How long a call may wait for the system's file manager to take a folder.

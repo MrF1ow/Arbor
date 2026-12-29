@@ -39,6 +39,7 @@ pub mod names;
 pub mod pending_writes;
 pub mod process;
 pub mod progress_files;
+pub mod provider_choice;
 pub mod python;
 pub(crate) mod python_json;
 pub mod reading_state;

@@ -38,7 +38,7 @@ pub const PROVIDER_IDS: [&str; 8] = [
 /// `provider` trimmed, `codex` when it is empty or not given.
 ///
 /// Errors: `Invalid` for an id that is not one of [`PROVIDER_IDS`].
-fn provider_id(provider: Option<&str>) -> Result<String, ApiError> {
+pub(crate) fn provider_id(provider: Option<&str>) -> Result<String, ApiError> {
     let id = provider.map(str::trim).filter(|id| !id.is_empty());
     let id = id.unwrap_or(DEFAULT_PROVIDER_ID);
     if PROVIDER_IDS.contains(&id) {

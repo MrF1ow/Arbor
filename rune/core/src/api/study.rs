@@ -15,8 +15,8 @@ use serde_json::Value;
 
 use crate::api::paths;
 use crate::api::{
-    call, typed, worker_files, worker_json, APPEND_CARD, READ_FLASHCARD_PROGRESS,
-    READ_QUIZ_PROGRESS, STUDY_PLAN_STATUS, STUDY_PLAN_TOGGLE, STUDY_TODAY,
+    call, provider_for, typed, worker_files, worker_json, APPEND_CARD, READ_FLASHCARD_PROGRESS,
+    READ_QUIZ_PROGRESS, STUDY_PLAN, STUDY_PLAN_STATUS, STUDY_PLAN_TOGGLE, STUDY_TODAY,
     WRITE_FLASHCARD_PROGRESS, WRITE_QUIZ_PROGRESS,
 };
 use crate::error::ApiError;
@@ -457,6 +457,100 @@ pub fn study_plan_status(core: &Core, args: StudyPlanStatusArgs) -> Result<PlanS
         .into_iter()
         .map(str::to_string)
         .collect();
+        typed(worker_json(core, &sub)?)
+    })
+}
+
+// --- study_plan --------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudyPlanArgs {
+    pub root: String,
+    pub course: String,
+    /// The provider to plan with; `None` (or blank) follows [`crate::provider_choice`].
+    pub provider: Option<String>,
+    /// The model, passed on as it is. With `provider` `None` it has to be one of the provider that
+    /// [`crate::provider_choice::choose`] gives, whose `model_id` is the one that goes with it.
+    pub model: String,
+    /// `YYYY-MM-DD`; blank or `None` keeps the class's own, and a date given is stored as the
+    /// class's exam date.
+    pub exam_date: Option<String>,
+}
+
+/// Where the plan was written, as the worker prints it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyPlanFile {
+    /// `<class>/study/plan.md`.
+    pub path: String,
+    /// Its size in bytes.
+    pub bytes: u64,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+/// An exam date as v0.6.3 checked it before the worker was asked: ten characters, `YYYY-MM-DD`.
+/// Blank is no date. (The worker also refuses a day that is not on the calendar.)
+fn exam_date(text: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let bytes = text.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(at, byte)| at == 4 || at == 7 || byte.is_ascii_digit());
+    if shaped {
+        Ok(Some(text.to_string()))
+    } else {
+        Err(ApiError::invalid("exam date must be YYYY-MM-DD"))
+    }
+}
+
+/// Makes the study plan of a class with a model, writes it as `<class>/study/plan.md` and commits it.
+///
+/// With `provider` `None` the plan follows the library's choice of provider (the settings'
+/// override for the library, the provider the shared library names, the settings' own). Nothing
+/// is asked of the worker, written or committed before that provider's sign-in check has said yes.
+///
+/// Errors: `Invalid` "model is required" for a blank model, "exam date must be YYYY-MM-DD", an
+/// unknown provider, a class that is not one plain name, a viewer of a shared library (v0.6.3's
+/// text) and "Invalid path" for a link that leaves the library; `NotFound` for a library that is
+/// not there; `Auth` with v0.6.3's text for a provider that is signed out or whose check failed
+/// ([`Core::require_sign_in`]); the worker's text, kind `Io`, for a plan it refuses.
+pub fn study_plan(core: &Core, args: StudyPlanArgs) -> Result<StudyPlanFile, ApiError> {
+    call(core, &STUDY_PLAN, args, |core, args| {
+        paths::course(&args.course)?;
+        if args.model.trim().is_empty() {
+            return Err(ApiError::invalid("model is required"));
+        }
+        let date = exam_date(args.exam_date.as_deref())?;
+        let root = paths::existing_library(&args.root)?;
+        assert_can_write(core.git(), &root)?;
+        let provider = provider_for(core, &root, args.provider.as_deref())?;
+        let area = core.user_area(&root)?;
+        worker_files::study_plan(&root, &area, &args.course, date.is_some())?;
+        core.require_sign_in(&provider)?;
+        let mut sub: Vec<String> = [
+            "study-plan",
+            "--root",
+            &root.to_string_lossy(),
+            "--course",
+            &args.course,
+            "--provider",
+            &provider,
+            "--model",
+            &args.model,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        if let Some(date) = date {
+            sub.push("--exam-date".to_string());
+            sub.push(date);
+        }
         typed(worker_json(core, &sub)?)
     })
 }

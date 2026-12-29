@@ -412,9 +412,8 @@ fn update_plan_json_leaves_the_remote_key_out_for_a_local_job() {
     }];
     let plan: serde_json::Value =
         serde_json::from_str(&update_plan_json(&picked, &strings(&["Bio"]), false)).unwrap();
-    let mut keys: Vec<&String> = plan.as_object().unwrap().keys().collect();
-    keys.sort();
-    assert_eq!(keys, ["courses", "selections"]);
+    let keys: Vec<&String> = plan.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["courses", "selections"], "in v0.6.3's order");
 }
 
 // --- the worker calls a job makes besides its own -----------------------------------------------

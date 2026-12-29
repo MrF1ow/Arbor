@@ -77,7 +77,7 @@ pub use watch::{WatchFeed, WatchSetup};
 
 use caches::{DigestTitles, DropTitlesFirst, GitEmails};
 use quit::Quit;
-use signin::{effective_provider, override_of, SignIn};
+use signin::{effective_provider, SignIn};
 use watch::{notify_setup, WatchHub, SETUP_LIMIT};
 
 use crate::api::library::{FolderOpener, RefusingOpener, SystemOpener};
@@ -99,6 +99,7 @@ use crate::log::{Level, LogWriter};
 use crate::pending_writes::{self, PendingWrites};
 use crate::process::path::ToolPath;
 use crate::process::Fleet;
+use crate::provider_choice::override_for;
 use crate::python::{Links, PythonBridge};
 use crate::secrets::SecretStore;
 use crate::settings::{
@@ -488,6 +489,22 @@ impl Core {
         self.inner.signin.check(provider, how)
     }
 
+    /// The forced sign-in check every job, chat and study plan makes before it starts anything:
+    /// `Ok` when `provider` is signed in. See [`SignIn::require`](signin::SignIn::require) for the
+    /// errors.
+    pub fn require_sign_in(&self, provider: &str) -> Result<(), ApiError> {
+        if self.is_quitting() {
+            return Err(ApiError::busy(crate::calls::QUITTING));
+        }
+        self.inner.signin.require(provider)
+    }
+
+    /// The library's own provider changed (Core wrote it, or its watch saw the file change): the
+    /// refresh looks at once.
+    pub fn library_provider_changed(&self) {
+        self.inner.signin.nudge();
+    }
+
     /// The library at `root` and this user's folder in it, whose name is git's `user.email` there.
     /// Git is asked once for each library until the cache is dropped (see [`Core::save_settings`]).
     ///
@@ -859,11 +876,13 @@ impl Inner {
             effective_provider(&saved.previous),
             effective_provider(&saved.settings),
         );
+        let active = saved.settings.active_root.as_deref().unwrap_or_default();
+        let override_of = |settings| {
+            override_for(settings, Path::new(active)).map(|entry| entry.provider_id.clone())
+        };
+        let overridden = override_of(&saved.previous) != override_of(&saved.settings);
         if from != to {
-            let active = saved.settings.active_root.as_deref();
-            let configured = was != is
-                || override_of(&saved.previous, active) != override_of(&saved.settings, active);
-            if configured {
+            if was != is || overridden {
                 self.auth.provider_changed(&from, &to);
                 self.signin.changed(&[&from, &to]);
             } else {
@@ -872,6 +891,11 @@ impl Inner {
                 // or every switch of library would bring the prompt back.
                 self.signin.nudge();
             }
+        } else if overridden || saved.previous.active_root != saved.settings.active_root {
+            // The settings choose the same provider before and after, but the library's own file may
+            // name another, which an override hides, and the new library may name its own: the
+            // refresh looks at once, as for any other change of library.
+            self.signin.nudge();
         }
         // The libraries in `saved.removed_roots` are no longer listed; what belongs to them
         // (their jobs, chat answers, search connection and queued grades) is ended here by the
