@@ -9,6 +9,7 @@ pub mod backend;
 pub mod backlog;
 pub mod calls;
 pub mod casefold;
+pub mod chat_request;
 pub mod chat_threads;
 pub mod clock;
 pub mod config;

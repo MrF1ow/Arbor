@@ -10,7 +10,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+use arbor_core::api::chat::*;
 use arbor_core::api::courses::*;
+use arbor_core::api::dictation::*;
 use arbor_core::api::digests::*;
 use arbor_core::api::jobs::*;
 use arbor_core::api::library::*;
@@ -28,6 +30,9 @@ use crate::core_support::Running;
 pub fn text(path: &Path) -> String {
     path.to_str().expect("a scratch path is UTF-8").to_string()
 }
+
+/// A thread id that is well formed, of no thread.
+pub const THREAD: &str = "t-20261222T101112Z-abcdef";
 
 /// Writes `text` to `root/relative`, making the folders on the way.
 pub fn put(root: &Path, relative: &str, text: &str) {
@@ -397,6 +402,140 @@ pub fn with_course() -> Vec<WithCourse> {
                 ))
             },
         },
+        WithCourse {
+            name: "start_chat",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(start_chat(
+                    core,
+                    StartChatArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        thread: THREAD.into(),
+                        question: "Q".into(),
+                        mode: "ask".into(),
+                        provider: None,
+                        model: "m".into(),
+                        history: Vec::new(),
+                        digests: None,
+                        focus: None,
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "list_chat_threads",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(list_chat_threads(
+                    core,
+                    ListChatThreadsArgs {
+                        root: root.into(),
+                        course: course.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "create_chat_thread",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(create_chat_thread(
+                    core,
+                    CreateChatThreadArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        mode: "ask".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "read_chat_thread",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(read_chat_thread(
+                    core,
+                    ReadChatThreadArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        thread: THREAD.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "append_chat_thread_lines",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(append_chat_thread_lines(
+                    core,
+                    AppendChatThreadLinesArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        thread: THREAD.into(),
+                        lines: vec![serde_json::json!({"role": "user", "content": "Q"})],
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "rename_chat_thread",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(rename_chat_thread(
+                    core,
+                    RenameChatThreadArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        thread: THREAD.into(),
+                        title: "Title".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "set_chat_thread_mode",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(set_chat_thread_mode(
+                    core,
+                    SetChatThreadModeArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        thread: THREAD.into(),
+                        mode: "explain".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "delete_chat_thread",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(delete_chat_thread(
+                    core,
+                    DeleteChatThreadArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        thread: THREAD.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "delete_all_chat_threads",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(delete_all_chat_threads(
+                    core,
+                    DeleteAllChatThreadsArgs {
+                        root: root.into(),
+                        course: course.into(),
+                    },
+                ))
+            },
+        },
     ]
 }
 
@@ -543,6 +682,79 @@ pub fn with_name() -> Vec<WithCourse> {
                         course: "Bio".into(),
                         digest: name.into(),
                         title: "New".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "read_chat_thread (thread)",
+            valid: THREAD,
+            call: |core, root, name| {
+                done(read_chat_thread(
+                    core,
+                    ReadChatThreadArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        thread: name.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "append_chat_thread_lines (thread)",
+            valid: THREAD,
+            call: |core, root, name| {
+                done(append_chat_thread_lines(
+                    core,
+                    AppendChatThreadLinesArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        thread: name.into(),
+                        lines: vec![serde_json::json!({"role": "user", "content": "Q"})],
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "rename_chat_thread (thread)",
+            valid: THREAD,
+            call: |core, root, name| {
+                done(rename_chat_thread(
+                    core,
+                    RenameChatThreadArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        thread: name.into(),
+                        title: "Title".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "set_chat_thread_mode (thread)",
+            valid: THREAD,
+            call: |core, root, name| {
+                done(set_chat_thread_mode(
+                    core,
+                    SetChatThreadModeArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        thread: name.into(),
+                        mode: "ask".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "delete_chat_thread (thread)",
+            valid: THREAD,
+            call: |core, root, name| {
+                done(delete_chat_thread(
+                    core,
+                    DeleteChatThreadArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        thread: name.into(),
                     },
                 ))
             },
@@ -916,6 +1128,31 @@ pub fn on_library() -> Vec<OnLibrary> {
                 ))
             },
         },
+        OnLibrary {
+            name: "list_chat_threads",
+            call: |core, root| {
+                shown(list_chat_threads(
+                    core,
+                    ListChatThreadsArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "read_chat_thread",
+            call: |core, root| {
+                shown(read_chat_thread(
+                    core,
+                    ReadChatThreadArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        thread: THREAD.into(),
+                    },
+                ))
+            },
+        },
     ]
 }
 
@@ -929,7 +1166,11 @@ pub struct Every {
     pub call: fn(&Core, &str) -> Result<(), ApiError>,
 }
 
-const ROOTLESS: [&str; 13] = [
+const ROOTLESS: [&str; 17] = [
+    "start_dictation",
+    "stop_dictation",
+    "cancel_dictation",
+    "open_privacy_settings",
     "join_library",
     "cancel_job",
     "sync_states",
@@ -1385,6 +1626,95 @@ pub fn every_function() -> Vec<Every> {
                 id: None,
                 model: None,
                 clear: true
+            }
+        )),
+        row!("start_chat", |c, r| start_chat(
+            c,
+            StartChatArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                thread: THREAD.into(),
+                question: "Q".into(),
+                mode: "ask".into(),
+                provider: None,
+                model: "m".into(),
+                history: Vec::new(),
+                digests: None,
+                focus: None
+            }
+        )),
+        row!("list_chat_threads", |c, r| list_chat_threads(
+            c,
+            ListChatThreadsArgs {
+                root: r.into(),
+                course: "Bio".into()
+            }
+        )),
+        row!("create_chat_thread", |c, r| create_chat_thread(
+            c,
+            CreateChatThreadArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                mode: "ask".into()
+            }
+        )),
+        row!("read_chat_thread", |c, r| read_chat_thread(
+            c,
+            ReadChatThreadArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                thread: THREAD.into()
+            }
+        )),
+        row!("append_chat_thread_lines", |c, r| append_chat_thread_lines(
+            c,
+            AppendChatThreadLinesArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                thread: THREAD.into(),
+                lines: vec![serde_json::json!({"role": "user", "content": "Q"})]
+            }
+        )),
+        row!("rename_chat_thread", |c, r| rename_chat_thread(
+            c,
+            RenameChatThreadArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                thread: THREAD.into(),
+                title: "Title".into()
+            }
+        )),
+        row!("set_chat_thread_mode", |c, r| set_chat_thread_mode(
+            c,
+            SetChatThreadModeArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                thread: THREAD.into(),
+                mode: "explain".into()
+            }
+        )),
+        row!("delete_chat_thread", |c, r| delete_chat_thread(
+            c,
+            DeleteChatThreadArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                thread: THREAD.into()
+            }
+        )),
+        row!("delete_all_chat_threads", |c, r| delete_all_chat_threads(
+            c,
+            DeleteAllChatThreadsArgs {
+                root: r.into(),
+                course: "Bio".into()
+            }
+        )),
+        row!("start_dictation", |c, _r| start_dictation(c)),
+        row!("stop_dictation", |c, _r| stop_dictation(c)),
+        row!("cancel_dictation", |c, _r| cancel_dictation(c)),
+        row!("open_privacy_settings", |c, _r| open_privacy_settings(
+            c,
+            OpenPrivacySettingsArgs {
+                pane: "nowhere".into()
             }
         )),
     ]

@@ -56,6 +56,7 @@
 //! of a library) is still counted.
 
 mod caches;
+mod chat;
 mod quit;
 mod signin;
 mod watch;
@@ -76,6 +77,7 @@ pub use signin::SignInCheck;
 pub use watch::{WatchFeed, WatchSetup};
 
 use caches::{DigestTitles, DropTitlesFirst, GitEmails};
+use chat::Answers;
 use quit::Quit;
 use signin::{effective_provider, SignIn};
 use watch::{notify_setup, WatchHub, SETUP_LIMIT};
@@ -147,6 +149,8 @@ struct Inner {
     fleet: Fleet,
     /// What the quit has done so far.
     quit: Arc<Quit>,
+    /// The chat answers that are going.
+    answers: Answers,
     /// The speech-to-text session, one at a time.
     dictation: Dictation,
     /// Where API keys are kept.
@@ -377,6 +381,7 @@ impl Core {
             pending,
             fleet,
             quit: Arc::new(Quit::new()),
+            answers: Answers::default(),
             dictation,
             secrets: app_secrets,
             usage: UsageCache::new(),
@@ -546,7 +551,7 @@ impl Core {
     }
 
     /// How many of Core's other threads have not ended: the sign-in refresh, the start thread, the
-    /// thread that asks the jobs to stop when Arbor quits, and the sign-in checks.
+    /// thread that asks the jobs to stop when Arbor quits, the sign-in checks and the chat answers.
     pub fn background_threads(&self) -> usize {
         self.inner.background_running()
     }
@@ -722,7 +727,11 @@ impl Inner {
     /// error, when the system could not make the thread, is the caller's to tell.
     fn try_spawn(&self, name: &str, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
         let thread = Builder::new().name(name.to_string()).spawn(body)?;
-        lock(&self.threads).push(thread);
+        let mut threads = lock(&self.threads);
+        // The handle of a thread that has ended counts for nothing, and one is made for each
+        // answer.
+        threads.retain(|kept| !kept.is_finished());
+        threads.push(thread);
         Ok(())
     }
 
@@ -899,7 +908,10 @@ impl Inner {
         }
         // The libraries in `saved.removed_roots` are no longer listed; what belongs to them
         // (their jobs, chat answers, search connection and queued grades) is ended here by the
-        // code that owns each.
+        // code that owns each. An answer is ended with no wait and nothing more of it is saved.
+        for root in &saved.removed_roots {
+            self.answers.cancel_library(Path::new(root));
+        }
         Owed { start, unwatched }
     }
 

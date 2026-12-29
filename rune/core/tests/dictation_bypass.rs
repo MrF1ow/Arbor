@@ -42,7 +42,7 @@ use arbor_core::dictation::{
 use arbor_core::events::{CoreEvent, DictationEvent};
 use arbor_core::{ErrorKind, MainThread};
 use common::dictation::{parts, Call, FakeMain, ManualTimers, Standin};
-use common::source::{code_only, word_positions};
+use common::source::{code_only, first_argument, word_positions};
 use common::standin::{pid_exists, sh};
 use common::{capture_log, Scratch};
 use core_support::Setup;
@@ -511,11 +511,42 @@ fn first_literal<'a>(source: &'a str, code: &str, open: usize) -> Option<&'a str
     Some(&source[quote + 1..end])
 }
 
+/// The pane of the api's form of the call, `open_privacy_settings(core, OpenPrivacySettingsArgs {
+/// pane: "x".into() })`: the literal, when the second argument is that struct literal, with the
+/// pane a string literal made with `.into()` and nothing else in it.
+fn api_pane<'a>(source: &'a str, code: &str, open: usize, end: usize) -> Option<&'a str> {
+    let inside = &code[open + 1..end - 1];
+    let first = first_argument(inside, 0);
+    let rest = inside[first.len()..].strip_prefix(',')?.trim_start();
+    let rest = rest
+        .strip_prefix("OpenPrivacySettingsArgs")?
+        .trim_start()
+        .strip_prefix('{')?
+        .trim_start()
+        .strip_prefix("pane")?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let quote = open + 1 + (inside.len() - rest.len());
+    let close = quote + 1 + rest[1..].find('"')?;
+    let after: String = code[close + 1..end - 1]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if ![".into()}", ".into(),}", ".into()},", ".into(),},"].contains(&after.as_str()) {
+        return None;
+    }
+    Some(&source[quote + 1..close])
+}
+
 /// The ways, besides `std::process` and a `Command`, that a test can start a program. A source
 /// that names `FolderOpener` or `OpenCommand` names none of them: what an opener is handed on a Mac
-/// is `/usr/bin/open`, and a test that starts it opens the owner's Finder, whether the opener or the
-/// test itself does so. A helper in another file is out of this rule's sight: [`OPENER_SOURCES`] is
-/// for that.
+/// is `/usr/bin/open`, and a test that starts it opens the owner's Finder, whether the opener or
+/// the test itself does so. A helper in another file is out of this rule's sight:
+/// [`OPENER_SOURCES`] is for that.
 const OTHER_WAYS_TO_START_A_PROGRAM: [&str; 13] = [
     "libc",
     "posix_spawn",
@@ -532,9 +563,9 @@ const OTHER_WAYS_TO_START_A_PROGRAM: [&str; 13] = [
     "vfork",
 ];
 
-/// The test sources that may name `FolderOpener` or `OpenCommand`. An opener could hand its command
-/// to a helper in another file, which a look at one file can't see, so a new source that names one is
-/// flagged until someone has read where its command goes and added it here.
+/// The test sources that may name `FolderOpener` or `OpenCommand`. An opener could hand its
+/// command to a helper in another file, which a look at one file can't see, so a new source that
+/// names one is flagged until someone has read where its command goes and added it here.
 const OPENER_SOURCES: [&str; 1] = ["core/tests/api_library.rs"];
 
 /// Whether `code` (as [`code_only`] gives it) names an opener or the command it is handed.
@@ -646,7 +677,9 @@ impl FolderOpener for Recorder {
 ///
 /// * None of the system's classes or methods, nor the crates that bind them.
 /// * `open_privacy_settings` is called, as a method or a function, with a string literal that is
-///   no pane. A pane in a variable, or the name used as a value, may be any of the three.
+///   no pane; the api's form takes the core first and then `OpenPrivacySettingsArgs { pane:
+///   "<no pane>".into() }`, written out in the call. A pane in a variable, or the name used as a
+///   value, may be any of the three.
 /// * `privacy_command(…)` is followed by what reads its text or its error and nothing else, so
 ///   the command it makes never reaches `run_opener`. `OPENER` is not named, and no `Command` is
 ///   made of the program `open`.
@@ -662,8 +695,11 @@ fn test_problems(source: &str) -> Vec<String> {
         if is_declared(&code, at) {
             continue;
         }
-        let open = call_after(&code, at + "open_privacy_settings".len());
-        match open.and_then(|(open, _)| first_literal(source, &code, open)) {
+        let call = call_after(&code, at + "open_privacy_settings".len());
+        let pane = call.and_then(|(open, end)| {
+            first_literal(source, &code, open).or_else(|| api_pane(source, &code, open, end))
+        });
+        match pane {
             Some(pane) if !PANES.contains(&pane) => {}
             Some(pane) => problems.push(format!("opens the pane {pane}")),
             None => problems.push("opens a pane that is not a literal".to_string()),
@@ -786,6 +822,14 @@ fn the_test_scan_flags_each_way_to_ask_or_open_and_passes_a_harmless_test() {
         "let open = Core::open_privacy_settings;\nopen(&core, \"camera\")",
         "Core::open_privacy_settings(&core, \"camera\")",
         "open_privacy_settings(\"speech\", &log)",
+        // The api's form, with a pane that opens, one that is not a literal, and a struct made
+        // elsewhere.
+        "open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: \"speech\".into() })",
+        "dictation::open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: \"dictation\".into() })",
+        "open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: pane.into() })",
+        "open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: \"camera\".into(), other })",
+        "open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: \"camera\".to_string() })",
+        "open_privacy_settings(&core, args)",
         // What `privacy_command` makes, run by the opener.
         "run_opener(privacy_command(\"speech\").unwrap(), &log).unwrap();",
         "let command = privacy_command(\"speech\").unwrap();\nrun_opener(command, &log).unwrap();",
@@ -816,6 +860,8 @@ fn the_test_scan_flags_each_way_to_ask_or_open_and_passes_a_harmless_test() {
     let fine = [
         "let error = run.core.open_privacy_settings(\"camera\").unwrap_err();",
         "assert_eq!(core.open_privacy_settings(\"nowhere\").unwrap_err().kind, ErrorKind::Invalid);",
+        "open_privacy_settings(&run.core, OpenPrivacySettingsArgs { pane: \"camera\".into() }).unwrap_err()",
+        "open_privacy_settings(\n    &run.core,\n    OpenPrivacySettingsArgs {\n        pane: \"camera\".into(),\n    },\n)",
         "assert_eq!(privacy_command(pane).unwrap().display(), format!(\"open {link}\"));",
         "let link = privacy_command(\"speech\").unwrap().display();",
         "let refused = privacy_command(\"camera\").unwrap_err();",

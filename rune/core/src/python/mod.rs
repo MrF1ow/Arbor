@@ -65,7 +65,9 @@ use crate::process::{
 use crate::redact::{redact, redact_keys};
 use crate::secrets::SecretStore;
 use crate::settings::Settings;
-use crate::worker_env::{worker_env_for_sub_args, KeyAccess, WorkerEnv};
+use crate::worker_env::{
+    worker_env_for_provider_id, worker_env_for_sub_args, KeyAccess, WorkerEnv,
+};
 
 use children::Children;
 use parse::{parse_worker_json_output, stderr_tail, ResultLine, STDERR_TAIL_BYTES};
@@ -753,6 +755,48 @@ impl PythonBridge {
             last_line,
             stderr: hide(&ended.stderr),
         })
+    }
+
+    /// The worker of one chat answer: `chat`, with `request` on its standard input, the keys and
+    /// addresses of `provider` and no deadline. `on_line` gets each line the worker printed with
+    /// this call's keys hidden. `cancel` ends the call as `Cancelled` and kills the worker's whole
+    /// group (a token set before the call starts nothing). The answer is the worker's own exit
+    /// code, `None` when a signal ended it; what the worker wrote to its standard error and its
+    /// last line are not given, since either can hold the answer.
+    ///
+    /// Errors: those of a streamed call that did not get to run to its end (a worker that can't be
+    /// started, one a quit or `cancel` ended, a line past the limit), never a failure of the
+    /// worker's own.
+    pub fn run_chat(
+        &self,
+        provider: &str,
+        request: &[u8],
+        cancel: &CancelToken,
+        on_line: &mut dyn FnMut(&str),
+    ) -> Result<Option<i32>, ApiError> {
+        let env = match self.links() {
+            None => WorkerEnv::default(),
+            Some(links) => {
+                let settings = (links.settings)();
+                let keys = KeyAccess {
+                    store: &*links.secrets,
+                    log: &links.log,
+                    block_remote_api: links.block_remote_api,
+                };
+                worker_env_for_provider_id(provider, &keys, &settings)
+            }
+        };
+        let ended = self
+            .stream_ended(
+                &["chat".to_string()],
+                &env,
+                Some(request),
+                &|| cancel.is_cancelled(),
+                cancel,
+                &mut |line, _| on_line(&hide_in_text(line, &env)),
+            )
+            .map_err(|e| hide_keys(e, &env))?;
+        Ok(ended.code)
     }
 
     fn env_for(&self, sub_args: &[String]) -> (WorkerEnv, Vec<&'static str>) {

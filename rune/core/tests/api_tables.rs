@@ -98,7 +98,7 @@ fn invalid(error: &ApiError) -> bool {
 // --- the function table ------------------------------------------------------------------------
 
 /// Each function, the thread it runs on and whether it answers while Arbor quits.
-const EXPECTED: [(&str, Thread, bool); 65] = [
+const EXPECTED: [(&str, Thread, bool); 78] = [
     ("open_folder", Thread::Own, false),
     ("init_knowledge_repo", Thread::Own, false),
     ("init_arbor_db", Thread::Pool, false),
@@ -164,6 +164,19 @@ const EXPECTED: [(&str, Thread, bool); 65] = [
     ("join_library", Thread::Own, false),
     ("library_set_members", Thread::Own, false),
     ("library_set_provider", Thread::Own, false),
+    ("start_chat", Thread::Own, false),
+    ("list_chat_threads", Thread::Own, true),
+    ("create_chat_thread", Thread::Own, false),
+    ("read_chat_thread", Thread::Own, true),
+    ("append_chat_thread_lines", Thread::Own, false),
+    ("rename_chat_thread", Thread::Own, false),
+    ("set_chat_thread_mode", Thread::Own, false),
+    ("delete_chat_thread", Thread::Own, false),
+    ("delete_all_chat_threads", Thread::Own, false),
+    ("start_dictation", Thread::Own, false),
+    ("stop_dictation", Thread::Own, true),
+    ("cancel_dictation", Thread::Own, true),
+    ("open_privacy_settings", Thread::Own, false),
 ];
 
 #[test]
@@ -923,7 +936,7 @@ const OPENS_THE_DATABASE: [&str; 4] = [
 
 /// The pairs (level, function) where the function looks into the place and so must refuse the
 /// link as "Invalid path". Every other pair must leave the outside alone and show none of it.
-const REFUSED: [(&str, &str); 142] = [
+const REFUSED: [(&str, &str); 151] = [
     ("class folder", "list_digests"),
     ("class folder", "read_markdown"),
     ("class folder", "read_study_json"),
@@ -1066,6 +1079,15 @@ const REFUSED: [(&str, &str); 142] = [
     ("database write-ahead log", "sync_continue"),
     ("database shared memory", "sync_continue"),
     ("database journal", "sync_continue"),
+    ("settings folder", "start_chat"),
+    ("settings folder", "list_chat_threads"),
+    ("settings folder", "create_chat_thread"),
+    ("settings folder", "read_chat_thread"),
+    ("settings folder", "append_chat_thread_lines"),
+    ("settings folder", "rename_chat_thread"),
+    ("settings folder", "set_chat_thread_mode"),
+    ("settings folder", "delete_chat_thread"),
+    ("settings folder", "delete_all_chat_threads"),
 ];
 
 #[test]
@@ -1153,6 +1175,12 @@ fn a_write_through_a_link_that_leaves_the_library_makes_nothing_outside_and_a_li
             "create_shared_library",
             "library_set_members",
             "library_set_provider",
+            "create_chat_thread",
+            "append_chat_thread_lines",
+            "rename_chat_thread",
+            "set_chat_thread_mode",
+            "delete_chat_thread",
+            "delete_all_chat_threads",
         ] {
             let run = start();
             let root = library(&run, "lib");

@@ -20,7 +20,7 @@ use arbor_core::job_args::commit_written_args;
 use arbor_core::process::{Fleet, StartStage};
 use arbor_core::python::PythonBridge;
 use common::real::{Home, Library};
-use common::standin::{sh, KillFleetOnDrop};
+use common::standin::{sh, with_sh_worker, KillFleetOnDrop};
 use core_support::{until, WAIT};
 
 const PROMPT: Duration = Duration::from_secs(120);
@@ -85,9 +85,7 @@ fn a_commit_whose_output_nobody_reads_is_whole_when_the_worker_ends() {
     let home = Home::new();
     let library = home.library();
     let (script, status, stderr) = worker_with_no_reader(&home);
-    let bridge = PythonBridge::for_test(&home.home)
-        .without_serve()
-        .with_worker_command(script, Vec::new());
+    let bridge = with_sh_worker(PythonBridge::for_test(&home.home).without_serve(), &script);
     // The answer never arrives: the pipe had no reader. What matters is on disk.
     let answer = bridge.run_json(&commit_args(&library), PROMPT);
     assert!(answer.is_err(), "{answer:?}");
@@ -173,9 +171,7 @@ fn a_sync_whose_output_nobody_reads_has_pushed_when_the_worker_ends() {
     let library = home.library();
     let remote = library_with_a_remote(&home, &library);
     let (script, status, stderr) = worker_with_no_reader(&home);
-    let bridge = PythonBridge::for_test(&home.home)
-        .without_serve()
-        .with_worker_command(script, Vec::new());
+    let bridge = with_sh_worker(PythonBridge::for_test(&home.home).without_serve(), &script);
     let args = vec!["sync".to_string(), "--root".to_string(), library.root()];
     let _ = bridge.run_json(&args, PROMPT);
     assert!(

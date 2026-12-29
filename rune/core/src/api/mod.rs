@@ -1,9 +1,9 @@
 //! `arbor_core::api`: one typed function for each command the screens call, grouped as the
 //! commands are. Each is `fn(&Core, <Function>Args) -> Result<T, ApiError>`, with the command's
 //! argument names in snake_case; a command that takes nothing takes no `Args` at all
-//! ([`settings::get_settings`] is the only one so far). `T` keeps the field names of the JSON the
-//! command gave, and a result that is JSON the screens only show (a study file) keeps the fields
-//! this code does not know in `extra`, so a later write puts them back.
+//! ([`settings::get_settings`] and three of [`dictation`]'s). `T` keeps the field names of the JSON
+//! the command gave, and a result that is JSON the screens only show (a study file) keeps the
+//! fields this code does not know in `extra`, so a later write puts them back.
 //!
 //! # How a function runs
 //!
@@ -41,7 +41,9 @@ use crate::calls::{How, Thread};
 use crate::error::ApiError;
 use crate::Core;
 
+pub mod chat;
 pub mod courses;
+pub mod dictation;
 pub mod digests;
 pub mod jobs;
 pub mod lectures;
@@ -181,6 +183,32 @@ pub(crate) const GET_JOB_EVENTS: Function = Function::new("get_job_events", "job
 pub(crate) const CANCEL_JOB: Function = Function::new("cancel_job", "jobs").own().answers();
 pub(crate) const CANCEL_ALL_JOBS: Function =
     Function::new("cancel_all_jobs", "jobs").own().answers();
+// chat: each asks the library's user (`git config`), so none is on the pool. The two reads still
+// answer while Arbor quits. `start_chat` also waits for a sign-in check and starts the worker.
+pub(crate) const START_CHAT: Function = Function::new("start_chat", "chat").own();
+pub(crate) const LIST_CHAT_THREADS: Function =
+    Function::new("list_chat_threads", "chat").own().answers();
+pub(crate) const CREATE_CHAT_THREAD: Function = Function::new("create_chat_thread", "chat").own();
+pub(crate) const READ_CHAT_THREAD: Function =
+    Function::new("read_chat_thread", "chat").own().answers();
+pub(crate) const APPEND_CHAT_THREAD_LINES: Function =
+    Function::new("append_chat_thread_lines", "chat").own();
+pub(crate) const RENAME_CHAT_THREAD: Function = Function::new("rename_chat_thread", "chat").own();
+pub(crate) const SET_CHAT_THREAD_MODE: Function =
+    Function::new("set_chat_thread_mode", "chat").own();
+pub(crate) const DELETE_CHAT_THREAD: Function = Function::new("delete_chat_thread", "chat").own();
+pub(crate) const DELETE_ALL_CHAT_THREADS: Function =
+    Function::new("delete_all_chat_threads", "chat").own();
+// dictation: always a thread of its own, so a full pool never delays them. The two stops answer
+// while Arbor quits.
+pub(crate) const START_DICTATION: Function = Function::new("start_dictation", "dictation").own();
+pub(crate) const STOP_DICTATION: Function =
+    Function::new("stop_dictation", "dictation").own().answers();
+pub(crate) const CANCEL_DICTATION: Function = Function::new("cancel_dictation", "dictation")
+    .own()
+    .answers();
+pub(crate) const OPEN_PRIVACY_SETTINGS: Function =
+    Function::new("open_privacy_settings", "dictation").own();
 // settings
 pub(crate) const GET_SETTINGS: Function = Function::new("get_settings", "settings").answers();
 pub(crate) const SAVE_SETTINGS: Function = Function::new("save_settings", "settings");
@@ -295,6 +323,19 @@ pub const FUNCTIONS: &[Function] = &[
     JOIN_LIBRARY,
     LIBRARY_SET_MEMBERS,
     LIBRARY_SET_PROVIDER,
+    START_CHAT,
+    LIST_CHAT_THREADS,
+    CREATE_CHAT_THREAD,
+    READ_CHAT_THREAD,
+    APPEND_CHAT_THREAD_LINES,
+    RENAME_CHAT_THREAD,
+    SET_CHAT_THREAD_MODE,
+    DELETE_CHAT_THREAD,
+    DELETE_ALL_CHAT_THREADS,
+    START_DICTATION,
+    STOP_DICTATION,
+    CANCEL_DICTATION,
+    OPEN_PRIVACY_SETTINGS,
 ];
 
 /// The functions that still answer while Arbor quits, as the list of the quit names them. A test
@@ -327,6 +368,10 @@ pub const ANSWERS_WHILE_QUITTING: &[&str] = &[
     "sync_show",
     "sync_states",
     "read_sync_conflict",
+    "list_chat_threads",
+    "read_chat_thread",
+    "stop_dictation",
+    "cancel_dictation",
 ];
 
 /// The row of `name`.
@@ -389,8 +434,8 @@ pub(crate) fn worker_error(error: ApiError) -> ApiError {
     }
 }
 
-/// The provider a job, a chat or a study plan of the library at `root` runs with: the one the caller
-/// named, else, when the caller named none or a blank one, the choice of
+/// The provider a job, a chat or a study plan of the library at `root` runs with: the one the
+/// caller named, else, when the caller named none or a blank one, the choice of
 /// [`crate::provider_choice`]: the library's override in the settings, the provider the shared
 /// library names, the settings' own. Either must be one of [`providers::PROVIDER_IDS`] (`Invalid`
 /// otherwise): the library's file may come from a newer Arbor.

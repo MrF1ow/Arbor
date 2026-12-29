@@ -613,6 +613,17 @@ pub(crate) fn plan_update(root: &Path, area: &UserArea) -> Result<(), ApiError> 
     Ok(())
 }
 
+/// What `chat` reads to answer one question: the library's search index and the lectures it can
+/// bring up, which are the files `reindex` reads (the class's folder and notebook, its digests and
+/// study files; for the whole library, every class's). It writes nothing of its own.
+pub(crate) fn chat(root: &Path, course: Option<&str>) -> Result<(), ApiError> {
+    crate::db::stays_inside(root)?;
+    match course {
+        Some(course) => worker_may_index_class(root, Path::new(course)),
+        None => worker_may_index(root),
+    }
+}
+
 // --- the lecture commands ----------------------------------------------------------------------
 
 /// Where the flags of this user's sources, the journal of the moves in flight and their lock are,

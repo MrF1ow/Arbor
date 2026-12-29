@@ -327,6 +327,11 @@ pub struct Setup {
     pub serve: bool,
     /// The longest any call of the worker may take, when a test ends one that never answers.
     pub deadline_cap: Option<Duration>,
+    /// What Core dates its writes by, when not the one fixed time.
+    pub clock: Option<Arc<dyn arbor_core::Clock>>,
+    /// What Core sends its events to, when not the recorder: a test of a window that is gone gives
+    /// one that drops them.
+    pub sink: Option<Arc<dyn EventSink>>,
 }
 
 impl Setup {
@@ -348,7 +353,21 @@ impl Setup {
             notifier: None,
             serve: false,
             deadline_cap: None,
+            clock: None,
+            sink: None,
         }
+    }
+
+    /// Core sends its events to `sink` and not to the recorder, which then stays empty.
+    pub fn with_sink(mut self, sink: Arc<dyn EventSink>) -> Setup {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// Core dates what it writes by `clock`: one that steps lets a test order writes by their time.
+    pub fn with_clock(mut self, clock: Arc<dyn arbor_core::Clock>) -> Setup {
+        self.clock = Some(clock);
+        self
     }
 
     /// No call of the worker may take longer than `cap`: a worker that never answers ends at it.
@@ -488,6 +507,9 @@ impl Setup {
         let body = format!("here='{}'\n{}", self.scratch.root.display(), self.worker);
         let program = sh(&self.scratch.root, "worker", &body);
         let mut config = test_config(&self.scratch, events.clone());
+        if let Some(sink) = self.sink {
+            config.sink = sink;
+        }
         let bridge = with_sh_worker(PythonBridge::for_test(&self.scratch.decoy_home), &program);
         config.python = if self.serve {
             bridge
@@ -496,6 +518,9 @@ impl Setup {
         };
         if let Some(cap) = self.deadline_cap {
             config.python = config.python.with_deadline_cap(cap);
+        }
+        if let Some(clock) = self.clock {
+            config.clock = clock;
         }
         let bridge = config.python.clone();
         if let Some(notifier) = self.notifier {
