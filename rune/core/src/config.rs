@@ -76,6 +76,11 @@ pub struct Timings {
     /// How long a stopped dictation waits for the recogniser's final text before it sends what it
     /// has heard so far.
     pub dictation_final_wait: Duration,
+    /// How long an import waits for the library's repo lock (a sync holds it for as long as a
+    /// fetch takes) before it fails as busy.
+    pub import_repo_lock: Duration,
+    /// How long a write to the source flags waits for the flags lock before it fails.
+    pub flags_lock: Duration,
 }
 
 impl Default for Timings {
@@ -93,6 +98,8 @@ impl Default for Timings {
             quit_ceiling: s(135),
             dictation_auto_stop: s(120),
             dictation_final_wait: s(3),
+            import_repo_lock: s(30),
+            flags_lock: s(5),
         }
     }
 }
@@ -114,6 +121,8 @@ impl Timings {
             quit_ceiling: shrink(d.quit_ceiling),
             dictation_auto_stop: shrink(d.dictation_auto_stop),
             dictation_final_wait: shrink(d.dictation_final_wait),
+            import_repo_lock: shrink(d.import_repo_lock),
+            flags_lock: shrink(d.flags_lock),
         }
     }
 }

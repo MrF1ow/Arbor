@@ -23,6 +23,17 @@ pub fn sh(dir: &Path, name: &str, body: &str) -> PathBuf {
     write_exec(dir, name, &format!("#!/bin/sh\n{body}\n"))
 }
 
+/// `bridge` with the [`sh`] script `script` as its worker, started as `/bin/sh <script>`. `$0`, the
+/// arguments and the process are the same as when the script is started itself, but macOS checks a
+/// program the first time it is started, and each script here is a new one: about 0.1 s each, and
+/// after tens of thousands of them its policy service (`syspolicyd`) ran out of file descriptors
+/// and refused other apps. `/bin/sh` is not checked again. A test about a program that can't be
+/// started gives the program itself to `with_worker_command`: `/bin/sh` always starts.
+pub fn with_sh_worker(bridge: PythonBridge, script: &Path) -> PythonBridge {
+    let script = script.to_str().expect("a script path that is UTF-8");
+    bridge.with_worker_command("/bin/sh", vec![script.to_string()])
+}
+
 /// A Python 3 script.
 pub fn python(dir: &Path, name: &str, body: &str) -> PathBuf {
     write_exec(dir, name, &format!("#!/usr/bin/env python3\n{body}\n"))

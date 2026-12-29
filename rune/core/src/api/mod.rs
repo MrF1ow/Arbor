@@ -130,6 +130,10 @@ pub(crate) const WRITE_READING_STATE: Function =
 // courses
 pub(crate) const READ_COURSE_META: Function =
     Function::new("read_course_meta", "courses").answers();
+// Both start a child (git for the library's user; the worker for the check), wait for a lock and
+// read files of any size: on threads of their own, and neither answers while Arbor quits.
+pub(crate) const IMPORT_SOURCES: Function = Function::new("import_sources", "courses").own();
+pub(crate) const CLASSIFY_IMPORT: Function = Function::new("classify_import", "courses").own();
 // Runs the worker, which commits.
 pub(crate) const SET_COURSE_META: Function = Function::new("set_course_meta", "courses").own();
 // study: each starts the worker or may start `git config`, so none is on the pool of four.
@@ -202,6 +206,8 @@ pub const FUNCTIONS: &[Function] = &[
     LIST_MODELS,
     LIST_PROVIDERS,
     USAGE_SUMMARY,
+    IMPORT_SOURCES,
+    CLASSIFY_IMPORT,
     READ_COURSE_META,
     SET_COURSE_META,
     READ_FLASHCARD_PROGRESS,

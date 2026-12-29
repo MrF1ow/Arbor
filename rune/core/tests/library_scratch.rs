@@ -180,7 +180,7 @@ fn uses_the_jobs_module(source: &str) -> bool {
 /// Words that show a source uses the files a library keeps for its members: the chat threads, the
 /// reading state, the class settings, the usage log, the paths they are reached by, the atomic
 /// writes under them, and the command a lecture job runs in.
-const MEMBER_FILE_WORDS: [&str; 21] = [
+const MEMBER_FILE_WORDS: [&str; 27] = [
     "chat_threads",
     "reading_state",
     "course_meta",
@@ -198,6 +198,12 @@ const MEMBER_FILE_WORDS: [&str; 21] = [
     "resolve_in_root",
     "resolve_for_write",
     "resolve_entry",
+    "source_flags",
+    "SourceFlags",
+    "FlagsFile",
+    "LazyFlags",
+    "import_sources",
+    "ImportChoice",
     "git_user_dirname",
     "migrate_derived_file",
     "summarize_calls",
@@ -1190,6 +1196,8 @@ fn sources_that_use_the_member_files_make_their_libraries_with_the_helper() {
         "src/usage_log.rs",
         "src/library_paths.rs",
         "src/lecture_env.rs",
+        "src/source_flags.rs",
+        "src/import/mod.rs",
         "tests/chat_threads.rs",
         "tests/reading_state.rs",
         "tests/course_meta.rs",
@@ -1198,6 +1206,12 @@ fn sources_that_use_the_member_files_make_their_libraries_with_the_helper() {
         "tests/lecture_env.rs",
         "tests/library_write_failures.rs",
         "tests/tauri_files.rs",
+        "tests/source_flags.rs",
+        "tests/import_sources.rs",
+        "tests/import_failures.rs",
+        "tests/import_picked.rs",
+        "tests/import_write_fails.rs",
+        "tests/api_import_real.rs",
     ] {
         assert!(
             users.iter().any(|user| user == expected),
@@ -1242,6 +1256,12 @@ fn the_scan_reads_a_test_of_the_member_files_and_refuses_a_library_of_its_own() 
         "LectureEnv",
         "LibraryCommand",
         "UserArea",
+        "source_flags",
+        "SourceFlags",
+        "FlagsFile",
+        "LazyFlags",
+        "import_sources",
+        "ImportChoice",
     ] {
         let source = format!("fn f() {{ let _ = {word}; }}");
         assert!(works_on_libraries(&source), "not read: {source}");

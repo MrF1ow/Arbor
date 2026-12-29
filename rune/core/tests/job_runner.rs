@@ -29,7 +29,7 @@ use arbor_core::python::{Links, PythonBridge};
 use arbor_core::repo_locks::{acquire_repo_lock, sync_owed_marker_path, RepoLockWait};
 use arbor_core::{AuthCache, LogWriter, MemorySecretStore, Notifier, SecretStore, Settings};
 use common::real::{Home, CLIS};
-use common::standin::{sh, Bridges, Fifo};
+use common::standin::{sh, with_sh_worker, Bridges, Fifo};
 use common::write_lock::WriteLock;
 use common::{capture_log, fixed_clock, library_in, LogLines, Scratch};
 use serde_json::json;
@@ -215,9 +215,8 @@ impl Fixture {
     fn new(cap: usize, worker: &str) -> Fixture {
         let scratch = Scratch::new();
         let program = sh(&scratch.root, "worker", worker);
-        let bridge = PythonBridge::for_test(&scratch.root)
-            .with_worker_command(program, Vec::new())
-            .without_serve();
+        let bridge =
+            with_sh_worker(PythonBridge::for_test(&scratch.root), &program).without_serve();
         let notes = Arc::new(Notes::default());
         Fixture::build(
             scratch,
@@ -244,9 +243,8 @@ impl Fixture {
     fn with_notifier(cap: usize, worker: &str, notifier: Arc<dyn Notifier>) -> Fixture {
         let scratch = Scratch::new();
         let program = sh(&scratch.root, "worker", worker);
-        let bridge = PythonBridge::for_test(&scratch.root)
-            .with_worker_command(program, Vec::new())
-            .without_serve();
+        let bridge =
+            with_sh_worker(PythonBridge::for_test(&scratch.root), &program).without_serve();
         Fixture::build(
             scratch,
             cap,
@@ -260,9 +258,8 @@ impl Fixture {
     fn with_limits(cap: usize, worker: &str, limits: Limits) -> Fixture {
         let scratch = Scratch::new();
         let program = sh(&scratch.root, "worker", worker);
-        let bridge = PythonBridge::for_test(&scratch.root)
-            .with_worker_command(program, Vec::new())
-            .without_serve();
+        let bridge =
+            with_sh_worker(PythonBridge::for_test(&scratch.root), &program).without_serve();
         let notes = Arc::new(Notes::default());
         Fixture::build(scratch, cap, bridge, notes.clone(), notes, limits)
     }
@@ -871,8 +868,7 @@ fn the_worker_is_started_with_the_bridges_environment() {
         ),
     );
     let scratch_program = f.scratch.root.join("worker");
-    let bridge = PythonBridge::for_test(&f.scratch.root)
-        .with_worker_command(scratch_program, Vec::new())
+    let bridge = with_sh_worker(PythonBridge::for_test(&f.scratch.root), &scratch_program)
         .without_serve()
         .with_env("ARBOR_JOB_TEST_ENV", "42");
     let f = Fixture::with_bridge(3, f.scratch, bridge);
@@ -1080,9 +1076,7 @@ fn a_key_in_a_worker_line_an_error_or_its_stderr_reaches_no_row_event_summary_or
             SYNCS_OK,
         ),
     );
-    let bridge = PythonBridge::for_test(&scratch.root)
-        .with_worker_command(program, Vec::new())
-        .without_serve();
+    let bridge = with_sh_worker(PythonBridge::for_test(&scratch.root), &program).without_serve();
     let store = MemorySecretStore::new();
     store.set("openai_api", KEY).unwrap();
     let f = Fixture::with_bridge(3, scratch, bridge.clone());
@@ -1650,9 +1644,7 @@ fn a_sync_that_cannot_start_still_releases_the_library() {
         &script(&body, COMMITS_OK, SYNCS_OK),
     );
     // The sync is the only call that goes to a worker that is gone after the first job.
-    let bridge = PythonBridge::for_test(&scratch.root)
-        .with_worker_command(program.clone(), Vec::new())
-        .without_serve();
+    let bridge = with_sh_worker(PythonBridge::for_test(&scratch.root), &program).without_serve();
     let f = Fixture::with_bridge(3, scratch, bridge);
     let root = f.library("bio");
     let first = f.update(&root, "Bio", 1);

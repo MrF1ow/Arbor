@@ -78,6 +78,7 @@ case "$1" in
   study-plan) echo '{"done":0,"total":0,"tasks":[]}' ;;
   append-card) echo '{"id":"x","front":"f","back":"b","tags":[],"source":{"digest":"digests/a.md","heading":null}}' ;;
   course-meta) echo '{}' ;;
+  classify-import) echo '[]' ;;
 esac"#,
         )
         .start()
@@ -90,7 +91,7 @@ fn invalid(error: &ApiError) -> bool {
 // --- the function table ------------------------------------------------------------------------
 
 /// Each function, the thread it runs on and whether it answers while Arbor quits.
-const EXPECTED: [(&str, Thread, bool); 37] = [
+const EXPECTED: [(&str, Thread, bool); 39] = [
     ("open_folder", Thread::Own, false),
     ("init_knowledge_repo", Thread::Own, false),
     ("init_arbor_db", Thread::Pool, false),
@@ -128,6 +129,8 @@ const EXPECTED: [(&str, Thread, bool); 37] = [
     ("study_today", Thread::Own, true),
     ("study_plan_toggle", Thread::Own, false),
     ("study_plan_status", Thread::Own, true),
+    ("import_sources", Thread::Own, false),
+    ("classify_import", Thread::Own, false),
 ];
 
 #[test]
@@ -233,6 +236,7 @@ case "$1" in
   study-plan) echo '{"done":0,"total":0,"tasks":[]}' ;;
   append-card) echo '{"id":"x","front":"f","back":"b","tags":[],"source":{"digest":"digests/a.md","heading":null}}' ;;
   course-meta) echo '{}' ;;
+  classify-import) echo '[]' ;;
 esac"#
                 .replace("PIPES", &text(&pipes)),
         )
@@ -875,7 +879,7 @@ const OPENS_THE_DATABASE: [&str; 4] = [
 
 /// The pairs (level, function) where the function looks into the place and so must refuse the
 /// link as "Invalid path". Every other pair must leave the outside alone and show none of it.
-const REFUSED: [(&str, &str); 52] = [
+const REFUSED: [(&str, &str); 58] = [
     ("class folder", "list_digests"),
     ("class folder", "read_markdown"),
     ("class folder", "read_study_json"),
@@ -928,6 +932,12 @@ const REFUSED: [(&str, &str); 52] = [
     ("settings folder", "study_today"),
     ("study file", "append_card"),
     ("study folder", "append_card"),
+    ("class folder", "import_sources"),
+    ("class folder", "classify_import"),
+    ("course manifest", "import_sources"),
+    ("course manifest", "classify_import"),
+    ("settings folder", "classify_import"),
+    ("settings file", "classify_import"),
 ];
 
 #[test]

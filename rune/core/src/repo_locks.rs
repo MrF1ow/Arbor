@@ -16,8 +16,10 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::error::ApiError;
+use crate::library_paths::resolve_for_write;
 use crate::log::{Level, LogWriter};
 
 const LOCKS_DIRNAME: &str = "arbor-locks";
@@ -144,6 +146,60 @@ pub fn acquire_repo_lock(root: &Path, log: &LogWriter, stop: impl Fn() -> bool) 
             return RepoLockWait::Cancelled;
         }
         std::thread::sleep(LOCK_POLL);
+    }
+}
+
+/// How often [`hold_repo_lock_within`] looks at the lock again.
+const LIMITED_POLL: Duration = Duration::from_millis(50);
+
+/// What a caller is told when it waited for `git.lock` as long as it would and a sync or a commit
+/// still held it.
+pub const LIBRARY_BUSY: &str = "The library is busy. Try again in a moment.";
+
+/// Where `git.lock` of `root` is when the caller is going to make it: through the library's
+/// resolver when `.git` is a folder (a link that leaves the library is "Invalid path"), and where
+/// the worker keeps it when `.git` is a file that names a folder. `None` for a folder with no git.
+fn lock_file_to_make(root: &Path) -> Result<Option<PathBuf>, ApiError> {
+    if root.join(".git").is_dir() {
+        let relative = Path::new(".git").join(LOCKS_DIRNAME).join(REPO_LOCK_NAME);
+        return resolve_for_write(root, relative).map(Some);
+    }
+    Ok(repo_lock_path(root))
+}
+
+/// Takes `git.lock` of `root` and holds it, looking every [`LIMITED_POLL`] and giving up when
+/// `timeout` has passed. `Ok(None)` for a library with no git folder, which has no lock.
+///
+/// Errors: `Busy` [`LIBRARY_BUSY`] at the timeout; `Invalid` "Invalid path" when the lock's place
+/// leads out of the library; `Io` when the lock file can't be made, opened or locked.
+pub fn hold_repo_lock_within(root: &Path, timeout: Duration) -> Result<Option<RepoLock>, ApiError> {
+    let Some(path) = lock_file_to_make(root)? else {
+        return Ok(None);
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| ApiError::io(e.to_string()))?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| ApiError::io(format!("Couldn't open the library's lock: {e}")))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(RepoLock { file })),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(ApiError::busy(LIBRARY_BUSY));
+                }
+                std::thread::sleep(LIMITED_POLL);
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(ApiError::io(format!("Couldn't lock the library: {error}")));
+            }
+        }
     }
 }
 

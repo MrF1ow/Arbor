@@ -166,6 +166,29 @@ fn commits_and_syncs(root: &Path, area: &UserArea) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// What `classify-import` reads: the library's settings, the class folder and the folder picked
+/// files are imported into (which it lists for names), the class's manifest and the digest files
+/// of the lectures whose sources a pick's name clashes with. It writes nothing, and reads the picked
+/// files themselves, which are the user's own.
+pub(crate) fn classify_import(
+    root: &Path,
+    course: &str,
+    subfolder: Option<&str>,
+    picks: &[String],
+) -> Result<(), ApiError> {
+    worker_may_read(root, ".arbor/settings.json")?;
+    let class = Path::new(course);
+    worker_may_read(root, class)?;
+    if let Some(sub) = subfolder {
+        worker_may_read(root, class.join(sub))?;
+    }
+    worker_may_read(root, class.join("arbor-course.json"))?;
+    for digest in crate::import::digest_files_a_check_reads(root, course, subfolder, picks)? {
+        worker_may_read(root, class.join(digest))?;
+    }
+    Ok(())
+}
+
 /// What `course-meta set` reads and writes. No sync follows its commit.
 pub(crate) fn course_meta(root: &Path) -> Result<(), ApiError> {
     for file in [".arbor/courses.json", ".arbor/.courses.json.tmp"] {

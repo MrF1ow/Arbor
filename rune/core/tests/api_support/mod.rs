@@ -271,6 +271,37 @@ pub fn with_course() -> Vec<WithCourse> {
                 ))
             },
         },
+        WithCourse {
+            name: "import_sources",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(import_sources(
+                    core,
+                    ImportSourcesArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        paths: Vec::new(),
+                        subfolder: None,
+                        choices: None,
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "classify_import",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(classify_import(
+                    core,
+                    ClassifyImportArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        paths: Vec::new(),
+                        subfolder: None,
+                    },
+                ))
+            },
+        },
     ]
 }
 
@@ -316,6 +347,37 @@ pub fn with_name() -> Vec<WithCourse> {
                         root: root.into(),
                         digest: name.into(),
                         fraction: 0.5,
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "import_sources (subfolder)",
+            valid: "Unit 2",
+            call: |core, root, name| {
+                done(import_sources(
+                    core,
+                    ImportSourcesArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        paths: Vec::new(),
+                        subfolder: Some(name.into()),
+                        choices: None,
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "classify_import (subfolder)",
+            valid: "Unit 2",
+            call: |core, root, name| {
+                done(classify_import(
+                    core,
+                    ClassifyImportArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        paths: Vec::new(),
+                        subfolder: Some(name.into()),
                     },
                 ))
             },
@@ -598,6 +660,35 @@ pub fn on_library() -> Vec<OnLibrary> {
                 ))
             },
         },
+        OnLibrary {
+            name: "import_sources",
+            call: |core, root| {
+                shown(import_sources(
+                    core,
+                    ImportSourcesArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        paths: Vec::new(),
+                        subfolder: None,
+                        choices: None,
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "classify_import",
+            call: |core, root| {
+                shown(classify_import(
+                    core,
+                    ClassifyImportArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        paths: Vec::new(),
+                        subfolder: None,
+                    },
+                ))
+            },
+        },
     ]
 }
 
@@ -871,6 +962,25 @@ pub fn every_function() -> Vec<Every> {
             UsageSummaryArgs {
                 root: r.into(),
                 days: None
+            }
+        )),
+        row!("import_sources", |c, r| import_sources(
+            c,
+            ImportSourcesArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                paths: Vec::new(),
+                subfolder: None,
+                choices: None
+            }
+        )),
+        row!("classify_import", |c, r| classify_import(
+            c,
+            ClassifyImportArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                paths: Vec::new(),
+                subfolder: None
             }
         )),
     ]

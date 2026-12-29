@@ -154,6 +154,10 @@ struct Inner {
     usage: UsageCache,
     /// What the clock says, for what the api dates.
     clock: Arc<dyn Clock>,
+    /// How long the api's waits for a lock are.
+    lock_waits: LockWaits,
+    /// The folder the files a worker command reads are made in (a list of picked paths).
+    job_files: PathBuf,
     /// What opens a folder in the system's file manager.
     opener: Mutex<Arc<dyn FolderOpener>>,
     /// Whether what a start does has been made for the settings: false while the file was
@@ -167,6 +171,13 @@ struct Inner {
     closed: AtomicBool,
     /// Held by a shutdown from its start to its end; true once one has ended.
     shut_down: Mutex<bool>,
+}
+
+/// The waits for the locks an api call takes, from [`crate::Timings`].
+#[derive(Clone, Copy)]
+pub(crate) struct LockWaits {
+    pub(crate) import_repo_lock: Duration,
+    pub(crate) flags_lock: Duration,
 }
 
 /// A start whose watch is begun and whose rest is still to be done ([`Inner::finish_start`]).
@@ -369,6 +380,11 @@ impl Core {
             secrets: app_secrets,
             usage: UsageCache::new(),
             clock: app_clock,
+            lock_waits: LockWaits {
+                import_repo_lock: timings.import_repo_lock,
+                flags_lock: timings.flags_lock,
+            },
+            job_files: dirs.cache().join("job-files"),
             opener: Mutex::new(opener),
             started: Mutex::new(false),
             threads: Mutex::new(Vec::new()),
@@ -626,6 +642,16 @@ impl Core {
     /// The Python worker's bridge.
     pub(crate) fn bridge(&self) -> &PythonBridge {
         &self.inner.bridge
+    }
+
+    /// How long an import waits for the repo lock and for the flags lock.
+    pub(crate) fn lock_waits(&self) -> LockWaits {
+        self.inner.lock_waits
+    }
+
+    /// The folder a worker command's own input files are made in.
+    pub(crate) fn job_files(&self) -> &Path {
+        &self.inner.job_files
     }
 
     /// What opens a folder: the system's, unless a test has put its own in place.

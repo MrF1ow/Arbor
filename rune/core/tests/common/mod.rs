@@ -11,6 +11,7 @@ pub mod awkward;
 pub mod dictation;
 pub mod fds;
 pub mod files;
+pub mod import_world;
 pub mod log_pipe;
 pub mod real;
 pub mod scratch_home;

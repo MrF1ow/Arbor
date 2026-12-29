@@ -22,6 +22,11 @@ pub const ABS_NUL: &str = "/tmp/a\0b";
 pub const ABS_HOSTS: &str = "/etc/hosts";
 pub const ABS_DIGEST: &str = "/Bio/digests/a.md";
 pub const GIT: &str = "/usr/bin/git";
+/// A device that is not a regular file.
+pub const DEVICE: &str = "/dev/null";
+/// A doubled slash and a slash and a dot: spellings of the folder before them.
+pub const DOUBLE_SLASH: &str = "//";
+pub const SLASH_DOT: &str = "/.";
 
 /// The subjects of the commits of the repository at `root`, newest first, one to a line. The one
 /// place a test of the api that names a `FolderOpener` asks git, since a source that names one
