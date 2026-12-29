@@ -362,6 +362,68 @@ fn source_flags_keep_awkward_names_as_keys_in_the_format_the_worker_reads() {
     assert_eq!(parsed.keys().cloned().collect::<Vec<_>>(), expected);
 }
 
+/// The worker reads a flag as `bool(value)`: a hand-edited file with `1` or `"yes"` sets it.
+#[test]
+fn source_flags_read_a_set_flag_by_its_truth_as_the_worker_does() {
+    let world = world("flags-truthy");
+    let cases: [(&str, serde_json::Value, bool); 14] = [
+        ("true", serde_json::json!(true), true),
+        ("false", serde_json::json!(false), false),
+        ("one", serde_json::json!(1), true),
+        ("zero", serde_json::json!(0), false),
+        ("minus", serde_json::json!(-3), true),
+        ("float", serde_json::json!(0.5), true),
+        ("float-zero", serde_json::json!(0.0), false),
+        ("text", serde_json::json!("yes"), true),
+        ("text-false", serde_json::json!("false"), true),
+        ("empty-text", serde_json::json!(""), false),
+        ("list", serde_json::json!([0]), true),
+        ("empty-list", serde_json::json!([]), false),
+        ("fields", serde_json::json!({"a": null}), true),
+        ("null", serde_json::Value::Null, false),
+    ];
+    let mut doc = serde_json::Map::new();
+    for (name, value, _) in &cases {
+        doc.insert(
+            format!("Biology/{name}.pdf"),
+            serde_json::json!({ "auto_name": value }),
+        );
+    }
+    fs::write(
+        world.flags_file(),
+        serde_json::Value::Object(doc).to_string(),
+    )
+    .unwrap();
+
+    for (name, value, set) in &cases {
+        assert_eq!(
+            world.flags_of(&format!("Biology/{name}.pdf")).auto_name,
+            *set,
+            "{value}"
+        );
+    }
+    let mut expected: Vec<String> = cases
+        .iter()
+        .filter(|(_, _, set)| *set)
+        .map(|(name, _, _)| format!("Biology/{name}.pdf"))
+        .collect();
+    expected.sort();
+    let file = FlagsFile::open(world.root(), &world.lib.git, &world.lib.git).unwrap();
+    assert_eq!(file.auto_named(), expected);
+}
+
+/// A file that is not a JSON object has no flagged source, as the worker reads it.
+#[test]
+fn source_flags_name_no_flagged_source_for_a_file_that_is_missing_or_damaged() {
+    let world = world("flags-auto-named-none");
+    let file = FlagsFile::open(world.root(), &world.lib.git, &world.lib.git).unwrap();
+    assert!(file.auto_named().is_empty());
+    for body in ["not json", "[1, 2]", "", "null"] {
+        fs::write(world.flags_file(), body).unwrap();
+        assert!(file.auto_named().is_empty(), "{body:?}");
+    }
+}
+
 /// Every library of these tests is made by `library_in`, in the test's own scratch folder.
 #[test]
 fn the_library_of_a_world_lies_in_its_scratch_folder() {

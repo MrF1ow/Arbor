@@ -100,32 +100,41 @@ const NOT_INDEXED: [&str; 3] = [".git", ".arbor", "_arbor_cache"];
 /// [`worker_may_read`] for every file the worker's `reindex` reads: it takes each folder of the
 /// library but [`NOT_INDEXED`] for a class, a link to one included.
 pub(crate) fn worker_may_index(root: &Path) -> Result<(), ApiError> {
-    let names = |dir: &Path| -> Result<Vec<PathBuf>, ApiError> {
-        match fs::read_dir(dir) {
-            // The worker can list nothing there either, and passes over it.
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(Vec::new()),
-            listed => listed
-                .and_then(|entries| entries.map(|e| Ok(e?.file_name().into())).collect())
-                .map_err(|e| ApiError::io(format!("{}: {e}", dir.display()))),
-        }
-    };
-    for class in names(root)? {
+    for class in folder_names(root)? {
         let skipped = NOT_INDEXED.iter().any(|name| class.as_os_str() == *name);
         if skipped || !root.join(&class).is_dir() {
             continue;
         }
-        worker_may_read(root, &class)?;
-        for file in INDEXED_FILES {
-            worker_may_read(root, class.join(file))?;
-        }
-        let digests = class.join("digests");
-        worker_may_read(root, &digests)?;
-        if root.join(&digests).is_dir() {
-            for name in names(&root.join(&digests))? {
-                // As the worker matches `*.md`: the bare name `.md`, which has no extension, too.
-                if name.as_os_str().as_encoded_bytes().ends_with(b".md") {
-                    worker_may_read(root, digests.join(name))?;
-                }
+        worker_may_index_class(root, &class)?;
+    }
+    Ok(())
+}
+
+/// The names in `dir`. A folder the worker could list nothing in either has none.
+fn folder_names(dir: &Path) -> Result<Vec<PathBuf>, ApiError> {
+    match fs::read_dir(dir) {
+        // The worker can list nothing there either, and passes over it.
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(Vec::new()),
+        listed => listed
+            .and_then(|entries| entries.map(|e| Ok(e?.file_name().into())).collect())
+            .map_err(|e| ApiError::io(format!("{}: {e}", dir.display()))),
+    }
+}
+
+/// [`worker_may_read`] for the files of one class the worker's index reads: the class folder, the
+/// files of [`INDEXED_FILES`] and each digest.
+pub(crate) fn worker_may_index_class(root: &Path, class: &Path) -> Result<(), ApiError> {
+    worker_may_read(root, class)?;
+    for file in INDEXED_FILES {
+        worker_may_read(root, class.join(file))?;
+    }
+    let digests = class.join("digests");
+    worker_may_read(root, &digests)?;
+    if root.join(&digests).is_dir() {
+        for name in folder_names(&root.join(&digests))? {
+            // As the worker matches `*.md`: the bare name `.md`, which has no extension, too.
+            if name.as_os_str().as_encoded_bytes().ends_with(b".md") {
+                worker_may_read(root, digests.join(name))?;
             }
         }
     }

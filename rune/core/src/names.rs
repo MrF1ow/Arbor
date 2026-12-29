@@ -68,6 +68,44 @@ pub fn validate_digest_path(digest: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// A lecture's digest key as the worker takes it, `digests/<file>.md`, from either form a screen
+/// has: that, or the library-wide id `<class>/digests/<file>.md`. The file is one plain name.
+pub fn lecture_digest_key(course: &str, digest: &str) -> Result<String, ApiError> {
+    let invalid = || ApiError::invalid("Invalid digest path");
+    if digest.contains('\0') {
+        return Err(invalid());
+    }
+    let parts: Vec<&str> = digest.split('/').collect();
+    let key = match parts.as_slice() {
+        ["digests", file] => format!("digests/{file}"),
+        [owner, "digests", file] if *owner == course => format!("digests/{file}"),
+        _ => return Err(invalid()),
+    };
+    let file = parts[parts.len() - 1];
+    validate_path_component(file, "digest file")?;
+    if !file.ends_with(".md") {
+        return Err(invalid());
+    }
+    Ok(key)
+}
+
+/// A source's path relative to the library, inside the class: `<class>/.../<file>`, every part a
+/// plain name. Nothing else is a path the lecture commands act on.
+pub fn validate_lecture_source_path(course: &str, path: &str) -> Result<(), ApiError> {
+    let relative = Path::new(path);
+    if path.contains('\0')
+        || relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+        || !path.starts_with(&format!("{course}/"))
+        || path.len() <= course.len() + 1
+    {
+        return Err(ApiError::invalid("Invalid path"));
+    }
+    Ok(())
+}
+
 /// A folder listing's test for a class folder: any name that isn't empty or internal.
 pub fn is_course_dir_name(name: &str) -> bool {
     !name.is_empty() && !is_internal_folder_name(name)

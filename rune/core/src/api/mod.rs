@@ -43,6 +43,7 @@ use crate::Core;
 
 pub mod courses;
 pub mod digests;
+pub mod lectures;
 pub mod library;
 pub mod paths;
 pub mod providers;
@@ -50,6 +51,7 @@ pub mod search;
 pub mod settings;
 pub mod study;
 mod worker_files;
+pub(crate) mod worker_output;
 
 /// Where an api function runs and whether it answers while Arbor quits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +138,16 @@ pub(crate) const IMPORT_SOURCES: Function = Function::new("import_sources", "cou
 pub(crate) const CLASSIFY_IMPORT: Function = Function::new("classify_import", "courses").own();
 // Runs the worker, which commits.
 pub(crate) const SET_COURSE_META: Function = Function::new("set_course_meta", "courses").own();
+// The three that act on a lecture or its source. Replace and split ask who the user is (git), wait
+// for the library's lock and run the worker, which commits; keep progress waits for two locks. None
+// answers while Arbor quits: a quit ends the worker a Replace or a split runs.
+pub(crate) const REPLACE_LECTURE: Function = Function::new("replace_lecture", "courses").own();
+pub(crate) const SPLIT_SOURCE: Function = Function::new("split_source", "courses").own();
+pub(crate) const KEEP_PROGRESS: Function = Function::new("keep_progress", "courses").own();
+// The two that name a source or a lecture: each waits for the library's lock and runs the worker,
+// which moves files and commits. Neither answers while Arbor quits.
+pub(crate) const APPLY_AUTO_NAMES: Function = Function::new("apply_auto_names", "courses").own();
+pub(crate) const RENAME_LECTURE: Function = Function::new("rename_lecture", "courses").own();
 // study: each starts the worker or may start `git config`, so none is on the pool of four.
 pub(crate) const READ_FLASHCARD_PROGRESS: Function =
     Function::new("read_flashcard_progress", "study")
@@ -210,6 +222,11 @@ pub const FUNCTIONS: &[Function] = &[
     CLASSIFY_IMPORT,
     READ_COURSE_META,
     SET_COURSE_META,
+    REPLACE_LECTURE,
+    SPLIT_SOURCE,
+    KEEP_PROGRESS,
+    APPLY_AUTO_NAMES,
+    RENAME_LECTURE,
     READ_FLASHCARD_PROGRESS,
     WRITE_FLASHCARD_PROGRESS,
     READ_QUIZ_PROGRESS,
@@ -276,29 +293,33 @@ pub(crate) fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
 }
 
 /// Runs one worker command and gives its answer, with the kind of its error set from its text as
-/// I4 allows for the bridge: the viewer's refusal is `Invalid` (a role taken away between Core's
-/// check and the worker's), and text that starts "The library is busy" is `Busy`. Any other
-/// error keeps the kind the bridge gave it.
+/// I4 allows for the bridge: see [`worker_error`].
 pub(crate) fn worker_json(core: &Core, sub: &[String]) -> Result<Value, ApiError> {
     core.bridge()
         .run_json(sub, crate::python::rules::worker_deadline(sub))
-        .map_err(|error| {
-            if error.kind != crate::error::ErrorKind::Io {
-                return error;
-            }
-            let text = error
-                .message
-                .split_once("): ")
-                .filter(|(head, _)| head.starts_with("worker failed to start (exit "))
-                .map_or(error.message.as_str(), |(_, rest)| rest);
-            if text == crate::role::VIEWER_WRITE_DENIED {
-                ApiError::invalid(error.message)
-            } else if text.starts_with("The library is busy") {
-                ApiError::busy(error.message)
-            } else {
-                error
-            }
-        })
+        .map_err(worker_error)
+}
+
+/// `error` of the bridge with its kind set from its text, as I4 allows for the Python bridge's
+/// errors: the viewer's refusal is `Invalid` (a role taken away between Core's check and the
+/// worker's), and text that starts "The library is busy" is `Busy`. Any other error keeps the
+/// kind the bridge gave it.
+pub(crate) fn worker_error(error: ApiError) -> ApiError {
+    if error.kind != crate::error::ErrorKind::Io {
+        return error;
+    }
+    let text = error
+        .message
+        .split_once("): ")
+        .filter(|(head, _)| head.starts_with("worker failed to start (exit "))
+        .map_or(error.message.as_str(), |(_, rest)| rest);
+    if text == crate::role::VIEWER_WRITE_DENIED {
+        ApiError::invalid(error.message)
+    } else if text.starts_with("The library is busy") {
+        ApiError::busy(error.message)
+    } else {
+        error
+    }
 }
 
 /// How long a call may wait for the system's file manager to take a folder.

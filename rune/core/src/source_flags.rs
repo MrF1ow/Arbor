@@ -31,6 +31,7 @@ use crate::atomic_file;
 use crate::error::ApiError;
 use crate::git::Git;
 use crate::library_paths::{resolve_for_write, resolve_in_root, UserArea, UserNames};
+use crate::python_json::read_like_python;
 
 const LOCK_POLL: Duration = Duration::from_millis(20);
 const FLAGS_FILE: &str = "source-flags.json";
@@ -51,14 +52,24 @@ pub struct SourceFlags {
     pub replace_pending: bool,
 }
 
+/// Python's `bool(value)` of a JSON value, which is how the worker reads a flag: a hand-edited
+/// file with `1` or `"yes"` in it sets the flag for the worker, so it does for Core.
+fn is_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(set)) => *set,
+        Some(Value::Number(number)) => {
+            number.as_i64() != Some(0) && number.as_u64() != Some(0) && number.as_f64() != Some(0.0)
+        }
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+    }
+}
+
 impl SourceFlags {
     fn from_value(value: Option<&Value>) -> SourceFlags {
-        let flag = |name: &str| {
-            value
-                .and_then(|entry| entry.get(name))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        };
+        let flag = |name: &str| is_truthy(value.and_then(|entry| entry.get(name)));
         SourceFlags {
             auto_name: flag("auto_name"),
             rebuild: flag("rebuild"),
@@ -119,6 +130,13 @@ impl<'a> FlagsFile<'a> {
     /// The file's JSON object, read where it is. A missing file is `{}`; one that is not a JSON
     /// object, or can't be read, is `None`.
     fn read_object(&self) -> Result<Option<Map<String, Value>>, ApiError> {
+        self.read_object_with(|text| serde_json::from_str(text).ok())
+    }
+
+    fn read_object_with(
+        &self,
+        parse: impl Fn(&str) -> Option<Value>,
+    ) -> Result<Option<Map<String, Value>>, ApiError> {
         let path = match resolve_in_root(self.root, self.file()) {
             Ok(path) => path,
             Err(error) if error.kind == crate::ErrorKind::NotFound => return Ok(Some(Map::new())),
@@ -127,8 +145,8 @@ impl<'a> FlagsFile<'a> {
         let Ok(text) = fs::read_to_string(path) else {
             return Ok(None);
         };
-        Ok(match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Object(map)) => Some(map),
+        Ok(match parse(&text) {
+            Some(Value::Object(map)) => Some(map),
             _ => None,
         })
     }
@@ -138,6 +156,24 @@ impl<'a> FlagsFile<'a> {
     pub fn read(&self, source: &str) -> SourceFlags {
         let data = self.read_object().ok().flatten().unwrap_or_default();
         SourceFlags::from_value(data.get(source))
+    }
+
+    /// The sources whose `auto_name` flag is set, in the order the worker walks them: by path, as
+    /// Python sorts strings. A file that can't be read, or is not a JSON object, has none, as the
+    /// worker reads it: one that only Python reads ([`read_like_python`]) has the worker's.
+    pub fn auto_named(&self) -> Vec<String> {
+        let data = self
+            .read_object_with(read_like_python)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let mut sources: Vec<String> = data
+            .iter()
+            .filter(|(_, entry)| SourceFlags::from_value(Some(entry)).auto_name)
+            .map(|(path, _)| path.clone())
+            .collect();
+        sources.sort();
+        sources
     }
 
     /// Whether a writer can change the file: one that is not there can, one that is not a JSON

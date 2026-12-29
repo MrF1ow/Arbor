@@ -20,8 +20,10 @@ pub fn worker_deadline(sub_args: &[String]) -> Duration {
         "sync" if sub_args.iter().any(|arg| arg == "--show") => 30,
         "sync" => 120,
         "reindex" => 300,
-        // Renames files, commits, then reindexes the class.
-        "rename-lecture" => 120,
+        // Each renames or removes files, commits once and reindexes the class (the auto-names
+        // commit once per file, so they may take longer).
+        "rename-lecture" | "replace-lecture" | "split-source" => 120,
+        "apply-auto-names" => 300,
         // Fingerprints every picked file that clashes with a source, page by page, so the time
         // grows with the page count; twice `reindex`'s.
         "classify-import" => 600,

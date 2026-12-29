@@ -1,6 +1,7 @@
 //! The courses group: the class settings (icon, colour, exam date and the unit each lecture is
-//! filed under, in `.arbor/courses.json`, which the worker writes and Core reads), and the import
-//! of picked files into a class with the check that comes before it.
+//! filed under, in `.arbor/courses.json`, which the worker writes and Core reads), the import
+//! of picked files into a class with the check that comes before it, and the commands that act on
+//! a lecture or a source (Replace, New lecture, Keep progress: see [`crate::api::lectures`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -25,6 +26,11 @@ use crate::library_paths::resolve_in_root;
 use crate::role::assert_can_write;
 use crate::Core;
 
+pub use crate::api::lectures::{
+    apply_auto_names, keep_progress, rename_lecture, replace_lecture, split_source,
+    ApplyAutoNamesArgs, AutoNamesResult, KeepProgressArgs, RenameLectureArgs, RenameLectureResult,
+    ReplaceLectureArgs, ReplaceLectureResult, ReplaceRemoved, SourceMove, SplitSourceArgs,
+};
 pub use crate::import::ImportChoice;
 
 /// What is set for one class. What a file holds beyond these fields is in `extra`.

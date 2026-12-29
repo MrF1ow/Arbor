@@ -91,7 +91,7 @@ fn invalid(error: &ApiError) -> bool {
 // --- the function table ------------------------------------------------------------------------
 
 /// Each function, the thread it runs on and whether it answers while Arbor quits.
-const EXPECTED: [(&str, Thread, bool); 39] = [
+const EXPECTED: [(&str, Thread, bool); 44] = [
     ("open_folder", Thread::Own, false),
     ("init_knowledge_repo", Thread::Own, false),
     ("init_arbor_db", Thread::Pool, false),
@@ -131,6 +131,11 @@ const EXPECTED: [(&str, Thread, bool); 39] = [
     ("study_plan_status", Thread::Own, true),
     ("import_sources", Thread::Own, false),
     ("classify_import", Thread::Own, false),
+    ("replace_lecture", Thread::Own, false),
+    ("split_source", Thread::Own, false),
+    ("keep_progress", Thread::Own, false),
+    ("apply_auto_names", Thread::Own, false),
+    ("rename_lecture", Thread::Own, false),
 ];
 
 #[test]
@@ -879,7 +884,7 @@ const OPENS_THE_DATABASE: [&str; 4] = [
 
 /// The pairs (level, function) where the function looks into the place and so must refuse the
 /// link as "Invalid path". Every other pair must leave the outside alone and show none of it.
-const REFUSED: [(&str, &str); 58] = [
+const REFUSED: [(&str, &str); 93] = [
     ("class folder", "list_digests"),
     ("class folder", "read_markdown"),
     ("class folder", "read_study_json"),
@@ -938,6 +943,41 @@ const REFUSED: [(&str, &str); 58] = [
     ("course manifest", "classify_import"),
     ("settings folder", "classify_import"),
     ("settings file", "classify_import"),
+    ("class folder", "replace_lecture"),
+    ("digests folder", "replace_lecture"),
+    ("study folder", "replace_lecture"),
+    ("digest file", "replace_lecture"),
+    ("study file", "replace_lecture"),
+    ("settings folder", "replace_lecture"),
+    ("settings file", "replace_lecture"),
+    ("course manifest", "replace_lecture"),
+    ("database file", "replace_lecture"),
+    ("database write-ahead log", "replace_lecture"),
+    ("database shared memory", "replace_lecture"),
+    ("database journal", "replace_lecture"),
+    ("class folder", "split_source"),
+    ("digests folder", "split_source"),
+    ("digest file", "split_source"),
+    ("study file", "split_source"),
+    ("settings folder", "split_source"),
+    ("settings file", "split_source"),
+    ("course manifest", "split_source"),
+    ("database file", "split_source"),
+    ("database write-ahead log", "split_source"),
+    ("database shared memory", "split_source"),
+    ("database journal", "split_source"),
+    ("settings folder", "keep_progress"),
+    ("class folder", "rename_lecture"),
+    ("digests folder", "rename_lecture"),
+    ("digest file", "rename_lecture"),
+    ("study file", "rename_lecture"),
+    ("settings folder", "rename_lecture"),
+    ("settings file", "rename_lecture"),
+    ("course manifest", "rename_lecture"),
+    ("database file", "rename_lecture"),
+    ("database write-ahead log", "rename_lecture"),
+    ("database shared memory", "rename_lecture"),
+    ("database journal", "rename_lecture"),
 ];
 
 #[test]
@@ -1012,6 +1052,11 @@ fn a_write_through_a_link_that_leaves_the_library_makes_nothing_outside_and_a_li
             "append_card",
             "study_plan_toggle",
             "set_course_meta",
+            "replace_lecture",
+            "split_source",
+            "keep_progress",
+            "apply_auto_names",
+            "rename_lecture",
         ] {
             let run = start();
             let root = library(&run, "lib");

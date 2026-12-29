@@ -57,7 +57,8 @@ use crate::guard;
 use crate::log::LogWriter;
 use crate::process::path::ToolPath;
 use crate::process::{
-    run, size_text, CancelToken, Command, End, Fleet, RunOptions, SpawnError, Started, OUTPUT_LIMIT,
+    run, size_text, CancelToken, Command, End, Finished, Fleet, RunOptions, SpawnError, Started,
+    DRAIN_GRACE, OUTPUT_LIMIT,
 };
 use crate::redact::{redact, redact_keys};
 use crate::secrets::SecretStore;
@@ -142,6 +143,20 @@ pub struct StreamEnd {
     pub last_line: String,
     /// The end of what it wrote to standard error.
     pub stderr: String,
+}
+
+/// How long a call waits for a pipe a grandchild kept open after the worker ended, before it
+/// gives what it has read and leaves the grandchild alone.
+pub const CAPTURE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// What a worker printed and how it ended: the three results a command that can do part of its
+/// work and then fail needs together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerOutput {
+    pub stdout: String,
+    pub stderr: String,
+    /// The worker's own exit code; `None` when a signal ended it.
+    pub code: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -788,8 +803,7 @@ impl PythonBridge {
         }
     }
 
-    /// One worker process, run to its end. It waits for one of three slots first, and that wait
-    /// is not part of `deadline`.
+    /// One worker process, run to its end, and its answer. See [`PythonBridge::one_shot_ended`].
     fn one_shot(
         &self,
         args: &[String],
@@ -797,6 +811,29 @@ impl PythonBridge {
         stdin: Option<&[u8]>,
         deadline: Duration,
     ) -> Result<Value, ApiError> {
+        let (code, finished) = self.one_shot_ended(args, env, stdin, deadline, DRAIN_GRACE)?;
+        parse_worker_json_output(
+            &String::from_utf8_lossy(&finished.stdout),
+            &String::from_utf8_lossy(&finished.stderr),
+            code,
+        )
+        .map_err(ApiError::io)
+    }
+
+    /// One worker process, run to its end: its exit code (`None` when a signal ended it) and what
+    /// it printed. It waits for one of three slots first, and that wait is not part of `deadline`.
+    ///
+    /// Errors: `Io` when the deadline passed or the output went past the limit (the group is
+    /// killed, and what was printed is not given), `Busy` "worker pool shut down" when a quit
+    /// ended it, and what starting the worker fails with.
+    fn one_shot_ended(
+        &self,
+        args: &[String],
+        env: &WorkerEnv,
+        stdin: Option<&[u8]>,
+        deadline: Duration,
+        drain_grace: Duration,
+    ) -> Result<(Option<i32>, Finished), ApiError> {
         let _slot = self.inner.slots.acquire();
         self.check_open()?;
         let cfg = &self.inner.cfg;
@@ -808,6 +845,7 @@ impl PythonBridge {
         let mut options = RunOptions::new()
             .deadline(deadline)
             .output_limit(self.inner.cfg.output_limit)
+            .drain_grace(drain_grace)
             .cancel(&self.inner.quit.hard);
         if !spared {
             options = options.cancel(&self.inner.quit.soft);
@@ -828,13 +866,48 @@ impl PythonBridge {
                 sub_command(args)
             ))),
             End::Cancelled => Err(ApiError::busy("worker pool shut down")),
-            End::Exited(status) => parse_worker_json_output(
-                &String::from_utf8_lossy(&finished.stdout),
-                &String::from_utf8_lossy(&finished.stderr),
-                status.code(),
-            )
-            .map_err(ApiError::io),
+            End::Exited(status) => Ok((status.code(), finished)),
         }
+    }
+
+    /// Runs one worker command to its end and gives all three of its results: what it printed on
+    /// each stream and how it ended, whatever the code. [`PythonBridge::run_json`] keeps only the
+    /// last JSON line, which loses the failure lines of a command that did part of its work and
+    /// then failed. The call has the bridge's own rules: a slot of the three, the deadline (the
+    /// group is killed), the output limit, the fleet, `--now`, and every key the call carries
+    /// hidden in both streams and in an error.
+    ///
+    /// A grandchild that kept a pipe open past the worker's end is waited for
+    /// [`CAPTURE_DRAIN_GRACE`], then left; what was read by then is given.
+    ///
+    /// Errors: as `run_json`'s for a worker that can't be started, a deadline and the output
+    /// limit; none for a worker that exits with a code.
+    pub fn run_captured(
+        &self,
+        sub_args: &[String],
+        deadline: Duration,
+    ) -> Result<WorkerOutput, ApiError> {
+        let (env, _) = self.env_for(sub_args);
+        self.captured_with_env(sub_args, &env, deadline)
+            .map_err(|e| hide_keys(e, &env))
+    }
+
+    fn captured_with_env(
+        &self,
+        sub_args: &[String],
+        env: &WorkerEnv,
+        deadline: Duration,
+    ) -> Result<WorkerOutput, ApiError> {
+        self.check_open()?;
+        let args = with_now(sub_args, self.now());
+        self.ready(&CancelToken::new(), sub_command(&args))?;
+        let (code, finished) =
+            self.one_shot_ended(&args, env, None, deadline, CAPTURE_DRAIN_GRACE)?;
+        Ok(WorkerOutput {
+            stdout: hide_in_text(&String::from_utf8_lossy(&finished.stdout), env),
+            stderr: hide_in_text(&String::from_utf8_lossy(&finished.stderr), env),
+            code,
+        })
     }
 
     fn stream_with_env(

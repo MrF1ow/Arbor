@@ -53,8 +53,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use self::picked::{CopyError, FileId, Picked, ReadHooks, Stamp};
-pub(crate) use self::plan::digest_files_a_check_reads;
 use self::plan::{dest_file_name, plan_import, unique_dest, ImportScan, PickedHashes};
+pub(crate) use self::plan::{digest_files_a_check_reads, is_plain_name};
 use crate::error::ApiError;
 use crate::git::Git;
 use crate::library_paths::{resolve_for_write, resolve_in_root, UserNames};

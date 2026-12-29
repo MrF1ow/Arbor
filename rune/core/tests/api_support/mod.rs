@@ -302,6 +302,63 @@ pub fn with_course() -> Vec<WithCourse> {
                 ))
             },
         },
+        WithCourse {
+            name: "replace_lecture",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(replace_lecture(
+                    core,
+                    ReplaceLectureArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        digest: "digests/2026-01-01.md".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "split_source",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(split_source(
+                    core,
+                    SplitSourceArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        path: "Bio/a.pdf".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "keep_progress",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(keep_progress(
+                    core,
+                    KeepProgressArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        path: "Bio/a.pdf".into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "rename_lecture",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(rename_lecture(
+                    core,
+                    RenameLectureArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        digest: "digests/2026-01-01.md".into(),
+                        title: "New".into(),
+                    },
+                ))
+            },
+        },
     ]
 }
 
@@ -378,6 +435,63 @@ pub fn with_name() -> Vec<WithCourse> {
                         course: "Bio".into(),
                         paths: Vec::new(),
                         subfolder: Some(name.into()),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "replace_lecture (digest)",
+            valid: "digests/2026-01-01.md",
+            call: |core, root, name| {
+                done(replace_lecture(
+                    core,
+                    ReplaceLectureArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        digest: name.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "split_source (path)",
+            valid: "Bio/a.pdf",
+            call: |core, root, name| {
+                done(split_source(
+                    core,
+                    SplitSourceArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        path: name.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "keep_progress (path)",
+            valid: "Bio/a.pdf",
+            call: |core, root, name| {
+                done(keep_progress(
+                    core,
+                    KeepProgressArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        path: name.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "rename_lecture (digest)",
+            valid: "digests/2026-01-01.md",
+            call: |core, root, name| {
+                done(rename_lecture(
+                    core,
+                    RenameLectureArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        digest: name.into(),
+                        title: "New".into(),
                     },
                 ))
             },
@@ -689,6 +803,68 @@ pub fn on_library() -> Vec<OnLibrary> {
                 ))
             },
         },
+        OnLibrary {
+            name: "replace_lecture",
+            call: |core, root| {
+                shown(replace_lecture(
+                    core,
+                    ReplaceLectureArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        digest: "digests/2026-01-01.md".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "split_source",
+            call: |core, root| {
+                shown(split_source(
+                    core,
+                    SplitSourceArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        path: "Bio/a.pdf".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "keep_progress",
+            call: |core, root| {
+                shown(keep_progress(
+                    core,
+                    KeepProgressArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        path: "Bio/a.pdf".into(),
+                    },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "apply_auto_names",
+            call: |core, root| {
+                shown(apply_auto_names(
+                    core,
+                    ApplyAutoNamesArgs { root: root.into() },
+                ))
+            },
+        },
+        OnLibrary {
+            name: "rename_lecture",
+            call: |core, root| {
+                shown(rename_lecture(
+                    core,
+                    RenameLectureArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        digest: "digests/2026-01-01.md".into(),
+                        title: "New".into(),
+                    },
+                ))
+            },
+        },
     ]
 }
 
@@ -981,6 +1157,43 @@ pub fn every_function() -> Vec<Every> {
                 course: "Bio".into(),
                 paths: Vec::new(),
                 subfolder: None
+            }
+        )),
+        row!("replace_lecture", |c, r| replace_lecture(
+            c,
+            ReplaceLectureArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                digest: "digests/2026-01-01.md".into()
+            }
+        )),
+        row!("split_source", |c, r| split_source(
+            c,
+            SplitSourceArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                path: "Bio/a.pdf".into()
+            }
+        )),
+        row!("keep_progress", |c, r| keep_progress(
+            c,
+            KeepProgressArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                path: "Bio/a.pdf".into()
+            }
+        )),
+        row!("apply_auto_names", |c, r| apply_auto_names(
+            c,
+            ApplyAutoNamesArgs { root: r.into() }
+        )),
+        row!("rename_lecture", |c, r| rename_lecture(
+            c,
+            RenameLectureArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                digest: "digests/2026-01-01.md".into(),
+                title: "New".into()
             }
         )),
     ]

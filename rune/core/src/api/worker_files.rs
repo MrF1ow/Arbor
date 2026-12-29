@@ -17,6 +17,9 @@
 //!   (progress, history, the locks and `applied-<class>.json`, the machine id, the older files'
 //!   `.bak`).
 //! * `course-meta set`: `.arbor/courses.json`, through `.arbor/.courses.json.tmp`.
+//! * `replace-lecture`: see [`replace_lecture`]; `split-source`: see [`split_source`]. Both first
+//!   finish a move a killed worker left in the journal (`source-moves.json`, beside the flags),
+//!   which names files of the class: [`journal`].
 //!
 //! Every one but `status` commits, under `.git/arbor-locks/git.lock`, and reads the user's role
 //! from `.arbor/library.json` for it. After the commit, all but
@@ -33,12 +36,20 @@
 
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use crate::api::paths::worker_may_read;
+use serde_json::Value;
+
+use crate::api::paths::{worker_may_index_class, worker_may_read};
 use crate::casefold::casefold;
 use crate::error::ApiError;
-use crate::library_paths::{resolve_for_write, UserArea};
+use crate::import::is_plain_name;
+use crate::lecture_sources::{
+    abspath, auto_name_sources, class_of_source, is_inside_library, source_of_lecture,
+    LectureSource,
+};
+use crate::library_paths::{resolve_entry, resolve_for_write, UserArea};
+use crate::python_json::read_like_python;
 
 /// Fails as "Invalid path" when `relative`, which the worker writes, leads out of the library. A
 /// name longer than the system takes can't be a link: the worker fails on it with its own words.
@@ -85,12 +96,18 @@ fn is_canonical_uuid(id: &str) -> bool {
 
 /// The machine id the worker would use, when `machine.json` has one that is a canonical UUID. The
 /// worker makes a new id where it has none.
-fn machine_id(root: &Path, area: &UserArea) -> Option<String> {
-    let path = root.join(area.relative("local").join("machine.json"));
-    let text = fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let id = value.get("machine_id")?.as_str()?;
-    is_canonical_uuid(id).then(|| id.to_string())
+///
+/// Errors: `Invalid` "Invalid path" for a link that leads out of the library, which is not opened.
+fn machine_id(root: &Path, area: &UserArea) -> Result<Option<String>, ApiError> {
+    let file = area.relative("local").join("machine.json");
+    worker_may_read(root, &file)?;
+    let text = fs::read_to_string(root.join(file)).unwrap_or_default();
+    let value = read_like_python(&text).unwrap_or_default();
+    Ok(value
+        .get("machine_id")
+        .and_then(Value::as_str)
+        .filter(|id| is_canonical_uuid(id))
+        .map(str::to_string))
 }
 
 /// Whether the worker takes `<root>/.git` for a folder, as Python's `Path.is_dir()` does: a link
@@ -232,7 +249,7 @@ pub(crate) fn plan_toggle(root: &Path, area: &UserArea, course: &str) -> Result<
     reads_plan(root, area, course)?;
     writes_machine_and_locks(root, area, &[format!("progress-{course}.lock")])?;
     let state = area.relative(Path::new(course).join("plan_state"));
-    let file = match machine_id(root, area) {
+    let file = match machine_id(root, area)? {
         Some(id) => format!("{id}.jsonl"),
         None => "machine.jsonl".to_string(),
     };
@@ -329,7 +346,7 @@ pub(crate) fn study_today(root: &Path, area: &UserArea) -> Result<(), ApiError> 
         for user in &users {
             read_all_ending(root, &user.join(&name).join("history"), ".jsonl")?;
         }
-        if let Some(id) = machine_id(root, me) {
+        if let Some(id) = machine_id(root, me)? {
             may_write(
                 root,
                 me.relative(class.join("history").join(format!("{id}.jsonl"))),
@@ -337,4 +354,357 @@ pub(crate) fn study_today(root: &Path, area: &UserArea) -> Result<(), ApiError> 
         }
     }
     Ok(())
+}
+
+// --- the lecture commands ----------------------------------------------------------------------
+
+/// Where the flags of this user's sources, the journal of the moves in flight and their lock are,
+/// relative to the library: `.arbor/users/<me>/local/`.
+const FLAGS_FILES: [&str; 3] = [
+    "source-flags.json",
+    "source-moves.json",
+    "source-flags.lock",
+];
+
+/// The flags and the journal: read, and written under their lock. A link at any of them or at
+/// a folder on the way leads the worker's write out of the library.
+fn flags_and_journal_files(root: &Path, area: &UserArea) -> Result<(), ApiError> {
+    let local = area.relative("local");
+    for name in FLAGS_FILES {
+        worker_may_read(root, local.join(name))?;
+        may_write(root, local.join(name))?;
+    }
+    if git_is_a_folder(root) {
+        may_write(root, ".git/info/exclude")?;
+    }
+    Ok(())
+}
+
+/// The file a path of a journal record is, relative to the library, when the worker takes it for a
+/// file of the class `course` (`_check_record_paths`: under the class folder, not the folder
+/// itself, as `abspath` reads it), in any way it can be written ([`below_root`]). `None` for a path the worker refuses before it touches anything.
+///
+/// Errors: `Invalid` "Invalid path" for a path with a `..` part that leads out of the library
+/// through a link ([`below_root`]).
+fn named_in_class(root: &Path, course: &str, named: &str) -> Result<Option<PathBuf>, ApiError> {
+    named_under(root, Path::new(course), named)
+}
+
+/// The path from `root` of the file the worker opens as `root / named`: a full path into the library
+/// is taken from its root, empty and `.` parts are left out, and each `..` part is taken as the
+/// system takes it: up from the folder before it, which may be a link to another one. The path may
+/// climb above the library and come back. A folder that is not there is left as written: nothing
+/// can be opened through it.
+///
+/// Errors: `Invalid` "Invalid path" when that leads out of the library.
+fn below_root(root: &Path, named: &str) -> Result<PathBuf, ApiError> {
+    let invalid = || ApiError::invalid("Invalid path");
+    let real_root = root.canonicalize().map_err(|_| invalid())?;
+    let mut out = PathBuf::new();
+    for part in root.join(named).components() {
+        match part {
+            Component::ParentDir => {
+                if let Ok(real) = out.canonicalize() {
+                    out = real;
+                }
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.strip_prefix(root)
+        .or_else(|_| out.strip_prefix(&real_root))
+        .map(Path::to_path_buf)
+        .map_err(|_| invalid())
+}
+
+/// [`named_in_class`] for any folder `base` of the library: the library itself (an empty `base`)
+/// for a path the manifest names.
+fn named_under(root: &Path, base: &Path, named: &str) -> Result<Option<PathBuf>, ApiError> {
+    if named.contains('\0') {
+        return Ok(None);
+    }
+    let base = abspath(&root.join(base));
+    let target = abspath(&root.join(named));
+    if target == base || !target.starts_with(&base) {
+        return Ok(None);
+    }
+    below_root(root, named).map(Some)
+}
+
+/// The records of the journal. One that can't be read, or is not what the worker reads, has none:
+/// the worker reads it as empty too.
+///
+/// Errors: `Invalid` "Invalid path" for a link that leads out of the library, which is not opened.
+fn journal_records(root: &Path, area: &UserArea) -> Result<Vec<Value>, ApiError> {
+    let file = area.relative("local").join("source-moves.json");
+    worker_may_read(root, &file)?;
+    let text = fs::read_to_string(root.join(file)).unwrap_or_default();
+    let mut doc = read_like_python(&text).unwrap_or_default();
+    Ok(match doc.get_mut("moves").map(Value::take) {
+        Some(Value::Array(moves)) => moves,
+        _ => Vec::new(),
+    })
+}
+
+/// The class a record of the journal says it is of.
+fn course_of(record: &Value) -> Option<&str> {
+    record.get("course").and_then(Value::as_str)
+}
+
+/// The classes the journal has a record of that the worker takes for a class: one plain folder of
+/// the library. A record of any other class is refused by the worker before it touches a file.
+fn journal_courses(root: &Path, area: &UserArea) -> Result<Vec<String>, ApiError> {
+    let mut courses: Vec<String> = journal_records(root, area)?
+        .iter()
+        .filter_map(course_of)
+        .filter(|course| crate::lecture_sources::is_plain_relative(course) && !course.contains('/'))
+        .map(str::to_string)
+        .collect();
+    courses.sort();
+    courses.dedup();
+    Ok(courses)
+}
+
+/// What finishing the moves a killed worker left in this class touches. The journal is a file
+/// anyone can edit: each record names a source's old and new path, the paths it commits and a
+/// digest, and a recovery moves, rewrites and commits them. The worker refuses the names that are
+/// not in the class; each of the others is checked here: a source as the entry that is moved, and the
+/// digest, which is read and written in place, as what a link at it leads to. A recovery also rewrites the
+/// class manifest and the titles in `.arbor/courses.json`.
+fn journal(root: &Path, area: &UserArea, course: &str) -> Result<(), ApiError> {
+    let mut records = journal_records(root, area)?;
+    records.retain(|record| course_of(record) == Some(course));
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut names: Vec<String> = Vec::new();
+    for record in &records {
+        for key in ["old", "new"] {
+            names.extend(record.get(key).and_then(Value::as_str).map(str::to_string));
+        }
+        if let Some(Value::Array(paths)) = record.get("paths") {
+            names.extend(paths.iter().filter_map(Value::as_str).map(str::to_string));
+        }
+        if let Some(digest) = record.get("digest").and_then(Value::as_str) {
+            if let Some(file) = named_in_class(root, course, &format!("{course}/{digest}"))? {
+                worker_may_read(root, &file)?;
+                may_write(root, &file)?;
+            }
+        }
+    }
+    for named in names {
+        if let Some(file) = named_in_class(root, course, &named)? {
+            may_move(root, &file)?;
+        }
+    }
+    let manifest = Path::new(course).join("arbor-course.json");
+    worker_may_read(root, &manifest)?;
+    may_write(root, &manifest)?;
+    course_meta(root)
+}
+
+/// Fails as "Invalid path" when the folders of `relative` lead out of the library. A link at the
+/// end is the entry that is moved or replaced, and what it leads to is not touched.
+fn may_move(root: &Path, relative: impl AsRef<Path>) -> Result<(), ApiError> {
+    let relative = relative.as_ref();
+    let looked_up = fs::symlink_metadata(root.join(relative));
+    if looked_up.is_err_and(|error| error.kind() == ErrorKind::InvalidFilename) {
+        return Ok(());
+    }
+    resolve_entry(root, relative).map(drop)
+}
+
+/// What the worker's reindex of one class reads, and the database it writes.
+fn reindexes(root: &Path, course: &str) -> Result<(), ApiError> {
+    crate::db::stays_inside(root)?;
+    worker_may_index_class(root, Path::new(course))
+}
+
+/// The study files a Replace plans from and writes: the deck, the quiz, the concept map, the
+/// manifest of what was generated and the origins of the cards.
+const REPLACED_STUDY_FILES: [&str; 5] = [
+    "flashcards.json",
+    "quiz.json",
+    "concepts.json",
+    "manifest.json",
+    "origins.json",
+];
+
+/// What `replace-lecture` reads and writes for the lecture `key` (`digests/<file>.md`) of a class.
+///
+/// It never opens the digest or the source: it looks at whether they are files, and the lecture's
+/// source is only a key of the flags. It reads the class manifest, the user's progress and every
+/// user's history, and the study files; writes the study files, the user's progress, this
+/// machine's history, the titles in `.arbor/courses.json` and the flags, under the locks of the
+/// class's progress, the library's git and the class's study files; commits, which may sync; and
+/// reindexes the class (which makes and writes the database). Before all of it, it finishes the
+/// moves in the journal ([`journal`]).
+pub(crate) fn replace_lecture(root: &Path, area: &UserArea, course: &str) -> Result<(), ApiError> {
+    let class = Path::new(course);
+    journal(root, area, course)?;
+    commit_files(root, area, course)?;
+    may_write(root, area.relative(class.join("progress.json")))?;
+    may_write(root, class.join("study").join("progress.json"))?;
+    may_write(root, class.join("study").join("progress.json.bak"))?;
+    for user in names_ending(root, Path::new(".arbor/users"), "") {
+        read_all_ending(root, &user.join(course).join("history"), ".jsonl")?;
+    }
+    let history = area.relative(class.join("history"));
+    let file = match machine_id(root, area)? {
+        Some(id) => format!("{id}.jsonl"),
+        None => "machine.jsonl".to_string(),
+    };
+    may_write(root, history.join(file))?;
+    let study = class.join("study");
+    worker_may_read(root, &study)?;
+    for name in REPLACED_STUDY_FILES {
+        worker_may_read(root, study.join(name))?;
+        may_write(root, study.join(name))?;
+    }
+    writes_machine_and_locks(
+        root,
+        area,
+        &[
+            format!("progress-{course}.lock"),
+            format!("study-{course}.lock"),
+        ],
+    )?;
+    flags_and_journal_files(root, area)?;
+    course_meta(root)?;
+    commits_and_syncs(root, area)?;
+    reindexes(root, course)
+}
+
+/// What `split-source` reads and writes for the source `path` (`<class>/.../<file>`, which the
+/// worker refuses unless it is written plainly: nothing is touched then).
+///
+/// It lists the folder of the source for names, reads the manifest of the class and of each folder
+/// above the source (to tell whether a name is a source's), moves the source to a new name beside
+/// it, writes the flags and the journal under their lock, commits, which may sync, and reindexes
+/// the class. Before all of it, it finishes the moves in the journal ([`journal`]).
+pub(crate) fn split_source(
+    root: &Path,
+    area: &UserArea,
+    course: &str,
+    path: &str,
+) -> Result<(), ApiError> {
+    let plain = !path.starts_with('/') && path.split('/').all(is_plain_name);
+    if !plain || !path.starts_with(&format!("{course}/")) {
+        return Ok(());
+    }
+    journal(root, area, course)?;
+    let source = Path::new(path);
+    let folder = source.parent().unwrap_or(Path::new(course));
+    worker_may_read(root, folder)?;
+    for above in folder
+        .ancestors()
+        .take_while(|above| *above != Path::new(""))
+    {
+        worker_may_read(root, above.join("arbor-course.json"))?;
+    }
+    may_move(root, source)?;
+    flags_and_journal_files(root, area)?;
+    commits_and_syncs(root, area)?;
+    reindexes(root, course)
+}
+
+/// What the worker reads of a library to see whether a job runs: the marker of the app's own jobs.
+fn reads_jobs_marker(root: &Path) -> Result<(), ApiError> {
+    if git_is_a_folder(root) {
+        worker_may_read(root, ".git/arbor-locks/jobs-running")?;
+    }
+    Ok(())
+}
+
+/// What `apply-auto-names` reads and writes for a library whose flags name `flagged`: every source
+/// with its `auto_name` flag set.
+///
+/// It asks who the user is and takes the library's lock, checks for a running job, finishes the
+/// moves the journal holds for every class ([`journal`] for each), reads the flags and the manifest
+/// of the class of each flagged source and, for each source it takes as far as a name
+/// ([`auto_name_sources`]): reads the digest of the lecture and the source (to see
+/// whether a job would hold it back), lists its folder for names, moves it, rewrites the manifest and
+/// the flags, commits (which may sync) and reindexes the class. A flag it only clears (the source's
+/// file is gone) is a write to the flags and nothing more.
+pub(crate) fn apply_auto_names(
+    root: &Path,
+    area: &UserArea,
+    flagged: &[String],
+) -> Result<(), ApiError> {
+    commits(root)?;
+    reads_jobs_marker(root)?;
+    let courses = journal_courses(root, area)?;
+    for course in &courses {
+        journal(root, area, course)?;
+    }
+    if flagged.is_empty() && courses.is_empty() {
+        return worker_may_read(root, area.relative("local").join("source-flags.json"));
+    }
+    flags_and_journal_files(root, area)?;
+    // Before Core reads one itself, and also for a source that comes to no name.
+    for course in flagged.iter().filter_map(|path| class_of_source(path)) {
+        worker_may_read(root, Path::new(course).join("arbor-course.json"))?;
+    }
+    let sources = auto_name_sources(root, flagged);
+    if sources.is_empty() && courses.is_empty() {
+        return Ok(());
+    }
+    commits_and_syncs(root, area)?;
+    let mut indexed: Vec<&str> = courses.iter().map(String::as_str).collect();
+    for source in &sources {
+        let class = Path::new(&source.course);
+        may_write(root, class.join("arbor-course.json"))?;
+        worker_may_read(root, class.join(&source.digest))?;
+        worker_may_read(root, &source.path)?;
+        if let Some(folder) = Path::new(&source.path).parent() {
+            worker_may_read(root, folder)?;
+        }
+        may_move(root, &source.path)?;
+        indexed.push(&source.course);
+    }
+    indexed.sort_unstable();
+    indexed.dedup();
+    for course in indexed {
+        reindexes(root, course)?;
+    }
+    Ok(())
+}
+
+/// What `rename-lecture` reads and writes for the lecture `key` (`digests/<file>.md`) of a class.
+///
+/// It first finishes the moves of the class in the journal ([`journal`]), then reads the class
+/// manifest, the digest (which it rewrites with its new heading) and `.arbor/courses.json` (which
+/// takes the title), lists the folder of the lecture's source for names, moves the source,
+/// rewrites the manifest and the flags, commits, which may sync, and reindexes the class.
+pub(crate) fn rename_lecture(
+    root: &Path,
+    area: &UserArea,
+    course: &str,
+    key: &str,
+) -> Result<(), ApiError> {
+    let class = Path::new(course);
+    journal(root, area, course)?;
+    reads_jobs_marker(root)?;
+    let manifest = class.join("arbor-course.json");
+    worker_may_read(root, &manifest)?;
+    may_write(root, &manifest)?;
+    worker_may_read(root, class.join(key))?;
+    may_write(root, class.join(key))?;
+    worker_may_read(root, ".arbor/courses.json")?;
+    if let LectureSource::Path { path, .. } = source_of_lecture(root, course, key) {
+        if is_inside_library(root, &path) {
+            if let Some(file) = named_under(root, Path::new(""), &path)? {
+                if let Some(folder) = file.parent() {
+                    worker_may_read(root, folder)?;
+                }
+                may_move(root, &file)?;
+            }
+        }
+    }
+    flags_and_journal_files(root, area)?;
+    course_meta(root)?;
+    commits_and_syncs(root, area)?;
+    reindexes(root, course)
 }

@@ -146,7 +146,7 @@ fn as_the_worker_splits(key: &str) -> (String, &str) {
 }
 
 /// Whether a manifest key's last part can be the name of a stored file.
-fn is_plain_name(name: &str) -> bool {
+pub(crate) fn is_plain_name(name: &str) -> bool {
     // One ordinary file name: not empty, not the folder itself or its parent, no separator.
     let mut parts = Path::new(name).components();
     let one_name = matches!(

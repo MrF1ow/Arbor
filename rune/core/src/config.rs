@@ -76,8 +76,8 @@ pub struct Timings {
     /// How long a stopped dictation waits for the recogniser's final text before it sends what it
     /// has heard so far.
     pub dictation_final_wait: Duration,
-    /// How long an import waits for the library's repo lock (a sync holds it for as long as a
-    /// fetch takes) before it fails as busy.
+    /// How long an import and each of the lecture commands wait for the library's repo lock (a sync
+    /// holds it for as long as a fetch takes) before they give up.
     pub import_repo_lock: Duration,
     /// How long a write to the source flags waits for the flags lock before it fails.
     pub flags_lock: Duration,

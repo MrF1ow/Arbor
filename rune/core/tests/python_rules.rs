@@ -98,6 +98,9 @@ fn worker_deadline_mapping() {
     assert_eq!(secs(&["sync", "--root", "/k"]), 120);
     assert_eq!(secs(&["reindex"]), 300);
     assert_eq!(secs(&["rename-lecture"]), 120);
+    assert_eq!(secs(&["replace-lecture"]), 120);
+    assert_eq!(secs(&["split-source"]), 120);
+    assert_eq!(secs(&["apply-auto-names"]), 300);
     assert_eq!(secs(&["skill-install"]), 300);
     assert_eq!(secs(&["skill-run"]), 300);
     assert_eq!(secs(&["library-show"]), 30);
