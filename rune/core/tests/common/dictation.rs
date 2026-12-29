@@ -314,18 +314,32 @@ impl Platform for Standin {
     }
 
     fn speech_permission(&self, _: &Cleared, _: &OnMain, answer: Answerer) {
-        self.state.record(Call::SpeechAsked);
         match *self.state.speech.lock().unwrap() {
-            Answer::Now(permission) => answer(permission),
-            Answer::Held => self.state.held_speech.lock().unwrap().push_back(answer),
+            Answer::Now(permission) => {
+                self.state.record(Call::SpeechAsked);
+                answer(permission)
+            }
+            // Under one lock, so a test that has seen the call finds the question held.
+            Answer::Held => {
+                let mut held = self.state.held_speech.lock().unwrap();
+                self.state.record(Call::SpeechAsked);
+                held.push_back(answer);
+            }
         }
     }
 
     fn microphone_permission(&self, _: &Cleared, _: &OnMain, answer: Answerer) {
-        self.state.record(Call::MicrophoneAsked);
         match *self.state.microphone.lock().unwrap() {
-            Answer::Now(permission) => answer(permission),
-            Answer::Held => self.state.held_microphone.lock().unwrap().push_back(answer),
+            Answer::Now(permission) => {
+                self.state.record(Call::MicrophoneAsked);
+                answer(permission)
+            }
+            // Under one lock, so a test that has seen the call finds the question held.
+            Answer::Held => {
+                let mut held = self.state.held_microphone.lock().unwrap();
+                self.state.record(Call::MicrophoneAsked);
+                held.push_back(answer);
+            }
         }
     }
 

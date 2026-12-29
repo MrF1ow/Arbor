@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use arbor_core::python::{Links, PythonBridge};
 use arbor_core::{ErrorKind, Level, LogWriter, MemorySecretStore, SecretStore, Settings};
-use common::standin::{pid_in, sh, wait_until_dead, Fifo};
+use common::standin::{pid_in, sh, wait_until_dead, with_sh_worker, Fifo};
 use common::{fixed_clock, Scratch};
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -21,9 +21,7 @@ fn args(parts: &[&str]) -> Vec<String> {
 
 fn worker(scratch: &Scratch, body: &str) -> PythonBridge {
     let script = sh(&scratch.root, "worker", body);
-    PythonBridge::for_test(&scratch.root)
-        .with_worker_command(script, Vec::new())
-        .without_serve()
+    with_sh_worker(PythonBridge::for_test(&scratch.root), &script).without_serve()
 }
 
 fn lines_of(bridge: &PythonBridge, sub: &[&str]) -> (Vec<String>, arbor_core::python::StreamEnd) {

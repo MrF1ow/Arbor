@@ -30,7 +30,7 @@ use notify::event::{DataChange, ModifyKind};
 use notify::{Event, EventKind};
 use serde_json::{json, Map};
 
-use crate::common::standin::sh;
+use crate::common::standin::{sh, with_sh_worker};
 use crate::common::{library_in, test_config, Scratch};
 
 /// For a wait that must end: long enough for a slow machine, short enough to fail a hang.
@@ -480,8 +480,7 @@ impl Setup {
         let body = format!("here='{}'\n{}", self.scratch.root.display(), self.worker);
         let program = sh(&self.scratch.root, "worker", &body);
         let mut config = test_config(&self.scratch, events.clone());
-        let bridge = PythonBridge::for_test(&self.scratch.decoy_home)
-            .with_worker_command(program, Vec::new());
+        let bridge = with_sh_worker(PythonBridge::for_test(&self.scratch.decoy_home), &program);
         config.python = if self.serve {
             bridge
         } else {
