@@ -40,7 +40,7 @@ const WORKER: &str = r#"
 line=$(printf '%s\037' "$@"); echo "$line" >> "$here/argv"
 case "$1" in
   check-auth)
-    if [ -e "$here/hold" ]; then echo x > 'PIPES/asked'; read -r _ < 'PIPES/go'; fi
+    if [ -e "$here/hold" ]; then printf x > 'PIPES/asked'; read -r _ < 'PIPES/go'; fi
     if [ -e "$here/auth-fails" ]; then echo "no answer" >&2; exit 3; fi
     if [ -e "$here/auth-answer" ]; then cat "$here/auth-answer"; else echo '{"authenticated":true,"reason":"","docs_url":""}'; fi
     exit 0 ;;
@@ -49,9 +49,9 @@ case "$1" in
     for a in "$@"; do if [ "$prev" = "--cancel-file" ]; then cancel="$a"; fi; prev="$a"; done
     echo '{"type":"run_started"}'
     if mkdir "$here/first" 2>/dev/null; then
-      echo x > 'PIPES/started'; read -r _ < 'PIPES/go'
+      printf x > 'PIPES/started'; read -r _ < 'PIPES/go'
     else
-      echo x > 'PIPES/second'
+      printf x > 'PIPES/second'
     fi
     if [ -n "$cancel" ] && [ -e "$cancel" ]; then echo '{"type":"cancelled"}'; else echo '{"type":"run_done"}'; fi
     exit 0 ;;

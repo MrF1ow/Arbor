@@ -71,7 +71,7 @@ fn run_captured_stops_a_worker_that_outlives_its_deadline() {
     let _ = &hold;
     let bridge = worker(
         &scratch,
-        "echo $$ > \"$here/pid\"\necho x > \"$here/enter\"\nread x < \"$here/hold\"\necho late",
+        "echo $$ > \"$here/pid\"\nprintf x > \"$here/enter\"\nread x < \"$here/hold\"\necho late",
     );
     let (tx, rx) = std::sync::mpsc::channel();
     let caller = {

@@ -192,19 +192,23 @@ impl Fifo {
     }
 
     /// Lets a stand-in that is blocked reading the pipe go on. Fails the test if none reads within
-    /// `limit`.
+    /// `limit`, or if the pipe can't be written to: a signal that was not given would leave the
+    /// stand-in waiting. It is a whole line, so the shell's `read` ends with it and does not wait
+    /// for every copy of this end to be closed.
     pub fn signal(&self, limit: Duration) {
         use std::io::Write;
         let path = self.0.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            if let Ok(mut file) = fs::OpenOptions::new().write(true).open(&path) {
-                let _ = file.write_all(b"x");
-            }
-            let _ = tx.send(());
+            let written = fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|mut file| file.write_all(b"x\n"));
+            let _ = tx.send(written);
         });
         rx.recv_timeout(limit)
-            .unwrap_or_else(|_| panic!("no stand-in read {}", self.0.display()));
+            .unwrap_or_else(|_| panic!("no stand-in read {}", self.0.display()))
+            .unwrap_or_else(|e| panic!("the signal to {} was not given: {e}", self.0.display()));
     }
 
     /// Blocks until `count` stand-ins have written to the pipe. For stand-ins that write at the
@@ -235,20 +239,19 @@ impl Fifo {
     }
 
     /// Blocks until a stand-in has written to the pipe. Fails the test if none does within
-    /// `limit`: the stand-in is stuck or never started.
+    /// `limit` (the stand-in is stuck or never started), or if the pipe can't be read or was
+    /// closed with nothing in it.
     pub fn wait(&self, limit: Duration) {
         use std::io::Read;
         let path = self.0.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut byte = [0u8; 1];
-            if let Ok(mut file) = fs::File::open(&path) {
-                let _ = file.read(&mut byte);
-            }
-            let _ = tx.send(());
+            let _ = tx.send(fs::File::open(&path).and_then(|mut file| file.read_exact(&mut byte)));
         });
         rx.recv_timeout(limit)
-            .unwrap_or_else(|_| panic!("no stand-in wrote to {}", self.0.display()));
+            .unwrap_or_else(|_| panic!("no stand-in wrote to {}", self.0.display()))
+            .unwrap_or_else(|e| panic!("nothing was read from {}: {e}", self.0.display()));
     }
 }
 

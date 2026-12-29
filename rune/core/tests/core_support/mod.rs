@@ -30,6 +30,7 @@ use notify::event::{DataChange, ModifyKind};
 use notify::{Event, EventKind};
 use serde_json::{json, Map};
 
+use crate::common::files::test_git;
 use crate::common::standin::{sh, with_sh_worker};
 use crate::common::{library_in, test_config, Scratch};
 
@@ -324,6 +325,8 @@ pub struct Setup {
     /// Whether the persistent `serve` worker runs. Off for most tests, which want every call to be
     /// a one-shot worker they can count; on for a test of what the quit does to the `serve` worker.
     pub serve: bool,
+    /// The longest any call of the worker may take, when a test ends one that never answers.
+    pub deadline_cap: Option<Duration>,
 }
 
 impl Setup {
@@ -344,7 +347,14 @@ impl Setup {
             secret_store: None,
             notifier: None,
             serve: false,
+            deadline_cap: None,
         }
+    }
+
+    /// No call of the worker may take longer than `cap`: a worker that never answers ends at it.
+    pub fn with_deadline_cap(mut self, cap: Duration) -> Setup {
+        self.deadline_cap = Some(cap);
+        self
     }
 
     /// The persistent `serve` worker runs, as it does in the app: Core starts it ahead of the first
@@ -484,6 +494,9 @@ impl Setup {
         } else {
             bridge.without_serve()
         };
+        if let Some(cap) = self.deadline_cap {
+            config.python = config.python.with_deadline_cap(cap);
+        }
         let bridge = config.python.clone();
         if let Some(notifier) = self.notifier {
             config.notifier = notifier;
@@ -644,6 +657,21 @@ pub fn make_repository(root: &Path, email: Option<&str>) {
     fs::create_dir_all(git.join("refs")).unwrap();
     fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
     set_email(root, email);
+}
+
+/// Gives the library a sync remote in the scratch folder and the remote-tracking branch
+/// `arbor/main`, which a conflict that a sync left names.
+pub fn add_sync_branch(scratch: &Scratch, root: &Path) {
+    let git = |args: &[&str]| {
+        let out = test_git(scratch).run(Some(root), args, &[]).unwrap();
+        assert!(out.success(), "git {args:?}: {}", out.stderr_lossy());
+        out.stdout_lossy().trim().to_string()
+    };
+    let address = scratch.root.join("remote.git").display().to_string();
+    git(&["remote", "add", "arbor", &address]);
+    // The branch only has to be there: an empty tree stands in for its commit.
+    let tree = git(&["mktree"]);
+    git(&["update-ref", "refs/remotes/arbor/main", &tree]);
 }
 
 /// Sets the library's own `user.email`, or leaves it without one.

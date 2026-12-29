@@ -21,11 +21,15 @@
 //!   finish a move a killed worker left in the journal (`source-moves.json`, beside the flags),
 //!   which names files of the class: [`journal`].
 //!
+//! * `sync --show`: [`sync_show`]; `sync --shared` and `--no-shared`: [`sync_set_shared`];
+//!   `sync --set-remote`: nothing of the library's own. `sync` and `sync-continue`: [`sync_run`];
+//!   `sync-resolve`: [`sync_resolve`]; `sync-abort`: [`sync_abort`]. What a sync touches
+//!   ([`sync_touches`]) is one list, which the commits that sync after themselves use too.
+//!
 //! Every one but `status` commits, under `.git/arbor-locks/git.lock`, and reads the user's role
 //! from `.arbor/library.json` for it. After the commit, all but
 //! `course-meta set` read `.arbor/settings.json` and, where it asks for that, sync the library:
-//! that reads `.arbor/sync.json` and `jobs-running` and writes `.arbor/sync-conflict.json`, the
-//! user's `local/sync.json`, `.gitignore` and `sync-owed`.
+//! that reads `jobs-running` and what a sync touches ([`sync_touches`]).
 //!
 //! The worker keeps its locks, and adds to `.git/info/exclude`, only when `<library>/.git` is a
 //! folder (a link to one counts). Where `.git` is a file (a linked worktree or a submodule) or is
@@ -40,7 +44,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::api::paths::{worker_may_index_class, worker_may_read};
+use crate::api::paths::{worker_may_index, worker_may_index_class, worker_may_read};
 use crate::casefold::casefold;
 use crate::error::ApiError;
 use crate::import::is_plain_name;
@@ -162,25 +166,143 @@ fn syncs_after_commit(root: &Path) -> bool {
     )
 }
 
+/// The conflict session of a sync, which a person can read and edit.
+const CONFLICT_SESSION: &str = ".arbor/sync-conflict.json";
+
+/// What a sync touches in the library, from its first look at the role to the index it rebuilds
+/// after a pull. What git itself brings in or takes out (the working tree, `.git/config`, the
+/// refs) is git's to place.
+///
+/// * `.arbor/library.json`, for the role, is the commit's own ([`commits`]).
+/// * `.arbor/sync.json` (`_read_shared`, `sync.py:179`) picks merge or rebase.
+/// * `.gitignore` (`_append_gitignore_entries`, `sync.py:234`) is read, appended to and, when
+///   it changed, committed.
+/// * The conflict session (`_write_conflict_session`, `sync.py:453`, and `_load_conflict_session`,
+///   `sync.py:459`) is written when a pull conflicts and read again when it goes on.
+/// * `.arbor/users/<me>/local/sync.json` (`write_last_synced_at`, `sync.py:540`) records the time
+///   of a good sync, and `.git/info/exclude` (`ensure_local_state_excluded`, `sync.py:493`) gets
+///   the line that keeps that folder out of git.
+/// * `.git/arbor-locks/sync-owed` (`clear_sync_owed`, `gitstate.py:180`) is removed by a good sync.
+/// * After a pull that moved the head the worker indexes the whole library again
+///   (`_rebuild_after_sync`, `sync.py:472`): every class and its files are read and the database
+///   is written ([`crate::db::stays_inside`], [`worker_may_index`]).
+fn sync_touches(root: &Path, area: &UserArea) -> Result<(), ApiError> {
+    worker_may_read(root, ".arbor/sync.json")?;
+    worker_may_read(root, ".gitignore")?;
+    may_write(root, ".gitignore")?;
+    worker_may_read(root, CONFLICT_SESSION)?;
+    may_write(root, CONFLICT_SESSION)?;
+    may_write(root, area.relative("local").join("sync.json"))?;
+    if git_is_a_folder(root) {
+        may_write(root, ".git/info/exclude")?;
+        may_write(root, ".git/arbor-locks/sync-owed")?;
+    }
+    crate::db::stays_inside(root)?;
+    worker_may_index(root)
+}
+
 /// What the worker reads and writes for a commit that a sync may follow: the lock, the settings
-/// that ask for the sync and, where they do, the sync's own state, its markers for running jobs and
-/// the `.gitignore` it adds to. What git itself brings in is git's to place.
+/// that ask for the sync and, where they do, what a sync touches ([`sync_touches`]) and its
+/// marker for running jobs.
 fn commits_and_syncs(root: &Path, area: &UserArea) -> Result<(), ApiError> {
     commits(root)?;
     worker_may_read(root, ".arbor/settings.json")?;
     if !syncs_after_commit(root) {
         return Ok(());
     }
-    worker_may_read(root, ".arbor/sync.json")?;
-    may_write(root, ".arbor/sync-conflict.json")?;
-    may_write(root, area.relative("local").join("sync.json"))?;
-    may_write(root, ".gitignore")?;
+    sync_touches(root, area)?;
     if git_is_a_folder(root) {
-        may_write(root, ".git/info/exclude")?;
         worker_may_read(root, ".git/arbor-locks/jobs-running")?;
-        may_write(root, ".git/arbor-locks/sync-owed")?;
     }
     Ok(())
+}
+
+/// What `sync --show` reads (`commands.py:1694-1708`): the shared flag in `.arbor/sync.json`
+/// (`sync.py:179`) and the time of the user's last sync in `.arbor/users/<me>/local/sync.json`
+/// (`read_last_synced_at`, `sync.py:524`). The remote is git's own answer. It writes nothing.
+pub(crate) fn sync_show(root: &Path, area: &UserArea) -> Result<(), ApiError> {
+    worker_may_read(root, ".arbor/sync.json")?;
+    worker_may_read(root, area.relative("local").join("sync.json"))
+}
+
+/// What `sync --shared` and `--no-shared` write (`set_shared`, `sync.py:198`): `.arbor/sync.json`,
+/// whose folder it makes. `sync --set-remote` opens no file of the library: `git remote` writes
+/// git's own config.
+pub(crate) fn sync_set_shared(root: &Path) -> Result<(), ApiError> {
+    may_write(root, ".arbor/sync.json")
+}
+
+/// What `sync` and `sync-continue` touch: the lock and the member list a commit takes
+/// ([`commits`], for the role), and what a sync touches ([`sync_touches`]). `sync-continue` also
+/// writes each file of the conflict session that has a choice (`_apply_file_choice`,
+/// `sync.py:727`): the session is a file anyone can edit, so each path in it is looked at as the
+/// worker writes it, `root / path`.
+pub(crate) fn sync_run(root: &Path, area: &UserArea, continues: bool) -> Result<(), ApiError> {
+    commits(root)?;
+    sync_touches(root, area)?;
+    if continues {
+        for path in conflict_paths(root) {
+            may_write(root, below_root(root, &path)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// The paths of the files of the conflict session that the worker may write: those it does not
+/// call binary. A session that is not there or not JSON has none, as the worker reads none.
+fn conflict_paths(root: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(root.join(CONFLICT_SESSION)) else {
+        return Vec::new();
+    };
+    let session = read_like_python(&text).unwrap_or_default();
+    let Some(Value::Array(files)) = session.get("files") else {
+        return Vec::new();
+    };
+    files
+        .iter()
+        .filter(|file| file.get("binary").and_then(Value::as_bool) != Some(true))
+        .filter_map(|file| file.get("path").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What `sync-resolve` reads and writes (`resolve_conflict`, `sync.py:699`): the conflict
+/// session, loaded and written back whole.
+pub(crate) fn sync_resolve(root: &Path) -> Result<(), ApiError> {
+    worker_may_read(root, CONFLICT_SESSION)?;
+    may_write(root, CONFLICT_SESSION)
+}
+
+/// What `sync-abort` touches (`abort_sync`, `sync.py:791`): the lock, the conflict session
+/// (looked at and removed) and the marker of an owed sync (removed). The rebase or merge it ends
+/// is git's.
+pub(crate) fn sync_abort(root: &Path) -> Result<(), ApiError> {
+    if git_is_a_folder(root) {
+        may_write(root, ".git/arbor-locks/git.lock")?;
+        may_write(root, ".git/arbor-locks/sync-owed")?;
+    }
+    worker_may_read(root, CONFLICT_SESSION)?;
+    may_write(root, CONFLICT_SESSION)
+}
+
+/// What `library-create` reads and writes (`create_shared_library`, `library.py:354`): the member
+/// list (read when it is there already, then by the commit for the user's role), `.arbor/sync.json`
+/// (`set_shared`, `sync.py:198`, which makes `.arbor/`), `.arbor/library.json` (written when it was
+/// not there) and the lock of the commit that follows it. The remote and the user's email are
+/// git's own answers. Nothing else of the library is opened, and no sync follows.
+pub(crate) fn library_create(root: &Path) -> Result<(), ApiError> {
+    commits(root)?;
+    worker_may_read(root, ".arbor/sync.json")?;
+    may_write(root, ".arbor/library.json")?;
+    may_write(root, ".arbor/sync.json")
+}
+
+/// What `library-members` and `library-provider` read and write (`set_library_members` and
+/// `set_library_provider`, `library.py:305` and `:330`): the member list, read for the role and
+/// written back whole, the lock of the one commit that follows, and nothing else. No sync follows.
+pub(crate) fn library_write(root: &Path) -> Result<(), ApiError> {
+    commits(root)?;
+    may_write(root, ".arbor/library.json")
 }
 
 /// What `classify-import` reads: the library's settings, the class folder and the folder picked

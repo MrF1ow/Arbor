@@ -32,11 +32,11 @@ case "$1" in
   check-auth) echo '{"authenticated":true}' ;;
   update|generate)
     echo '{"type":"run_started"}'
-    if [ -p "$here/job-enter" ]; then echo x > "$here/job-enter"; read x < "$here/job-gate"; fi
+    if [ -p "$here/job-enter" ]; then printf x > "$here/job-enter"; read x < "$here/job-gate"; fi
     echo '{"type":"run_done"}' ;;
   sync) echo '{"ok":true,"action":"pushed"}' ;;
   replace-lecture|split-source)
-    if [ -p "$here/enter" ]; then echo x > "$here/enter"; read x < "$here/gate"; fi
+    if [ -p "$here/enter" ]; then printf x > "$here/enter"; read x < "$here/gate"; fi
     if [ -e "$here/stderr-$1" ]; then cat "$here/stderr-$1" >&2; fi
     if [ -e "$here/kill-$1" ]; then kill -9 $$; fi
     if [ -e "$here/holder-$1" ]; then

@@ -53,7 +53,12 @@ impl Home {
 
     /// A new library under the scratch folder.
     pub fn library(&self) -> Library {
-        Library::new(&self.scratch.dir.path().join("library"))
+        self.library_named("library")
+    }
+
+    /// A new library with its own folder name under the scratch folder, for a test that needs two.
+    pub fn library_named(&self, name: &str) -> Library {
+        Library::new(&self.scratch.dir.path().join(name))
     }
 }
 

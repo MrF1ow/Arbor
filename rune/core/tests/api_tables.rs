@@ -80,6 +80,12 @@ case "$1" in
   append-card) echo '{"id":"x","front":"f","back":"b","tags":[],"source":{"digest":"digests/a.md","heading":null}}' ;;
   course-meta) echo '{}' ;;
   classify-import) echo '[]' ;;
+  sync) case "$*" in *--show*) echo '{"remote":null,"shared":false,"sync_remote":null,"remote_note":null,"last_synced_at":null}' ;; *--set-remote*) echo '{"remote":"https://example.org/lib.git"}' ;; *--shared*) echo '{"shared":true}' ;; *) echo '{"ok":true,"action":"up_to_date"}' ;; esac ;;
+  sync-resolve) echo '{"ok":true,"path":"Bio/a.md"}' ;;
+  sync-continue) echo '{"ok":true,"action":"integrated"}' ;;
+  sync-abort) echo '{"ok":true,"action":"aborted","had_conflict":false}' ;;
+  library-create|library-members|library-provider) echo '{"name":"S","created_by":"o","members":[{"email":"o","role":"owner"}]}' ;;
+  library-join) echo '{"path":"/p","name":"S","kind":"shared","created_by":"o","members":[]}' ;;
 esac"#,
         )
         .start()
@@ -92,7 +98,7 @@ fn invalid(error: &ApiError) -> bool {
 // --- the function table ------------------------------------------------------------------------
 
 /// Each function, the thread it runs on and whether it answers while Arbor quits.
-const EXPECTED: [(&str, Thread, bool); 52] = [
+const EXPECTED: [(&str, Thread, bool); 65] = [
     ("open_folder", Thread::Own, false),
     ("init_knowledge_repo", Thread::Own, false),
     ("init_arbor_db", Thread::Pool, false),
@@ -145,6 +151,19 @@ const EXPECTED: [(&str, Thread, bool); 52] = [
     ("get_job_events", Thread::Pool, true),
     ("cancel_job", Thread::Own, true),
     ("cancel_all_jobs", Thread::Own, true),
+    ("sync_show", Thread::Own, true),
+    ("sync_set_remote", Thread::Own, false),
+    ("sync_set_shared", Thread::Own, false),
+    ("sync_now", Thread::Own, false),
+    ("sync_states", Thread::Pool, true),
+    ("sync_resolve", Thread::Own, false),
+    ("sync_continue", Thread::Own, false),
+    ("sync_abort", Thread::Own, false),
+    ("read_sync_conflict", Thread::Pool, true),
+    ("create_shared_library", Thread::Own, false),
+    ("join_library", Thread::Own, false),
+    ("library_set_members", Thread::Own, false),
+    ("library_set_provider", Thread::Own, false),
 ];
 
 #[test]
@@ -231,6 +250,11 @@ fn while_arbor_quits_the_lookups_answer_and_every_other_function_is_refused_as_b
     // What the lookups of a file ask for is there, so that each has an answer to give.
     put(&root, "Bio/digests/2026-01-01.md", "# A lecture");
     put(&root, "Bio/study/flashcards.json", "{}");
+    put(
+        &root,
+        ".arbor/sync-conflict.json",
+        r#"{"strategy":"merge","upstream":"arbor/main","branch":"main","files":[]}"#,
+    );
     // A reindex at work keeps the quit waiting: that is when the lookups still answer. Once the
     // quit has nothing to wait for it stops the worker, and one that needs it is Busy.
     let pipes = setup.scratch.dir.path().join("pipes");
@@ -240,7 +264,7 @@ fn while_arbor_quits_the_lookups_answer_and_every_other_function_is_refused_as_b
         ..setup.with_worker(
             &r#"echo "$*" >> "$here/calls"
 case "$1" in
-  reindex) echo x > 'PIPES/started'; read -r _ < 'PIPES/go'; echo '{"indexed_courses":{},"documents":0}' ;;
+  reindex) printf x > 'PIPES/started'; read -r _ < 'PIPES/go'; echo '{"indexed_courses":{},"documents":0}' ;;
   library-show) echo '{"present":false}' ;;
   check-auth) echo '{"authenticated":true,"reason":"","docs_url":""}' ;;
   usage) cat > /dev/null; echo '{"checked_at":"t","windows":[]}' ;;
@@ -252,6 +276,11 @@ case "$1" in
   append-card) echo '{"id":"x","front":"f","back":"b","tags":[],"source":{"digest":"digests/a.md","heading":null}}' ;;
   course-meta) echo '{}' ;;
   classify-import) echo '[]' ;;
+  sync) case "$*" in *--show*) echo '{"remote":null,"shared":false,"sync_remote":null,"remote_note":null,"last_synced_at":null}' ;; *--set-remote*) echo '{"remote":"https://example.org/lib.git"}' ;; *--shared*) echo '{"shared":true}' ;; *) echo '{"ok":true,"action":"up_to_date"}' ;; esac ;;
+  sync-resolve) echo '{"ok":true,"path":"Bio/a.md"}' ;;
+  sync-continue) echo '{"ok":true,"action":"integrated"}' ;;
+  sync-abort) echo '{"ok":true,"action":"aborted","had_conflict":false}' ;;
+  library-create|library-members|library-provider) echo '{"name":"S","created_by":"o","members":[{"email":"o","role":"owner"}]}' ;;
 esac"#
                 .replace("PIPES", &text(&pipes)),
         )
@@ -894,7 +923,7 @@ const OPENS_THE_DATABASE: [&str; 4] = [
 
 /// The pairs (level, function) where the function looks into the place and so must refuse the
 /// link as "Invalid path". Every other pair must leave the outside alone and show none of it.
-const REFUSED: [(&str, &str); 115] = [
+const REFUSED: [(&str, &str); 142] = [
     ("class folder", "list_digests"),
     ("class folder", "read_markdown"),
     ("class folder", "read_study_json"),
@@ -1010,6 +1039,33 @@ const REFUSED: [(&str, &str); 115] = [
     ("database write-ahead log", "get_job_events"),
     ("database shared memory", "get_job_events"),
     ("database journal", "get_job_events"),
+    ("settings folder", "sync_set_shared"),
+    ("settings folder", "sync_resolve"),
+    ("settings folder", "sync_abort"),
+    ("settings folder", "read_sync_conflict"),
+    ("settings folder", "create_shared_library"),
+    ("settings folder", "library_set_members"),
+    ("settings folder", "library_set_provider"),
+    ("class folder", "sync_now"),
+    ("digests folder", "sync_now"),
+    ("digest file", "sync_now"),
+    ("study file", "sync_now"),
+    ("settings folder", "sync_now"),
+    ("course manifest", "sync_now"),
+    ("database file", "sync_now"),
+    ("database write-ahead log", "sync_now"),
+    ("database shared memory", "sync_now"),
+    ("database journal", "sync_now"),
+    ("class folder", "sync_continue"),
+    ("digests folder", "sync_continue"),
+    ("digest file", "sync_continue"),
+    ("study file", "sync_continue"),
+    ("settings folder", "sync_continue"),
+    ("course manifest", "sync_continue"),
+    ("database file", "sync_continue"),
+    ("database write-ahead log", "sync_continue"),
+    ("database shared memory", "sync_continue"),
+    ("database journal", "sync_continue"),
 ];
 
 #[test]
@@ -1089,6 +1145,14 @@ fn a_write_through_a_link_that_leaves_the_library_makes_nothing_outside_and_a_li
             "keep_progress",
             "apply_auto_names",
             "rename_lecture",
+            "sync_set_shared",
+            "sync_now",
+            "sync_resolve",
+            "sync_continue",
+            "sync_abort",
+            "create_shared_library",
+            "library_set_members",
+            "library_set_provider",
         ] {
             let run = start();
             let root = library(&run, "lib");

@@ -50,7 +50,9 @@ pub mod paths;
 pub mod providers;
 pub mod search;
 pub mod settings;
+mod shared;
 pub mod study;
+pub mod sync;
 mod worker_files;
 pub(crate) mod worker_output;
 
@@ -204,6 +206,28 @@ pub(crate) const LIST_PROVIDERS: Function =
 pub(crate) const USAGE_SUMMARY: Function =
     Function::new("usage_summary", "providers").own().answers();
 
+// sync: each but the two reads of a file asks the worker (or git for the library's user), so the
+// pool of four is never held by one. The lookups answer while Arbor quits; Sync now, a conflict's
+// Continue, Abort and Resolve, and the two writes of the sync's own settings do not.
+pub(crate) const SYNC_SHOW: Function = Function::new("sync_show", "sync").own().answers();
+pub(crate) const SYNC_SET_REMOTE: Function = Function::new("sync_set_remote", "sync").own();
+pub(crate) const SYNC_SET_SHARED: Function = Function::new("sync_set_shared", "sync").own();
+pub(crate) const SYNC_NOW: Function = Function::new("sync_now", "sync").own();
+pub(crate) const SYNC_STATES: Function = Function::new("sync_states", "sync").answers();
+pub(crate) const SYNC_RESOLVE: Function = Function::new("sync_resolve", "sync").own();
+pub(crate) const SYNC_CONTINUE: Function = Function::new("sync_continue", "sync").own();
+pub(crate) const SYNC_ABORT: Function = Function::new("sync_abort", "sync").own();
+pub(crate) const READ_SYNC_CONFLICT: Function =
+    Function::new("read_sync_conflict", "sync").answers();
+// The four shared-library functions each start the worker or git, and wait for the library's lock
+// or for a clone: on threads of their own, and none answers while Arbor quits.
+pub(crate) const CREATE_SHARED_LIBRARY: Function =
+    Function::new("create_shared_library", "sync").own();
+pub(crate) const JOIN_LIBRARY: Function = Function::new("join_library", "sync").own();
+pub(crate) const LIBRARY_SET_MEMBERS: Function = Function::new("library_set_members", "sync").own();
+pub(crate) const LIBRARY_SET_PROVIDER: Function =
+    Function::new("library_set_provider", "sync").own();
+
 /// Every api function built so far. A later group adds its rows here.
 pub const FUNCTIONS: &[Function] = &[
     OPEN_FOLDER,
@@ -258,6 +282,19 @@ pub const FUNCTIONS: &[Function] = &[
     GET_JOB_EVENTS,
     CANCEL_JOB,
     CANCEL_ALL_JOBS,
+    SYNC_SHOW,
+    SYNC_SET_REMOTE,
+    SYNC_SET_SHARED,
+    SYNC_NOW,
+    SYNC_STATES,
+    SYNC_RESOLVE,
+    SYNC_CONTINUE,
+    SYNC_ABORT,
+    READ_SYNC_CONFLICT,
+    CREATE_SHARED_LIBRARY,
+    JOIN_LIBRARY,
+    LIBRARY_SET_MEMBERS,
+    LIBRARY_SET_PROVIDER,
 ];
 
 /// The functions that still answer while Arbor quits, as the list of the quit names them. A test
@@ -287,6 +324,9 @@ pub const ANSWERS_WHILE_QUITTING: &[&str] = &[
     "get_job_events",
     "cancel_job",
     "cancel_all_jobs",
+    "sync_show",
+    "sync_states",
+    "read_sync_conflict",
 ];
 
 /// The row of `name`.

@@ -1127,7 +1127,7 @@ done
 case "$1" in
   update|generate)
     echo $$ > "$here/job-pid"
-    echo x > '{}'
+    printf x > '{}'
     n=0
     while [ ! -e "$cancel" ] && [ $n -lt 3000 ]; do sleep 0.02; n=$((n+1)); done
     if [ -e "$cancel" ]; then echo x > "$here/saw-cancel"; fi

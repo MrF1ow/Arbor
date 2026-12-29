@@ -776,7 +776,7 @@ fn when_shutdown_returns_a_running_worker_and_its_children_are_gone() {
             &scratch.root,
             "worker",
             &format!(
-                "here=\"$(dirname \"$0\")\"\nsleep 60 &\necho $! > \"$here/child\"\necho $$ > \"$here/pid\"\necho x > '{}'\nwait",
+                "here=\"$(dirname \"$0\")\"\nsleep 60 &\necho $! > \"$here/child\"\necho $$ > \"$here/pid\"\nprintf x > '{}'\nwait",
                 started.path().display()
             ),
         );

@@ -9,7 +9,8 @@ use std::time::Duration;
 use arbor_core::python::parse::{parse_worker_json_output, stderr_tail};
 use arbor_core::python::repo::{project_dir, project_missing, repo_dir};
 use arbor_core::python::rules::{
-    serve_eligible, serve_request_is_write, with_now, worker_deadline,
+    address_given, is_sync_call, library_of, serve_eligible, serve_request_is_write, with_now,
+    worker_deadline,
 };
 use chrono::{TimeZone, Utc};
 use common::{awkward, child_root, run_in_child, Scratch};
@@ -475,4 +476,85 @@ fn a_quit_lets_a_commit_and_a_sync_finish_and_nothing_that_only_reads_or_can_run
     ] {
         assert!(!spared_at_quit(&ended), "{ended:?}");
     }
+}
+
+#[test]
+fn a_call_names_its_library_by_root_or_in_the_request_of_a_chat() {
+    assert_eq!(
+        library_of(
+            &args(&["study-progress", "--root", "/lib", "--course", "c"]),
+            None
+        ),
+        Some("/lib".to_string())
+    );
+    assert_eq!(
+        library_of(&args(&["sync", "--root=/lib", "--show"]), None),
+        Some("/lib".to_string())
+    );
+    assert_eq!(library_of(&args(&["list-models"]), None), None);
+    assert_eq!(library_of(&args(&["sync", "--root"]), None), None);
+    let request = br#"{"root": "/lib", "question": "q"}"#;
+    assert_eq!(
+        library_of(&args(&["chat"]), Some(request)),
+        Some("/lib".to_string())
+    );
+    assert_eq!(library_of(&args(&["chat"]), Some(b"not json")), None);
+    assert_eq!(library_of(&args(&["chat"]), Some(b"{}")), None);
+    assert_eq!(library_of(&args(&["chat"]), None), None);
+}
+
+#[test]
+fn only_a_sync_that_goes_to_the_remote_is_a_sync_call() {
+    for sync in [
+        args(&["sync", "--root", "/r"]),
+        args(&["sync", "--root", "/r", "--if-enabled"]),
+        args(&["sync-continue", "--root", "/r"]),
+    ] {
+        assert!(is_sync_call(&sync), "{sync:?}");
+    }
+    for other in [
+        args(&["sync", "--root", "/r", "--show"]),
+        args(&["sync", "--root", "/r", "--shared"]),
+        args(&["sync", "--root", "/r", "--no-shared"]),
+        args(&["sync", "--root", "/r", "--set-remote", "/x.git"]),
+        args(&[
+            "sync",
+            "--root",
+            "/r",
+            "--set-remote=/x.git",
+            "--if-enabled",
+        ]),
+        args(&["sync-abort", "--root", "/r"]),
+        args(&["sync-resolve", "--root", "/r"]),
+        args(&["commit-written", "--root", "/r"]),
+        args(&["study-progress", "--root", "/r"]),
+        args(&[]),
+    ] {
+        assert!(!is_sync_call(&other), "{other:?}");
+    }
+}
+
+#[test]
+fn the_address_a_call_gives_is_the_one_of_set_remote_and_join() {
+    assert_eq!(
+        address_given(&args(&["sync", "--root", "/r", "--set-remote", "../x.git"])),
+        Some("../x.git")
+    );
+    assert_eq!(
+        address_given(&args(&["sync", "--set-remote=../x.git", "--root", "/r"])),
+        Some("../x.git")
+    );
+    assert_eq!(
+        address_given(&args(&["library-join", "--url", "ext::x", "--dest", "/d"])),
+        Some("ext::x")
+    );
+    assert_eq!(
+        address_given(&args(&["library-join", "--url=-x", "--dest=/d"])),
+        Some("-x")
+    );
+    assert_eq!(address_given(&args(&["library-join", "--url="])), Some(""));
+    assert_eq!(address_given(&args(&["sync", "--root", "/r"])), None);
+    assert_eq!(address_given(&args(&["sync", "--set-remote"])), None);
+    // `--url` of another command is no address to judge.
+    assert_eq!(address_given(&args(&["update", "--url", "ext::x"])), None);
 }

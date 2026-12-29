@@ -34,6 +34,7 @@
 
 pub mod children;
 pub mod parse;
+pub mod remote_guard;
 pub mod repo;
 pub mod rules;
 pub mod serve;
@@ -53,12 +54,13 @@ use serde_json::Value;
 use crate::clock::{Clock, SystemClock};
 use crate::error::ApiError;
 use crate::events::WorkerEvent;
+use crate::git::{Git, REPOSITORY_ENV_VARS};
 use crate::guard;
 use crate::log::LogWriter;
 use crate::process::path::ToolPath;
 use crate::process::{
-    run, size_text, CancelToken, Command, End, Finished, Fleet, RunOptions, SpawnError, Started,
-    DRAIN_GRACE, OUTPUT_LIMIT,
+    run, size_text, CancelToken, Command, End, Finished, Fleet, RunOptions, Sequence, SpawnError,
+    Started, DRAIN_GRACE, OUTPUT_LIMIT,
 };
 use crate::redact::{redact, redact_keys};
 use crate::secrets::SecretStore;
@@ -176,6 +178,9 @@ struct Config {
     clock: Arc<dyn Clock>,
     serve: bool,
     sync_deadline: Duration,
+    /// The longest any one call may take, whatever v0.6.3's table says: a test's way to end a
+    /// call that never answers in a second, not in a minute.
+    deadline_cap: Option<Duration>,
     output_limit: usize,
     test_home: Option<PathBuf>,
 }
@@ -184,9 +189,16 @@ struct Config {
 impl Config {
     /// A command with the bridge's `PATH` and variables for a test or the app. The login shell
     /// that is asked for the `PATH` is a child of `fleet`, when there is one.
+    ///
+    /// The variables that point `git` at a repository are taken out, as [`Git`] takes them out of
+    /// its own calls: the worker works on the library it is given, whatever a shell the app was
+    /// started from has set, and its `git` reads the same repository as the look at the remote.
     fn base(&self, program: impl AsRef<std::ffi::OsStr>, fleet: Option<&Fleet>) -> Command {
         let mut path = self.tool_path.value(fleet);
         let mut command = Command::new(program);
+        for name in REPOSITORY_ENV_VARS {
+            command = command.env_remove(name);
+        }
         for (name, value) in &self.child_env {
             if self.test_home.is_some() && name == PATH_VAR {
                 // The last `PATH` set is the one the stand-ins are put before, below.
@@ -360,6 +372,7 @@ impl PythonBridge {
             clock: Arc::new(SystemClock),
             serve: true,
             sync_deadline: SYNC_DEADLINE,
+            deadline_cap: None,
             output_limit: OUTPUT_LIMIT,
             test_home: None,
         })
@@ -403,6 +416,7 @@ impl PythonBridge {
             clock: Arc::new(SystemClock),
             serve: true,
             sync_deadline: SYNC_DEADLINE,
+            deadline_cap: None,
             output_limit: OUTPUT_LIMIT,
             test_home: Some(home),
         })
@@ -482,6 +496,12 @@ impl PythonBridge {
     /// Turns the persistent `serve` worker off: every call is a one-shot process.
     pub fn without_serve(&self) -> PythonBridge {
         self.edit(|cfg| cfg.serve = false)
+    }
+
+    /// No call of the worker may take longer than `cap`, whatever its command's deadline is. For a
+    /// test of a worker that never answers.
+    pub fn with_deadline_cap(&self, cap: Duration) -> PythonBridge {
+        self.edit(|cfg| cfg.deadline_cap = Some(cap))
     }
 
     /// How long `uv sync` may take, instead of [`SYNC_DEADLINE`].
@@ -598,11 +618,12 @@ impl PythonBridge {
             .clone()
     }
 
-    /// `command`, entered in the fleet when there is one.
-    fn entered(&self, command: Command, spared: bool) -> Command {
-        match self.fleet() {
-            Some(fleet) => command.in_fleet(&fleet, spared),
-            None => command,
+    /// `command`, as a call of `sequence`, or else entered in the fleet when there is one.
+    fn entered(&self, command: Command, sequence: Option<&Sequence>) -> Command {
+        match (sequence, self.fleet()) {
+            (Some(sequence), _) => command.in_sequence(sequence),
+            (None, Some(fleet)) => command.in_fleet(&fleet, false),
+            (None, None) => command,
         }
     }
 
@@ -768,11 +789,15 @@ impl PythonBridge {
         deadline: Duration,
     ) -> Result<Value, ApiError> {
         self.check_open()?;
+        let deadline = self
+            .inner
+            .cfg
+            .deadline_cap
+            .map_or(deadline, |cap| deadline.min(cap));
         let args = with_now(sub_args, self.now());
-        // A call with a deadline has no token of its own: it waits for the sync outside its
-        // deadline.
-        self.ready(&CancelToken::new(), sub_command(&args))?;
         if self.inner.cfg.serve && stdin.is_none() && serve_eligible(&args) {
+            let env = self.guarded_env(&args, stdin, env, None)?;
+            self.ready(&CancelToken::new(), sub_command(&args))?;
             let request_env: HashMap<String, String> = env.pairs().iter().cloned().collect();
             let launch = || self.launch_serve();
             match self
@@ -786,6 +811,58 @@ impl PythonBridge {
             }
         }
         self.one_shot(&args, env, stdin, deadline)
+    }
+
+    /// The variables `args` runs with once the library's remote has been looked at, or the error
+    /// that stops it (see [`remote_guard`]). The look is part of `sequence` when the call has one.
+    fn guarded_env<'a>(
+        &self,
+        args: &[String],
+        stdin: Option<&[u8]>,
+        env: &'a WorkerEnv,
+        sequence: Option<&Sequence>,
+    ) -> Result<std::borrow::Cow<'a, WorkerEnv>, ApiError> {
+        let mut git = self.guard_git();
+        if let Some(sequence) = sequence {
+            git = git.in_sequence(sequence);
+        }
+        remote_guard::guard(&git, args, stdin, env)
+    }
+
+    /// For a call that a quit lets finish ([`rules::spared_at_quit`]), the hold that makes the look
+    /// at the remote and the worker after it one thing to the quit: it waits for both, or neither
+    /// begins. Without it a quit that came during the look would refuse the commit the look was
+    /// for. `None` for any other call, and for a bridge with no fleet.
+    ///
+    /// Errors: `Busy` when the quit has already closed the fleet.
+    fn sequence_for(&self, args: &[String]) -> Result<Option<Sequence>, ApiError> {
+        match self.fleet() {
+            Some(fleet) if spared_at_quit(args) => fleet
+                .sequence()
+                .map(Some)
+                .ok_or_else(|| ApiError::busy("worker pool shut down")),
+            _ => Ok(None),
+        }
+    }
+
+    /// The `git` the remote check asks: the worker's own `PATH` for programs, `HOME` and
+    /// variables, so it reads the configuration the worker's `git` reads. It belongs to the
+    /// fleet, so a quit ends it, and to the bridge's own stop.
+    fn guard_git(&self) -> Git {
+        let cfg = &self.inner.cfg;
+        let mut git = Git::new(remote_guard::GIT_DEADLINE, cfg.tool_path.clone());
+        for (name, value) in &cfg.child_env {
+            if name != PATH_VAR && !crate::process::env::is_withheld(&name.to_string_lossy()) {
+                git = git.with_env(name, value);
+            }
+        }
+        if let Some(home) = &cfg.test_home {
+            git = git.with_env(CHILD_HOME_VAR, home);
+        }
+        if let Some(fleet) = self.fleet() {
+            git = git.with_fleet(fleet);
+        }
+        git.with_cancel(self.inner.quit.hard.clone())
     }
 
     fn check_open(&self) -> Result<(), ApiError> {
@@ -821,7 +898,8 @@ impl PythonBridge {
     }
 
     /// One worker process, run to its end: its exit code (`None` when a signal ended it) and what
-    /// it printed. It waits for one of three slots first, and that wait is not part of `deadline`.
+    /// it printed. It waits for one of three slots first, and that wait is not part of `deadline`;
+    /// then `uv sync` is waited for and the library's remote looked at ([`remote_guard`]).
     ///
     /// Errors: `Io` when the deadline passed or the output went past the limit (the group is
     /// killed, and what was printed is not given), `Busy` "worker pool shut down" when a quit
@@ -836,9 +914,15 @@ impl PythonBridge {
     ) -> Result<(Option<i32>, Finished), ApiError> {
         let _slot = self.inner.slots.acquire();
         self.check_open()?;
+        // A call with a deadline has no token of its own: it waits for the sync outside its
+        // deadline. A quit ends the sync, so the wait comes before the sequence, not in it.
+        self.ready(&CancelToken::new(), sub_command(args))?;
+        let sequence = self.sequence_for(args)?;
+        let env = &*self.guarded_env(args, stdin, env, sequence.as_ref())?;
         let cfg = &self.inner.cfg;
         let spared = spared_at_quit(args);
-        let mut command = self.entered(self.worker_command(args).worker_env(env), spared);
+        let command = self.worker_command(args).worker_env(env);
+        let mut command = self.entered(command, sequence.as_ref());
         if let Some(bytes) = stdin {
             command = command.stdin_bytes(bytes);
         }
@@ -900,7 +984,6 @@ impl PythonBridge {
     ) -> Result<WorkerOutput, ApiError> {
         self.check_open()?;
         let args = with_now(sub_args, self.now());
-        self.ready(&CancelToken::new(), sub_command(&args))?;
         let (code, finished) =
             self.one_shot_ended(&args, env, None, deadline, CAPTURE_DRAIN_GRACE)?;
         Ok(WorkerOutput {
@@ -955,9 +1038,12 @@ impl PythonBridge {
         }
         // The wait for `uv sync` ends when the caller says so; the sync goes on.
         self.ready_unless(wait_stop, sub_command(&args))?;
+        let sequence = self.sequence_for(&args)?;
+        let env = &*self.guarded_env(&args, stdin, env, sequence.as_ref())?;
         let cfg = &self.inner.cfg;
         let spared = spared_at_quit(&args);
-        let mut command = self.entered(self.worker_command(&args).worker_env(env), spared);
+        let command = self.worker_command(&args).worker_env(env);
+        let mut command = self.entered(command, sequence.as_ref());
         if let Some(bytes) = stdin {
             command = command.stdin_bytes(bytes);
         }
@@ -1025,7 +1111,7 @@ impl PythonBridge {
     fn launch_serve(&self) -> Result<Started, String> {
         self.ready(&CancelToken::new(), "serve")
             .map_err(|e| e.message)?;
-        self.entered(self.worker_command(&["serve".to_string()]), false)
+        self.entered(self.worker_command(&["serve".to_string()]), None)
             .stdin_pipe()
             .start()
             .map_err(|e| {

@@ -17,6 +17,7 @@ use arbor_core::api::library::*;
 use arbor_core::api::providers::*;
 use arbor_core::api::search::*;
 use arbor_core::api::study::*;
+use arbor_core::api::sync::*;
 use arbor_core::progress_files::ProgressFile;
 use arbor_core::{ApiError, Core};
 
@@ -928,8 +929,10 @@ pub struct Every {
     pub call: fn(&Core, &str) -> Result<(), ApiError>,
 }
 
-const ROOTLESS: [&str; 11] = [
+const ROOTLESS: [&str; 13] = [
+    "join_library",
     "cancel_job",
+    "sync_states",
     "cancel_all_jobs",
     "get_settings",
     "save_settings",
@@ -1308,6 +1311,80 @@ pub fn every_function() -> Vec<Every> {
                 course: "Bio".into(),
                 digest: "digests/2026-01-01.md".into(),
                 title: "New".into()
+            }
+        )),
+        row!("sync_show", |c, r| sync_show(
+            c,
+            SyncShowArgs { root: r.into() }
+        )),
+        row!("sync_set_remote", |c, r| sync_set_remote(
+            c,
+            SyncSetRemoteArgs {
+                root: r.into(),
+                url: "https://example.org/lib.git".into()
+            }
+        )),
+        row!("sync_set_shared", |c, r| sync_set_shared(
+            c,
+            SyncSetSharedArgs {
+                root: r.into(),
+                shared: true
+            }
+        )),
+        row!("sync_now", |c, r| sync_now(
+            c,
+            SyncNowArgs { root: r.into() }
+        )),
+        row!("sync_states", |c, _r| sync_states(c)),
+        row!("sync_resolve", |c, r| sync_resolve(
+            c,
+            SyncResolveArgs {
+                root: r.into(),
+                path: "Bio/a.md".into(),
+                side: "mine".into(),
+                content: None
+            }
+        )),
+        row!("sync_continue", |c, r| sync_continue(
+            c,
+            SyncContinueArgs { root: r.into() }
+        )),
+        row!("sync_abort", |c, r| sync_abort(
+            c,
+            SyncAbortArgs { root: r.into() }
+        )),
+        row!("read_sync_conflict", |c, r| read_sync_conflict(
+            c,
+            ReadSyncConflictArgs { root: r.into() }
+        )),
+        row!("create_shared_library", |c, r| create_shared_library(
+            c,
+            CreateSharedLibraryArgs {
+                root: r.into(),
+                name: None
+            }
+        )),
+        row!("join_library", |c, r| join_library(
+            c,
+            JoinLibraryArgs {
+                url: "https://example.org/lib.git".into(),
+                dest: format!("{r}-joined")
+            }
+        )),
+        row!("library_set_members", |c, r| library_set_members(
+            c,
+            LibrarySetMembersArgs {
+                root: r.into(),
+                members: vec![]
+            }
+        )),
+        row!("library_set_provider", |c, r| library_set_provider(
+            c,
+            LibrarySetProviderArgs {
+                root: r.into(),
+                id: None,
+                model: None,
+                clear: true
             }
         )),
     ]

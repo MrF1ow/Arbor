@@ -192,7 +192,7 @@ fn callers_at_once_share_one_sync() {
     let uv = UV.replace(
         "  sync)\n",
         &format!(
-            "  sync)\n    echo x > '{}'\n    read go < '{}'\n",
+            "  sync)\n    printf x > '{}'\n    read go < '{}'\n",
             started.path().display(),
             release.path().display()
         ),
@@ -257,7 +257,7 @@ fn quitting_stops_a_sync_that_is_running() {
     let uv = UV.replace(
         "  sync)\n",
         &format!(
-            "  sync)\n    echo $$ > \"$home/sync-pid\"\n    echo x > '{}'\n    exec sleep 60\n",
+            "  sync)\n    echo $$ > \"$home/sync-pid\"\n    printf x > '{}'\n    exec sleep 60\n",
             started.path().display()
         ),
     );
@@ -289,7 +289,7 @@ fn a_quit_that_cannot_wait_for_any_thread_ends_a_running_uv_sync_by_the_fleet_al
     let uv = UV.replace(
         "  sync)\n",
         &format!(
-            "  sync)\n    echo $$ > \"$home/sync-pid\"\n    echo x > '{}'\n    exec sleep 600\n",
+            "  sync)\n    echo $$ > \"$home/sync-pid\"\n    printf x > '{}'\n    exec sleep 600\n",
             started.path().display()
         ),
     );
@@ -802,7 +802,7 @@ fn held_uv(started: &Fifo, release: &Fifo) -> String {
     UV.replace(
         "  sync)\n",
         &format!(
-            "  sync)\n    echo $$ > \"$home/sync-pid\"\n    echo x > '{}'\n    read go < '{}'\n    : > \"$home/sync-ended\"\n",
+            "  sync)\n    echo $$ > \"$home/sync-pid\"\n    printf x > '{}'\n    read go < '{}'\n    : > \"$home/sync-ended\"\n",
             started.path().display(),
             release.path().display()
         ),
@@ -968,7 +968,7 @@ fn shutdown_returns_only_after_a_sync_nobody_waits_for_has_ended_and_its_childre
         let uv = UV.replace(
             "  sync)\n",
             &format!(
-                "  sync)\n    sleep 60 &\n    echo $! > \"$home/sync-child\"\n    echo $$ > \"$home/sync-pid\"\n    echo x > '{}'\n    wait\n    exit 0 ;;\n  zz)\n",
+                "  sync)\n    sleep 60 &\n    echo $! > \"$home/sync-child\"\n    echo $$ > \"$home/sync-pid\"\n    printf x > '{}'\n    wait\n    exit 0 ;;\n  zz)\n",
                 started.path().display()
             ),
         );

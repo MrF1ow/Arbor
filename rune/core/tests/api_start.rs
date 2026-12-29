@@ -38,7 +38,7 @@ const WORKER: &str = r#"
 line=$(printf '%s\037' "$@"); echo "$line" >> "$here/argv"
 case "$1" in
   check-auth)
-    if [ -e "$here/hold-check" ]; then echo x > 'PIPES/gstarted'; read -r _ < 'PIPES/ggo'; fi
+    if [ -e "$here/hold-check" ]; then printf x > 'PIPES/gstarted'; read -r _ < 'PIPES/ggo'; fi
     if [ -e "$here/out-$3" ]; then echo '{"authenticated":false,"reason":"out"}'; exit 0; fi
     if [ -e "$here/auth-fails" ]; then echo "no answer" >&2; exit 3; fi
     if [ -e "$here/auth-answer" ]; then cat "$here/auth-answer"; else echo '{"authenticated":true,"reason":"","docs_url":""}'; fi
@@ -53,7 +53,7 @@ case "$1" in
     cat "$plan" >> "$here/ran"; echo >> "$here/ran"
     echo '{"type":"run_started"}'
     if mkdir "$here/first" 2>/dev/null; then
-      echo x > 'PIPES/started'; read -r _ < 'PIPES/go'
+      printf x > 'PIPES/started'; read -r _ < 'PIPES/go'
     else
       printf x > 'PIPES/second'  # one byte: a test that waits for several jobs counts them
     fi
@@ -63,7 +63,7 @@ case "$1" in
     text=""; prev=""
     for a in "$@"; do if [ "$prev" = "--from-text-file" ]; then text="$a"; fi; prev="$a"; done
     if [ -n "$text" ] && [ -e "$text" ]; then cat "$text" > "$here/from-text-body"; fi
-    if [ -e "$here/hold-generate" ]; then echo x > 'PIPES/gstarted'; read -r _ < 'PIPES/ggo'; fi
+    if [ -e "$here/hold-generate" ]; then printf x > 'PIPES/gstarted'; read -r _ < 'PIPES/ggo'; fi
     echo '{"type":"run_done"}'
     exit 0 ;;
 esac

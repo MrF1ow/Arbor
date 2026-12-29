@@ -75,7 +75,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::auth_cache::AuthCache;
 use crate::config::Notifier;
@@ -87,8 +87,8 @@ use crate::job_args::{
     owed_sync_args, plan_file_path, update_plan_json, update_sub_args, GenerateArgs,
 };
 use crate::job_hub::{
-    operation_for, queue_reason, queued_line, started_event, CancelOutcome, JobHub, Next,
-    QueueReason,
+    operation_for, queue_reason, queued_line, started_event, CancelOutcome, JobHub, ManualSync,
+    Next, QueueReason,
 };
 use crate::job_lines::{Limits, LineWriter};
 use crate::job_rows::RowStatus;
@@ -771,6 +771,36 @@ impl JobRunner {
     }
 }
 
+/// What Sync now did.
+#[derive(Debug)]
+pub enum ManualRun {
+    /// Jobs run or wait in the library, or it is held: the sync is owed and runs when they end.
+    Deferred { running: usize },
+    /// The library was held for the sync and the worker was asked: its answer, as the bridge gave
+    /// it. The hub has been told how the sync ended, whatever it was.
+    Ran(Result<Value, ApiError>),
+}
+
+impl JobRunner {
+    /// Sync now of the library `root` (the key the hub knows it by): an idle library is held for the
+    /// sync, the worker syncs it, and the hub is told how that ended before the answer is given, so
+    /// that what waited for the sync starts. A worker that fails, is cancelled by the quit or can't
+    /// be started ends the sync as failed, and a sync that panics does too (the held library lets
+    /// itself go when it is dropped), so the library is never left held.
+    ///
+    /// Errors: `Busy` while the library is held for a conflict (Continue or Abort comes first).
+    pub fn sync_now(&self, root: &str) -> Result<ManualRun, ApiError> {
+        match self.inner.hub.begin_manual_sync(root) {
+            ManualSync::Deferred { running } => Ok(ManualRun::Deferred { running }),
+            ManualSync::Refused(message) => Err(ApiError::busy(message)),
+            ManualSync::Begun => {
+                let held = HeldSync::new(self.clone(), root.to_string());
+                Ok(ManualRun::Ran(held.run_manual()))
+            }
+        }
+    }
+}
+
 struct StudyJob {
     root: String,
     course: String,
@@ -894,11 +924,16 @@ impl HeldSync {
             return;
         }
         let args = owed_sync_args(&self.root, kind);
-        let result = runner
-            .inner
-            .bridge
-            .run_json(&args, worker_deadline(&args))
-            .map_err(|error: ApiError| error.message);
+        let result = runner.inner.bridge.run_json(&args, worker_deadline(&args));
+        if let Err(error) = &result {
+            // A sync the bridge refused (the library's remote isn't an allowed address) never
+            // started a worker, so the library keeps its `sync-owed` marker. The reason is put in
+            // the log here; the address in it has its user name and password hidden.
+            if error.kind == ErrorKind::Invalid {
+                runner.inner.log.log(Level::Warn, "sync", &error.message);
+            }
+        }
+        let result = result.map_err(|error: ApiError| error.message);
         hub.note_worker_result(&self.root, result.as_ref().is_ok_and(reports_sync_conflict));
         let run = classify_sync_result(result);
         let root = PathBuf::from(&self.root);
@@ -916,6 +951,18 @@ impl HeldSync {
             });
         }
         self.end(run.outcome);
+    }
+
+    /// Runs the sync the user asked for and gives the worker's answer. The UI is told by that
+    /// answer, so no line is shown for it; a conflict holds the library and any other end releases
+    /// it, as for an owed sync.
+    fn run_manual(mut self) -> Result<Value, ApiError> {
+        let runner = self.runner.clone();
+        let args = owed_sync_args(&self.root, SyncKind::Manual);
+        let result = runner.inner.bridge.run_json(&args, worker_deadline(&args));
+        let run = classify_sync_result(result.clone().map_err(|error| error.message));
+        self.end(run.outcome);
+        result
     }
 
     fn end(&mut self, outcome: SyncOutcome) {

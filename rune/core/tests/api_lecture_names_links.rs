@@ -34,7 +34,7 @@ case "$1" in
   check-auth) echo '{"authenticated":true}' ;;
   update|generate)
     echo '{"type":"run_started"}'
-    if [ -p "$here/job-enter" ]; then echo x > "$here/job-enter"; read x < "$here/job-gate"; fi
+    if [ -p "$here/job-enter" ]; then printf x > "$here/job-enter"; read x < "$here/job-gate"; fi
     echo '{"type":"run_done"}' ;;
   apply-auto-names) echo '[]' ;;
   replace-lecture) echo '{"digest_file":"digests/a.md","removed":{"cards":0,"questions":0,"nodes":0,"progress":0}}' ;;
