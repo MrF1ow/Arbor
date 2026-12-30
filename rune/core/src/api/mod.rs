@@ -415,18 +415,17 @@ pub(crate) fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
         .map_err(|error| ApiError::io(format!("invalid worker json: {error}")))
 }
 
-/// Runs one worker command and gives its answer, with the kind of its error set from its text as
-/// I4 allows for the bridge: see [`worker_error`].
+/// Runs one worker command and gives its answer, with the kind of its error set from its text:
+/// see [`worker_error`].
 pub(crate) fn worker_json(core: &Core, sub: &[String]) -> Result<Value, ApiError> {
     core.bridge()
         .run_json(sub, crate::python::rules::worker_deadline(sub))
         .map_err(worker_error)
 }
 
-/// `error` of the bridge with its kind set from its text, as I4 allows for the Python bridge's
-/// errors: the viewer's refusal is `Invalid` (a role taken away between Core's check and the
-/// worker's), and text that starts "The library is busy" is `Busy`. Any other error keeps the
-/// kind the bridge gave it.
+/// `error` of the bridge with its kind set from its text: the viewer's refusal is `Invalid` (a role
+/// taken away between Core's check and the worker's), and text that starts "The library is busy"
+/// is `Busy`. Any other error keeps the kind the bridge gave it.
 pub(crate) fn worker_error(error: ApiError) -> ApiError {
     if error.kind != crate::error::ErrorKind::Io {
         return error;

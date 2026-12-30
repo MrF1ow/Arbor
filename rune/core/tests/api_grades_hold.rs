@@ -116,6 +116,15 @@ fn quick() -> Timings {
     timings([5, 5, 5])
 }
 
+/// What a shutdown may take in a test that says it does not wait for a look at the disk. One that
+/// waits for it takes the quit's ceiling and the 2 s that Core's threads are waited for after it
+/// (3.35 s with these timings), and one that does not takes milliseconds. The bound is halfway
+/// between: a slow machine has a second more than the ceiling for a good shutdown, and a wait for a
+/// look is still over it by a second.
+fn shutdown_bound() -> Duration {
+    quick().quit_ceiling + Duration::from_secs(1)
+}
+
 /// Retries so long that a lane that waits one out is waiting for the test.
 fn slow() -> Timings {
     timings([3_600_000, 3_600_000, 3_600_000])
@@ -2216,7 +2225,7 @@ fn a_quit_does_not_wait_for_the_looks_of_a_lane_and_of_a_replace_at_a_disk_that_
     // Arbor waits for Core's threads for 2 s past the quit's ceiling: a look it waited for would
     // have kept it that long.
     assert!(
-        took < Duration::from_secs(1),
+        took < shutdown_bound(),
         "the shutdown waited for a look: {took:?}"
     );
     let error = replacing
@@ -2345,7 +2354,7 @@ fn a_quit_does_not_wait_for_the_starts_check_of_a_digest_that_does_not_answer() 
     run.core.shutdown();
     let took = began.elapsed();
     assert!(
-        took < Duration::from_secs(1),
+        took < shutdown_bound(),
         "the shutdown waited for the start's check: {took:?}"
     );
     // The disk answers after Core was shut down: nothing comes of it, and the grade is still held.
@@ -2378,7 +2387,7 @@ fn a_quit_does_not_wait_for_the_starts_look_at_the_class_of_a_queued_grade() {
     run.core.shutdown();
     let took = began.elapsed();
     assert!(
-        took < Duration::from_secs(1),
+        took < shutdown_bound(),
         "the shutdown waited for the start's look: {took:?}"
     );
     looks.open();

@@ -19,7 +19,7 @@ use std::time::Duration;
 use api_support::{link, outside, put, text, THREAD};
 use arbor_core::api::chat::*;
 use arbor_core::events::{CoreEvent, EventSink};
-use arbor_core::{ApiError, Core, ErrorKind};
+use arbor_core::{ApiError, Core, ErrorKind, Timings};
 use common::api_values::UP_X;
 use common::assert_library_is_scratch;
 use common::standin::Fifo;
@@ -1265,11 +1265,29 @@ fn the_provider_is_the_librarys_own_override_then_settings_when_the_call_names_n
 
 // --- the quit ----------------------------------------------------------------------------------
 
+/// A grace that ends in the test. Its time runs from the start of the quit, and so does the quit's
+/// ceiling, so both are long enough for a slow machine to hear what the worker says meanwhile.
+const GRACE_THAT_ENDS: Duration = Duration::from_secs(5);
+
+/// The short waits, with a ceiling that comes after [`GRACE_THAT_ENDS`] when that is the grace.
+fn quit_timings(grace: Duration) -> Timings {
+    let fast = Timings::fast();
+    if grace == GRACE_THAT_ENDS {
+        Timings {
+            quit_ceiling: 2 * GRACE_THAT_ENDS,
+            ..fast
+        }
+    } else {
+        fast
+    }
+}
+
 fn held_for_quit(chat: &str, grace: Duration) -> (Ctx, String) {
     let (setup, root, pipes) = setup(chat);
     let c = start_with(
         Setup {
             quit_grace: Some(grace),
+            timings: Some(quit_timings(grace)),
             ..setup
         },
         root,
@@ -1373,7 +1391,7 @@ fn a_quit_waits_for_an_answer_that_is_going_and_does_not_wait_out_the_grace() {
 
 #[test]
 fn an_answer_still_going_when_the_grace_ends_keeps_its_cut_line_with_the_later_text() {
-    let (c, thread) = held_for_quit(TWO_STEPS, Duration::from_millis(2000));
+    let (c, thread) = held_for_quit(TWO_STEPS, GRACE_THAT_ENDS);
     c.wait_for_delta(&thread, "Hello ");
     c.core().begin_quit();
     assert_eq!(
@@ -1494,4 +1512,106 @@ fn a_quit_during_the_sign_in_check_starts_no_worker_and_leaves_the_note_alone_in
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0]["content"], NOTE);
     assert!(until(WAIT, || c.core().chat_answers_going() == 0));
+}
+
+// --- a key that comes in two pieces of the answer ----------------------------------------------
+
+const SPLIT_KEY: &str = "sk-test-SPLIT-key-999";
+
+/// A key in two pieces, the first said before the pipe `delta1` and the second after `go`; then it
+/// waits on `go2` for good.
+const KEY_IN_TWO_PIECES: &str = r#"
+cat > "$here/request"
+echo '{"type":"chat_delta","delta":"the key: sk-test-SPL"}'
+printf x > 'PIPES/delta1'
+read -r _ < 'PIPES/go'
+echo '{"type":"chat_delta","delta":"IT-key-999 end"}'
+printf x > 'PIPES/delta2'
+read -r _ < 'PIPES/go2'
+echo '{"type":"chat_done","mode":"ask","supported":true,"markdown":"Too late","citations":[]}'
+"#;
+
+/// An answer that is going with a key of its own, held after the first piece.
+fn answering_with_a_key(grace: Duration) -> (Ctx, String) {
+    let store = Arc::new(arbor_core::MemorySecretStore::new());
+    arbor_core::SecretStore::set(&*store, "openai_api", SPLIT_KEY).unwrap();
+    let (setup, root, pipes) = setup(KEY_IN_TWO_PIECES);
+    let c = start_with(
+        Setup {
+            quit_grace: Some(grace),
+            timings: Some(quit_timings(grace)),
+            block_remote_api: false,
+            ..setup.with_secret_store(store)
+        },
+        root,
+        pipes,
+    );
+    let thread = c.thread("Bio", "Q?");
+    let mut args = c.args("Bio", &thread, "Q?");
+    args.provider = Some("openai_api".into());
+    start_chat(c.core(), args).unwrap();
+    c.pipe("delta1").wait(WAIT);
+    c.wait_for_delta(&thread, "the key: sk-test-SPL");
+    (c, thread)
+}
+
+#[test]
+fn a_key_that_comes_in_two_pieces_is_hidden_in_the_cut_line_a_quit_saves_and_the_file_holds_no_key()
+{
+    let (c, thread) = answering_with_a_key(Duration::from_secs(3600));
+    // Both pieces are in, before the quit.
+    c.pipe("go").signal(WAIT);
+    c.pipe("delta2").wait(WAIT);
+    c.wait_for_delta(&thread, "IT-key-999 end");
+
+    c.core().begin_quit();
+
+    let answers = c.answers("Bio", &thread);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["content"], cut_content("the key: *** end"));
+    let saved = String::from_utf8(c.bytes("Bio", &thread)).unwrap();
+    assert!(!saved.contains(SPLIT_KEY), "{saved}");
+    assert!(!saved.contains("SPLIT-key"), "{saved}");
+    // The pieces sent to the window are as the worker said them: the first of them can't tell
+    // that a key has begun.
+    let pieces: Vec<String> = c
+        .events()
+        .all()
+        .into_iter()
+        .filter_map(|e| match e {
+            CoreEvent::ChatDelta { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pieces, ["the key: sk-test-SPL", "IT-key-999 end"]);
+    c.pipe("go2").signal(WAIT);
+    c.wait_for_done(&thread);
+}
+
+#[test]
+fn a_key_that_is_whole_only_once_the_second_piece_is_in_is_hidden_in_the_line_a_refresh_rewrites() {
+    let (c, thread) = answering_with_a_key(GRACE_THAT_ENDS);
+    // The first save has the first piece alone, which holds no key yet.
+    c.core().begin_quit();
+    assert_eq!(
+        c.answers("Bio", &thread)[0]["content"],
+        cut_content("the key: sk-test-SPL")
+    );
+    // The second piece comes after that save, and the key is whole in the text now.
+    c.pipe("go").signal(WAIT);
+    c.pipe("delta2").wait(WAIT);
+    c.wait_for_delta(&thread, "IT-key-999 end");
+    let quitting = {
+        let core = c.run.core.clone();
+        std::thread::spawn(move || core.shutdown())
+    };
+    assert!(until(WAIT, || {
+        c.answers("Bio", &thread)[0]["content"] == cut_content("the key: *** end")
+    }));
+    quitting.join().unwrap();
+
+    let saved = String::from_utf8(c.bytes("Bio", &thread)).unwrap();
+    assert!(!saved.contains(SPLIT_KEY), "{saved}");
+    assert!(!saved.contains("SPLIT-key"), "{saved}");
+    assert_eq!(c.answers("Bio", &thread).len(), 1);
 }

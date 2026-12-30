@@ -62,6 +62,7 @@ use crate::guard;
 use crate::library_paths::{UserArea, UserNames};
 use crate::log::{Level, LogWriter};
 use crate::process::CancelToken;
+use crate::redact::redact_keys;
 use crate::settings::provider_label;
 
 use super::quit::SAVE_WAIT;
@@ -178,8 +179,11 @@ struct Cut {
 
 struct State {
     phase: Phase,
-    /// The text the worker has sent so far.
+    /// The text the worker has sent so far, as it said it: a key that came in two pieces is whole
+    /// here, so every place that stores or gives the text hides `keys` first.
     text: String,
+    /// The forms of the keys the answer's call carries.
+    keys: Vec<String>,
     cut: Option<Cut>,
     /// Set when the phase turns `Closed`, for whoever ends the answer.
     outcome: Option<Outcome>,
@@ -246,9 +250,14 @@ impl Answer {
         })
     }
 
-    /// The line a quit saves: what the answer has, a blank line, the note.
-    fn cut_line(&self, text: &str) -> Value {
-        let text = text.trim_end();
+    /// The line a quit saves: what the answer has with the keys hidden, a blank line, the note.
+    /// The keys are hidden in the joined text, not piece by piece, so one that came in two pieces
+    /// is hidden too. (The pieces sent to the window stay as the worker said them: a key that has
+    /// begun can't be known at the first piece.) Only keys are hidden, so the text of the answer
+    /// is otherwise as the model wrote it.
+    fn cut_line(&self, state: &State) -> Value {
+        let hidden = redact_keys(&state.text, &state.keys);
+        let text = hidden.trim_end();
         let content = if text.is_empty() {
             CUT_SHORT_NOTE.to_string()
         } else {
@@ -263,7 +272,7 @@ impl Answer {
         if state.phase != Phase::Live {
             return;
         }
-        let line = self.cut_line(&state.text);
+        let line = self.cut_line(state);
         match self
             .threads()
             .append_answer(&self.root, &self.course, &self.thread, &line)
@@ -298,7 +307,7 @@ impl Answer {
         if cut.text_len == state.text.len() {
             return;
         }
-        let line = self.cut_line(&state.text);
+        let line = self.cut_line(state);
         match self.threads().replace_answer(
             &self.root,
             &self.course,
@@ -548,6 +557,7 @@ impl Core {
             state: Mutex::new(State {
                 phase: Phase::Live,
                 text: String::new(),
+                keys: Vec::new(),
                 cut: None,
                 outcome: None,
                 told: false,
@@ -605,7 +615,9 @@ impl Inner {
         let label = provider_label(provider);
         let mut said = Said::default();
         let ran = guard::catch_event(&self.log, "answering a chat", || {
-            let mut on_line = |line: &str| self.answer_line(answer, &label, line, &mut said);
+            let mut on_line = |line: &str, keys: &[String]| {
+                self.answer_line(answer, &label, line, keys, &mut said)
+            };
             let result =
                 self.bridge
                     .run_chat(provider, request.as_bytes(), &answer.kill, &mut on_line);
@@ -633,8 +645,16 @@ impl Inner {
         self.end_answer(answer, said.failure);
     }
 
-    /// One line the worker printed.
-    fn answer_line(&self, answer: &Arc<Answer>, label: &str, line: &str, said: &mut Said) {
+    /// One line the worker printed, with the keys of the call hidden from it, and the forms of those
+    /// keys.
+    fn answer_line(
+        &self,
+        answer: &Arc<Answer>,
+        label: &str,
+        line: &str,
+        keys: &[String],
+        said: &mut Said,
+    ) {
         // A line that is not JSON is passed over, as it was.
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
@@ -658,6 +678,9 @@ impl Inner {
                         return;
                     }
                     state.text.push_str(delta);
+                    if state.keys.is_empty() {
+                        state.keys = keys.to_vec();
+                    }
                 }
                 self.sink.send(CoreEvent::ChatDelta {
                     thread: thread(),

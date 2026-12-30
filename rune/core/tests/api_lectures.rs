@@ -36,6 +36,9 @@ case "$1" in
     echo '{"type":"run_done"}' ;;
   sync) echo '{"ok":true,"action":"pushed"}' ;;
   replace-lecture|split-source)
+    if [ "$1" = replace-lecture ] && [ -e "$here/reading-file" ]; then
+      if [ -e "$(cat "$here/reading-file")" ]; then cat "$(cat "$here/reading-file")" > "$here/reading-at-start"; else echo missing > "$here/reading-at-start"; fi
+    fi
     if [ -p "$here/enter" ]; then printf x > "$here/enter"; read x < "$here/gate"; fi
     if [ -e "$here/stderr-$1" ]; then cat "$here/stderr-$1" >&2; fi
     if [ -e "$here/kill-$1" ]; then kill -9 $$; fi
@@ -139,6 +142,9 @@ fn mark_read(run: &Running, root: &Path) {
     .unwrap();
 }
 
+/// The file the reading state is in.
+const READING: &str = ".arbor/users/me@x.org/local/reading.json";
+
 const FLAGS: &str = ".arbor/users/me@x.org/local/source-flags.json";
 
 /// The flags file as the worker's `source_flags.py` writes it, with `entry` for the source.
@@ -151,6 +157,27 @@ fn seed_flags(root: &Path, entry: Value) {
 
 fn flags_json(root: &Path) -> Value {
     serde_json::from_slice(&fs::read(root.join(FLAGS)).unwrap()).unwrap()
+}
+
+/// The names in the folder of the flags file, which holds the file, its lock and nothing a write
+/// leaves behind: no temporary file.
+fn local_names(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(root.join(FLAGS).parent().unwrap())
+        .map(|dir| {
+            dir.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn assert_no_temporary_file(root: &Path) {
+    let names = local_names(root);
+    assert!(
+        names.iter().all(|name| !name.ends_with(".tmp")),
+        "a temporary file is left: {names:?}"
+    );
 }
 
 fn pending() -> Value {
@@ -280,6 +307,7 @@ fn keep_progress_swaps_replace_pending_for_rebuild_and_keeps_the_other_flags() {
         flags_json(&root),
         json!({SOURCE: {"auto_name": true, "rebuild": true, "replace_pending": false}})
     );
+    assert_no_temporary_file(&root);
     assert!(asked(&run).is_empty(), "no worker is asked");
 }
 
@@ -300,7 +328,47 @@ fn keep_progress_leaves_a_source_that_is_not_replace_pending_as_it_is() {
     };
     keep_progress(&run.core, other).unwrap();
 
+    assert_no_temporary_file(&root);
     assert_eq!(fs::read(root.join(FLAGS)).unwrap(), before);
+}
+
+/// A library with no flags file keeps none: a call that has nothing to change makes no file, and
+/// one that fails makes none either, and none leaves a temporary file.
+#[test]
+fn keep_progress_makes_no_flags_file_where_there_was_none_and_leaves_no_temporary_file() {
+    let wait = Duration::from_millis(200);
+    let run = Setup::new()
+        .with_worker(WORKER)
+        .with_timings(Timings {
+            flags_lock: wait,
+            ..Timings::fast()
+        })
+        .start();
+    let root = library(&run, None);
+    assert!(!root.join(FLAGS).exists());
+
+    // Nothing is flagged for this source, so there is nothing to change.
+    keep_progress(&run.core, keep(&root)).unwrap();
+    assert!(!root.join(FLAGS).exists(), "a flags file was made");
+    assert_no_temporary_file(&root);
+
+    // The flags lock is held: the call fails, and makes no file.
+    let lock =
+        fs::File::create(root.join(".arbor/users/me@x.org/local/source-flags.lock")).unwrap();
+    lock.lock().unwrap();
+    keep_progress(&run.core, keep(&root)).unwrap_err();
+    assert!(!root.join(FLAGS).exists(), "a flags file was made");
+    assert_no_temporary_file(&root);
+    drop(lock);
+
+    // The repository lock is held: the call is busy, and makes no file.
+    let held = hold_repo_lock_within(&root, Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    keep_progress(&run.core, keep(&root)).unwrap_err();
+    assert!(!root.join(FLAGS).exists(), "a flags file was made");
+    assert_no_temporary_file(&root);
+    drop(held);
 }
 
 #[test]
@@ -314,6 +382,7 @@ fn keep_progress_works_when_the_digest_is_gone_and_while_a_sync_conflict_holds_t
     keep_progress(&run.core, keep(&root)).unwrap();
 
     assert_eq!(flags_json(&root)[SOURCE]["rebuild"], json!(true));
+    assert_no_temporary_file(&root);
 }
 
 #[test]
@@ -355,6 +424,7 @@ fn keep_progress_with_the_flags_lock_held_fails_and_changes_nothing() {
         json!({"auto_name": false, "rebuild": true, "replace_pending": false}),
         "once the lock is free the call goes through"
     );
+    assert_no_temporary_file(&root);
 }
 
 #[test]
@@ -382,6 +452,7 @@ fn keep_progress_takes_the_repo_lock_first_and_gives_up_busy_when_it_stays_held(
         before,
         "nothing changed"
     );
+    assert_no_temporary_file(&root);
 }
 
 #[test]
@@ -659,6 +730,28 @@ fn a_replace_whose_repo_lock_stays_held_is_busy_and_leaves_the_lecture_read() {
     assert!(read_digests(&run, &root).is_empty());
 }
 
+/// Once the repository lock is won, the lecture is unread before the worker is asked, so what the
+/// worker finds is a lecture nobody has read. (While the lock is not won it is still read: see the
+/// test above.)
+#[test]
+fn a_replace_clears_the_reading_state_once_the_lock_is_won_and_before_the_worker_runs() {
+    let run = start();
+    let root = library(&run, None);
+    mark_read(&run, &root);
+    let file = root.join(READING);
+    assert!(fs::read_to_string(&file).unwrap().contains(DIGEST));
+    // The worker notes what the file holds the moment it starts.
+    fs::write(run.scratch.root.join("reading-file"), text(&file)).unwrap();
+
+    replace_lecture(&run.core, replace(&root)).unwrap();
+
+    let noted = run.scratch.root.join("reading-at-start");
+    let at_start = fs::read_to_string(&noted).expect("the worker did not note the file");
+    assert!(!at_start.contains(DIGEST), "{at_start}");
+    assert_eq!(asked(&run).len(), 1);
+    assert!(read_digests(&run, &root).is_empty());
+}
+
 #[test]
 fn what_the_worker_says_is_read_as_v063_read_it() {
     let run = start();
@@ -704,7 +797,7 @@ fn what_the_worker_says_is_read_as_v063_read_it() {
         (ErrorKind::Io, "worker was stopped")
     );
     fs::remove_file(run.scratch.root.join("kill-replace-lecture")).unwrap();
-    // The viewer's refusal, and "busy", keep the kind I4 gives them.
+    // The viewer's refusal, and "busy", keep the kinds the text of a worker's error gives them.
     fail(&run, key, &format!("{VIEWER_WRITE_DENIED}\n"), 1);
     assert_eq!(
         kind_and_text(&replace_lecture(&run.core, replace(&root)).unwrap_err()),

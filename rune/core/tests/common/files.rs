@@ -67,6 +67,7 @@ impl Lib {
             clock: StepClock::new(),
         };
         lib.git(&["init", "-q"]);
+        super::stop_background_git(&lib.root);
         lib
     }
 

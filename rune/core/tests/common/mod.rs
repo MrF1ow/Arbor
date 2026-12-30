@@ -40,6 +40,24 @@ pub const APP_ID: &str = "com.arbor.app";
 /// Set in the child process of [`run_in_child`]: the scratch folder it works in.
 pub const CHILD_ROOT_ENV: &str = "ARBOR_CORE_TEST_CHILD_ROOT";
 
+/// What a library a test makes has in its own git config so that no commit starts `git
+/// maintenance run --auto --detach`: that makes and removes files in `.git` while a test reads the
+/// tree. It is the library's config and not a global one, so Core's own git calls, their
+/// environment and the libraries Core makes are as they are, and the scratch `HOME` holds nothing
+/// of it.
+pub const NO_BACKGROUND_GIT: &str =
+    "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n\tautoDetach = false\n";
+
+/// Puts [`NO_BACKGROUND_GIT`] in the config of the library at `root`, after what is there.
+pub fn stop_background_git(root: &Path) {
+    use std::io::Write;
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".git").join("config"))
+        .unwrap();
+    config.write_all(NO_BACKGROUND_GIT.as_bytes()).unwrap();
+}
+
 /// A scratch folder with the pieces of a Core run in it. Dropping it deletes everything.
 pub struct Scratch {
     pub dir: TempDir,

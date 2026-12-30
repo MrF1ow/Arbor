@@ -44,8 +44,8 @@ pub(crate) fn failure_message(output: &WorkerOutput) -> String {
 }
 
 /// The error a lecture command's worker ended with: [`failure_message`] as `Io`, and the kinds
-/// I4 reads from the text of a worker's error (the viewer's refusal is `Invalid`, "The library is
-/// busy" is `Busy`).
+/// that come from the text of a worker's error (the viewer's refusal is `Invalid`, "The library
+/// is busy" is `Busy`).
 pub(crate) fn failure(output: &WorkerOutput) -> ApiError {
     worker_error(ApiError::io(failure_message(output)))
 }

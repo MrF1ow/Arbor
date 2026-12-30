@@ -83,6 +83,7 @@ impl Library {
             .status()
             .expect("git runs");
         assert!(status.success());
+        super::stop_background_git(root);
         let course = root.join(COURSE);
         for dir in ["study", "digests", "sources"] {
             fs::create_dir_all(course.join(dir)).unwrap();

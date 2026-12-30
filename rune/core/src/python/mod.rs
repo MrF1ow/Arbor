@@ -773,10 +773,12 @@ impl PythonBridge {
 
     /// The worker of one chat answer: `chat`, with `request` on its standard input, the keys and
     /// addresses of `provider` and no deadline. `on_line` gets each line the worker printed with
-    /// this call's keys hidden. `cancel` ends the call as `Cancelled` and kills the worker's whole
-    /// group (a token set before the call starts nothing). The answer is the worker's own exit
-    /// code, `None` when a signal ended it; what the worker wrote to its standard error and its
-    /// last line are not given, since either can hold the answer.
+    /// this call's keys hidden, and the forms of those keys (none when the call has none), so a
+    /// caller that joins lines can hide a key that came in two of them. `cancel` ends the call as
+    /// `Cancelled` and kills the worker's whole group (a token set before the call starts nothing).
+    /// The answer is the worker's own exit code, `None` when a signal ended it; what the worker
+    /// wrote to its standard error and its last line are not given, since either can hold the
+    /// answer.
     ///
     /// Errors: those of a streamed call that did not get to run to its end (a worker that can't be
     /// started, one a quit or `cancel` ended, a line past the limit), never a failure of the
@@ -786,7 +788,7 @@ impl PythonBridge {
         provider: &str,
         request: &[u8],
         cancel: &CancelToken,
-        on_line: &mut dyn FnMut(&str),
+        on_line: &mut dyn FnMut(&str, &[String]),
     ) -> Result<Option<i32>, ApiError> {
         let env = match self.links() {
             None => WorkerEnv::default(),
@@ -808,7 +810,7 @@ impl PythonBridge {
                 Some(request),
                 &|| cancel.is_cancelled(),
                 cancel,
-                &mut |line, _| on_line(&hider.text(line)),
+                &mut |line, _| on_line(&hider.text(line), &hider.forms),
             )
             .map_err(|e| hider.error(e))?;
         Ok(ended.code)

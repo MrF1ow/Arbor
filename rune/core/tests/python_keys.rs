@@ -207,7 +207,7 @@ fn a_key_is_hidden_in_every_form_in_the_lines_of_a_chat() {
         let bridge = connected(&scratch, WORKER, key);
         let mut lines = Vec::new();
         let code = bridge
-            .run_chat("openai_api", b"{}", &CancelToken::new(), &mut |line| {
+            .run_chat("openai_api", b"{}", &CancelToken::new(), &mut |line, _| {
                 lines.push(line.to_string())
             })
             .unwrap();

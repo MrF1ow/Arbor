@@ -63,15 +63,71 @@ fn run_captured_gives_no_code_for_a_worker_a_signal_ended() {
     assert_eq!((output.code, output.stdout.as_str()), (None, "before\n"));
 }
 
+/// Lets a stand-in that waits on a pipe go on when the test ends, whichever way: a test that fails
+/// leaves none behind. A pipe nobody has open for reading is not opened, and nothing is done.
+struct Release<'a>(&'a Fifo);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut pipe) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(self.0.path())
+        {
+            let _ = pipe.write_all(b"x\n");
+        }
+    }
+}
+
+/// What the call that ran a worker to its end gave, and how long after the worker's own end it
+/// came back. The worker writes to the pipe `ended` as its last act, so the time is counted from
+/// there and not from the start of the call, which also holds the time to start the worker.
+fn returned_after_the_worker_ended(
+    scratch: &Scratch,
+    bridge: &PythonBridge,
+    deadline: Duration,
+) -> (WorkerOutput, Duration) {
+    let ended = Fifo::new(&scratch.root, "ended");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let caller = {
+        let bridge = bridge.clone();
+        std::thread::spawn(move || {
+            let output = bridge.run_captured(&args(&["probe"]), deadline);
+            let _ = tx.send((output, Instant::now()));
+        })
+    };
+    ended.wait(PROMPT);
+    let worker_ended = Instant::now();
+    let (output, returned) = rx
+        .recv_timeout(PROMPT)
+        .expect("the call did not return within a minute of the worker's end");
+    caller.join().unwrap();
+    (
+        output.unwrap(),
+        returned.saturating_duration_since(worker_ended),
+    )
+}
+
+/// How long after the worker's end a call may return, when a child of the worker still holds the
+/// pipes and when none does. The call leaves such a child after a quarter of a second; one that
+/// waited for the pipes would be there until its deadline, which these tests set to 100 s. 20 s
+/// lies between the two, with room for a slow machine.
+const RETURN_BOUND: Duration = Duration::from_secs(20);
+
 #[test]
-fn run_captured_stops_a_worker_that_outlives_its_deadline() {
+fn run_captured_stops_a_worker_that_outlives_its_deadline_and_the_child_that_holds_its_pipes() {
     let scratch = Scratch::new();
     let enter = Fifo::new(&scratch.root, "enter");
     let hold = Fifo::new(&scratch.root, "hold");
-    let _ = &hold;
+    let child_hold = Fifo::new(&scratch.root, "child-hold");
+    let _release = (Release(&hold), Release(&child_hold));
+    // The worker has a child of its own that holds its pipes and waits on a pipe, and waits on
+    // one itself: both are in the worker's group, which a deadline ends whole.
     let bridge = worker(
         &scratch,
-        "echo $$ > \"$here/pid\"\nprintf x > \"$here/enter\"\nread x < \"$here/hold\"\necho late",
+        "echo $$ > \"$here/pid\"\n/bin/sh -c 'read x < \"$1\"' sh \"$here/child-hold\" &\necho $! > \"$here/child\"\nprintf x > \"$here/enter\"\nread x < \"$here/hold\"\necho late",
     );
     let (tx, rx) = std::sync::mpsc::channel();
     let caller = {
@@ -91,29 +147,29 @@ fn run_captured_stops_a_worker_that_outlives_its_deadline() {
         wait_until_dead(pid, Duration::from_secs(10)),
         "the worker is still running"
     );
+    let child = pid_in(&scratch.root.join("child")).expect("the child wrote its process id");
+    assert!(
+        wait_until_dead(child, Duration::from_secs(10)),
+        "the child of the worker is still running"
+    );
 }
 
 #[test]
 fn run_captured_returns_a_moment_after_the_worker_exits_when_a_grandchild_holds_the_pipes() {
     let scratch = Scratch::new();
     let hold = Fifo::new(&scratch.root, "hold");
+    let _release = Release(&hold);
     let bridge = worker(
         &scratch,
-        "/bin/sh -c 'read x < \"$1\"' sh \"$here/hold\" &\necho $! > \"$here/holder\"\necho '{\"ok\":true}'",
+        "/bin/sh -c 'read x < \"$1\"' sh \"$here/hold\" &\necho $! > \"$here/holder\"\necho '{\"ok\":true}'\nprintf x > \"$here/ended\"",
     );
-    let start = Instant::now();
 
-    let output = bridge
-        .run_captured(&args(&["probe"]), Duration::from_secs(100))
-        .unwrap();
+    let (output, after_the_end) =
+        returned_after_the_worker_ended(&scratch, &bridge, Duration::from_secs(100));
 
     // The holder still waits for the pipe `hold`, which only this test writes to: a call that
     // waited for the end of the pipes would be here until its deadline.
-    assert!(
-        start.elapsed() < Duration::from_secs(60),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(after_the_end < RETURN_BOUND, "{after_the_end:?}");
     assert_eq!(
         (output.code, output.stdout.as_str()),
         (Some(0), "{\"ok\":true}\n")
@@ -129,19 +185,13 @@ fn run_captured_returns_a_moment_after_the_worker_exits_when_a_grandchild_holds_
 #[test]
 fn run_captured_returns_at_once_when_a_clean_worker_leaves_no_pipe_holder() {
     let scratch = Scratch::new();
-    let bridge = worker(&scratch, "echo '{\"ok\":true}'");
-    let start = Instant::now();
+    let bridge = worker(&scratch, "echo '{\"ok\":true}'\nprintf x > \"$here/ended\"");
 
-    let output = bridge
-        .run_captured(&args(&["probe"]), Duration::from_secs(100))
-        .unwrap();
+    let (output, after_the_end) =
+        returned_after_the_worker_ended(&scratch, &bridge, Duration::from_secs(100));
 
     assert_eq!(output.stdout, "{\"ok\":true}\n");
-    assert!(
-        start.elapsed() < Duration::from_secs(60),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(after_the_end < RETURN_BOUND, "{after_the_end:?}");
 }
 
 #[test]

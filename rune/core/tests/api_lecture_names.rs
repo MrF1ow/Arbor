@@ -354,7 +354,7 @@ fn apply_auto_names_refused_whole_says_the_workers_own_line_not_the_build_lines(
             "A sync is half done in this library. Finish it first."
         )
     );
-    // The viewer's refusal and "busy" keep the kinds I4 gives a worker's text.
+    // The viewer's refusal and "busy" keep the kinds the text of a worker's error gives them.
     answer(
         &run,
         "apply-auto-names",

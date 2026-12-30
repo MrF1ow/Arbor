@@ -312,6 +312,12 @@ fn a_hold_only_the_hub_knows_of_stops_the_command_that_waits_for_the_lock() {
                     },
                 )
             });
+            // What this shows and what it doesn't: the hold comes after the command is made and
+            // before the lock is let go of, so the check the command makes once it has the lock
+            // must see it. It does not show that the command was waiting by then: the thread has
+            // only started when this returns, and the wait for the lock shows nothing a test can
+            // look at (no log line, no hook), so the hold may come before it begins to wait. A
+            // check made only before the wait is therefore not what this test would catch.
             has_begun.recv().unwrap();
             // The hub hears of a conflict while the command waits, and no session file is
             // there: the lock is still held, so nothing it holds can be let go of first.

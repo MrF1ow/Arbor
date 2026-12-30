@@ -1136,7 +1136,7 @@ fn the_worker_is_not_asked_when_a_file_it_would_read_leads_out_of_the_library() 
     assert!(argv(&run).is_empty());
 }
 
-// --- B150: the files v0.6.3 wrote ---------------------------------------------------------------
+// --- the files v0.6.3 wrote ------------------------------------------------------------------------
 
 #[test]
 fn the_progress_files_are_byte_for_byte_those_v063_wrote_of_the_same_data() {

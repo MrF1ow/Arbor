@@ -713,6 +713,23 @@ fn a_path_that_climbs_above_the_library_and_back_refuses_no_command() {
 /// What Python's reader takes and a strict one refuses, as one more key of an object.
 const ONLY_PYTHON_READS: [&str; 3] = [r#""n": NaN"#, r#""n": 1e400"#, r#""n": "\ud800""#];
 
+/// How deep a key is nested: under, at and past the 128 levels `serde_json` reads.
+const DEPTHS: [usize; 5] = [1, 126, 127, 128, 300];
+
+/// Each one more key a file can have that only Python reads, with a short name for a message: the
+/// three of [`ONLY_PYTHON_READS`], and a value nested [`DEPTHS`] deep.
+fn forms_only_python_reads(depths: &[usize]) -> Vec<(String, String)> {
+    let deep = depths.iter().map(|&depth| {
+        let more = format!(r#""n": {}1{}"#, "[".repeat(depth), "]".repeat(depth));
+        (format!("nested {depth} deep"), more)
+    });
+    ONLY_PYTHON_READS
+        .map(|more| (more.to_string(), more.to_string()))
+        .into_iter()
+        .chain(deep)
+        .collect()
+}
+
 /// The body of a JSON object with one more key, which only Python reads.
 fn only_python_reads(object: &serde_json::Value, more: &str) -> String {
     let body = object.to_string();
@@ -748,7 +765,7 @@ fn a_link_out_named_by_a_file_only_python_reads_is_invalid_path() {
             "E",
         ),
     ];
-    for more in ONLY_PYTHON_READS {
+    for (form, more) in forms_only_python_reads(&DEPTHS) {
         for (file, object, link, commands) in &cases {
             for (which, name, letter) in COMMANDS {
                 if !commands.contains(letter) {
@@ -763,12 +780,12 @@ fn a_link_out_named_by_a_file_only_python_reads_is_invalid_path() {
                     put(&root, "Bio/behind/a.pdf", "pdf");
                     linked_out(&run, &root, link)
                 };
-                put(&root, file, &only_python_reads(object, more));
+                put(&root, file, &only_python_reads(object, &more));
                 let before = common::tree_of(&outside);
 
                 let answer = call(&run.core, &root, which);
 
-                let label = format!("{name} / {file} / {more}");
+                let label = format!("{name} / {file} / {form}");
                 assert_eq!(common::tree_of(&outside), before, "{label}");
                 assert_invalid_path(answer, &label);
                 assert!(asked(&run).is_empty(), "{label}: the worker was asked");
@@ -781,19 +798,20 @@ fn a_link_out_named_by_a_file_only_python_reads_is_invalid_path() {
 /// the flag in a file it can't write back whole, so it says so and asks nothing.
 #[test]
 fn a_refused_name_flagged_in_a_file_only_python_reads_stops_the_auto_names() {
-    for more in ONLY_PYTHON_READS {
+    // Only a value that `serde_json` refuses leaves the file one Core can't write back whole.
+    for (form, more) in forms_only_python_reads(&DEPTHS[2..]) {
         let run = Setup::new().with_worker(WORKER).start();
         let root = library(&run);
         put(&root, "Bio/digests/a.md", "# a..b\n");
-        let body = only_python_reads(&json!({"Bio/a.pdf": {"auto_name": true}}), more);
+        let body = only_python_reads(&json!({"Bio/a.pdf": {"auto_name": true}}), &more);
         let file = format!("{LOCAL}/source-flags.json");
         put(&root, &file, &body);
 
-        let error = call(&run.core, &root, Command::Names).expect_err(more);
+        let error = call(&run.core, &root, Command::Names).expect_err(&form);
 
-        assert_eq!(error.kind, ErrorKind::Io, "{more}");
-        assert!(error.message.contains("damaged"), "{more}: {error:?}");
-        assert!(asked(&run).is_empty(), "{more}: the worker was asked");
+        assert_eq!(error.kind, ErrorKind::Io, "{form}");
+        assert!(error.message.contains("damaged"), "{form}: {error:?}");
+        assert!(asked(&run).is_empty(), "{form}: the worker was asked");
         assert_eq!(fs::read_to_string(root.join(&file)).unwrap(), body);
     }
 }

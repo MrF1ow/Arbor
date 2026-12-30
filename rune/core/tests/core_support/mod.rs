@@ -720,7 +720,7 @@ pub fn set_email(root: &Path, email: Option<&str>) {
             format!("[core]\n\trepositoryformatversion = 0\n[user]\n\temail = {email}\n")
         }
         None => "[core]\n\trepositoryformatversion = 0\n".to_string(),
-    };
+    } + crate::common::NO_BACKGROUND_GIT;
     fs::write(root.join(".git").join("config"), text).unwrap();
 }
 

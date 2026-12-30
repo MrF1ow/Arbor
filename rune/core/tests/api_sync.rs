@@ -1062,6 +1062,73 @@ fn continue_refuses_a_conflict_file_that_no_sync_wrote_and_abort_drops_it() {
     assert_eq!(argv_of(&run, "sync-continue").len(), 2);
 }
 
+/// `doc` with a value nested `depth` deep (Python reads 50,000 levels) as one more key of it, and
+/// one more of the entry of its first file, where one is a list.
+fn with_a_deep_value(mut doc: serde_json::Value, depth: usize) -> String {
+    const MARK: &str = "@deep";
+    doc["extra"] = json!(MARK);
+    if let Some(entry) = doc["files"].get_mut(0).filter(|entry| entry.is_object()) {
+        entry["deep"] = json!(MARK);
+    }
+    let deep = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+    doc.to_string().replace(&format!("\"{MARK}\""), &deep)
+}
+
+/// A session that is deep where nothing is looked at is read as any other: one that is what a sync
+/// writes is gone on with, and one with a field that is wrong is refused whatever the depth. (A
+/// session that is too deep to be read at all was refused before, and is gone on with now.)
+#[test]
+fn a_conflict_file_with_a_deep_value_is_judged_by_the_fields_a_sync_looks_at() {
+    for depth in [1, 126, 127, 128, 300, 50_000] {
+        let (run, root) = held();
+        add_sync_branch(&run.scratch, &root);
+        let r = text(&root);
+        let cont = || sync_continue(&run.core, SyncContinueArgs { root: r.clone() });
+        let wrong = |key: &str, value: serde_json::Value| {
+            let mut doc = session();
+            doc[key] = value;
+            with_a_deep_value(doc, depth)
+        };
+        let without = |key: &str| {
+            let mut doc = session();
+            doc.as_object_mut().unwrap().remove(key);
+            with_a_deep_value(doc, depth)
+        };
+        let refused = [
+            ("another strategy", wrong("strategy", json!("squash"))),
+            ("no branch", without("branch")),
+            ("a branch that is another", wrong("branch", json!("other"))),
+            ("an upstream that is no text", wrong("upstream", json!([1]))),
+            ("files that are no list", wrong("files", json!({}))),
+            (
+                "a file of git's own folder",
+                wrong("files", json!([{"path": ".git/config"}])),
+            ),
+        ];
+        for (what, body) in &refused {
+            put(&root, SESSION, body);
+            let error = cont().expect_err(what);
+            assert_eq!(
+                kind_and_text(&error),
+                (
+                    ErrorKind::Invalid,
+                    "The saved sync conflict can't be used. Abort it, then sync again."
+                ),
+                "{what} at depth {depth}"
+            );
+            assert_eq!(fs::read_to_string(root.join(SESSION)).unwrap(), *body);
+        }
+        assert_eq!(argv_of(&run, "sync-continue").len(), 0, "depth {depth}");
+
+        put(&root, SESSION, &with_a_deep_value(session(), depth));
+        assert!(
+            cont().expect("a good session that is deep").ok,
+            "depth {depth}"
+        );
+        assert_eq!(argv_of(&run, "sync-continue").len(), 1, "depth {depth}");
+    }
+}
+
 /// The conflict file is looked at once nobody else holds the library's lock: a sync at work can
 /// still change it.
 #[test]
