@@ -467,6 +467,31 @@ fn a_viewer_a_stranger_and_a_broken_member_list_are_refused_auto_names_and_renam
 }
 
 #[test]
+fn a_rename_opens_the_watch_window_of_the_library_and_a_refused_one_does_not() {
+    let start = || {
+        Setup::new()
+            .with_worker(WORKER)
+            .with_timings(Timings {
+                watch_ignore: Duration::from_secs(3600),
+                ..Timings::fast()
+            })
+            .start()
+    };
+    let run = start();
+    let root = library(&run, None);
+    assert!(!run.core.watch_window_open(&root));
+    rename_lecture(&run.core, rename(&root, "New")).unwrap();
+    assert!(run.core.watch_window_open(&root), "after a rename");
+    let run = start();
+    let root = library(&run, Some("viewer"));
+    rename_lecture(&run.core, rename(&root, "New")).unwrap_err();
+    assert!(
+        !run.core.watch_window_open(&root),
+        "a refused rename opened one"
+    );
+}
+
+#[test]
 fn an_editor_an_owner_and_a_library_nobody_shares_may_name_and_rename() {
     for role in [Some("editor"), Some("owner"), None] {
         let run = start();

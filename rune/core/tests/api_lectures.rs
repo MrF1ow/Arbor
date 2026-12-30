@@ -235,6 +235,37 @@ fn split_source_asks_the_worker_and_gives_the_move() {
 }
 
 #[test]
+fn replace_and_split_open_the_watch_window_of_the_library_and_a_refused_one_does_not() {
+    let start = || {
+        Setup::new()
+            .with_worker(WORKER)
+            .with_timings(Timings {
+                watch_ignore: Duration::from_secs(3600),
+                ..Timings::fast()
+            })
+            .start()
+    };
+    let run = start();
+    let root = library(&run, None);
+    assert!(!run.core.watch_window_open(&root));
+    replace_lecture(&run.core, replace(&root)).unwrap();
+    assert!(run.core.watch_window_open(&root), "after a Replace");
+    let run = start();
+    let root = library(&run, None);
+    split_source(&run.core, split(&root)).unwrap();
+    assert!(run.core.watch_window_open(&root), "after a split");
+    // A call refused before it moves anything leaves the library's watch believed.
+    let run = start();
+    let root = library(&run, Some("viewer"));
+    replace_lecture(&run.core, replace(&root)).unwrap_err();
+    split_source(&run.core, split(&root)).unwrap_err();
+    assert!(
+        !run.core.watch_window_open(&root),
+        "a refused call opened one"
+    );
+}
+
+#[test]
 fn keep_progress_swaps_replace_pending_for_rebuild_and_keeps_the_other_flags() {
     let run = start();
     let root = library(&run, None);

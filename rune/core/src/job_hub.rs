@@ -201,6 +201,17 @@ struct HubInner {
     ending: HashSet<String>,
     /// The class each job that has not ended works on, for the events about it.
     courses: HashMap<String, String>,
+    /// The study jobs that have not ended (waiting or running), in the order they were submitted:
+    /// what a follow-up looks at to start no second job of a class and skill.
+    studies: Vec<StudyJob>,
+}
+
+/// A study job that has not ended.
+struct StudyJob {
+    id: String,
+    root: String,
+    course: String,
+    skill: String,
 }
 
 /// The events not sent yet, and whether a thread is sending them.
@@ -237,6 +248,7 @@ impl JobHub {
                 announced: HashMap::new(),
                 ending: HashSet::new(),
                 courses: HashMap::new(),
+                studies: Vec::new(),
             }),
             outbox: Mutex::new(Outbox::default()),
             sink,
@@ -408,10 +420,25 @@ impl JobHub {
         if let Some(course) = &course {
             inner.courses.insert(ticket.id.clone(), course.clone());
         }
+        if let LaunchSpec::Study {
+            root,
+            course,
+            skill,
+            ..
+        } = &spec
+        {
+            inner.studies.push(StudyJob {
+                id: ticket.id.clone(),
+                root: root.clone(),
+                course: course.clone(),
+                skill: skill.clone(),
+            });
+        }
         inner.sched.put_spec(&ticket.id, spec);
         let admit = inner.sched.submit(ticket.clone());
         if admit == Admit::Refused {
             inner.courses.remove(&ticket.id);
+            inner.studies.retain(|study| study.id != ticket.id);
         }
         self.settle(&mut inner);
         if matches!(admit, Admit::Queued { .. }) {
@@ -419,6 +446,26 @@ impl JobHub {
         }
         self.flush(inner);
         admit
+    }
+
+    /// The id of a study job of `skill` for the class `course` of `root` that waits or runs, a
+    /// running one before a waiting one; `None` when there is none. A job whose end the hub has
+    /// recorded is not one.
+    pub fn live_study_job(&self, root: &str, course: &str, skill: &str) -> Option<String> {
+        let inner = self.lock();
+        let mine: Vec<&StudyJob> = inner
+            .studies
+            .iter()
+            .filter(|study| {
+                Path::new(&study.root) == Path::new(root)
+                    && study.course == course
+                    && study.skill == skill
+            })
+            .collect();
+        mine.iter()
+            .find(|study| inner.sched.running_ticket(&study.id).is_some())
+            .or(mine.first())
+            .map(|study| study.id.clone())
     }
 
     /// A folder-watch trigger for one class: adds its new files to the class's waiting watch job
@@ -459,6 +506,7 @@ impl JobHub {
         let outcome = inner.sched.finish(id);
         if root.is_some() {
             inner.courses.remove(id);
+            inner.studies.retain(|study| study.id != id);
         }
         let mut next = Next {
             launch: outcome.release,
@@ -738,6 +786,7 @@ impl JobHub {
         }
         let mut inner = self.lock();
         let course = inner.courses.remove(&ticket.id);
+        inner.studies.retain(|study| study.id != ticket.id);
         self.queue(finished_event(ticket, JobStatus::Cancelled, None, course));
         self.flush(inner);
     }
@@ -900,5 +949,51 @@ mod tests {
         assert_eq!(hub.lock().courses.len(), 1, "the cancelled job's class");
         hub.finish("runs");
         assert_eq!(hub.lock().courses.len(), 0, "the ended job's class");
+    }
+
+    /// The name a study job goes by is the text it was started with; a trailing separator is not a
+    /// different library.
+    #[test]
+    fn a_study_job_is_found_by_the_library_whatever_the_trailing_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("library").to_string_lossy().into_owned();
+        let clock = Arc::new(FixedClock(chrono::DateTime::UNIX_EPOCH));
+        let log = LogWriter::with_output(
+            Err(std::io::Error::other("no log in these tests")),
+            "the test log",
+            Level::Debug,
+            clock.clone(),
+            Box::new(|_| {}),
+        );
+        let hub = JobHub::new(1, Arc::new(Nobody), log, clock);
+        let slashed = format!("{root}/");
+        hub.submit(
+            JobTicket {
+                id: "study".to_string(),
+                scope: JobScope::Class {
+                    root: slashed.clone(),
+                    course: "A".to_string(),
+                },
+                selected_at: 1,
+                kind: JobKind::Study,
+                trigger: JobTrigger::Manual,
+            },
+            LaunchSpec::Study {
+                root: slashed,
+                course: "A".to_string(),
+                skill: "flashcards".to_string(),
+                force: false,
+                thorough: false,
+                digests: Vec::new(),
+                model: "m".to_string(),
+                provider: "claude".to_string(),
+                from_text_file: None,
+            },
+        );
+        assert_eq!(
+            hub.live_study_job(&root, "A", "flashcards").as_deref(),
+            Some("study")
+        );
+        assert_eq!(hub.live_study_job(&root, "B", "flashcards"), None);
     }
 }

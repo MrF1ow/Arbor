@@ -364,7 +364,7 @@ impl Grades {
     pub(super) fn library_removed(&self, root: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for lane in state.lanes.iter_mut() {
-            let named = lane.root == root
+            let named = Path::new(&lane.root) == Path::new(root)
                 || lane
                     .key
                     .as_ref()
@@ -2300,5 +2300,25 @@ impl Inner {
         }
         state.unlisted.extend(names.iter().cloned());
         self.grades.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lane_is_marked_as_dropped_whatever_the_trailing_separator_of_either_name() {
+        let grades = Grades::new([Duration::ZERO; 3], &Queue::default());
+        {
+            let mut state = grades.state.lock().unwrap();
+            state.lanes.push(LaneRt::new(1, "/lib/a", "Bio"));
+            state.lanes.push(LaneRt::new(2, "/lib/a/", "Chem"));
+            state.lanes.push(LaneRt::new(3, "/lib/b", "Bio"));
+        }
+        grades.library_removed("/lib/a/");
+        let state = grades.state.lock().unwrap();
+        let dropped: Vec<bool> = state.lanes.iter().map(|lane| lane.dropped).collect();
+        assert_eq!(dropped, [true, true, false]);
     }
 }

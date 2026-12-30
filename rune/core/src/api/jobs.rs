@@ -16,6 +16,7 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use crate::api::paths;
 use crate::api::{
@@ -283,9 +284,18 @@ struct NewJob<'a> {
 
 /// Makes the job's row and hands the job to the runner. The job is withdrawn, and its row ends
 /// cancelled, when Arbor began to quit meanwhile.
-fn make_and_submit(core: &Core, root: &Path, job: NewJob<'_>) -> Result<String, ApiError> {
+fn make_and_submit(
+    core: &Core,
+    root: &Path,
+    job: NewJob<'_>,
+    go: &dyn Fn() -> bool,
+) -> Result<String, ApiError> {
     if core.is_quitting() {
         return Err(ApiError::busy(crate::calls::QUITTING));
+    }
+    // The last look before the row is made: a start whose caller gave up on it makes nothing.
+    if !go() {
+        return Err(ApiError::busy(WITHDRAWN));
     }
     let runner = core.runner();
     let id = runner
@@ -336,7 +346,20 @@ fn make_and_submit(core: &Core, root: &Path, job: NewJob<'_>) -> Result<String, 
 /// library (v0.6.3's text); `NotFound` for a library that is not there; `Auth` with v0.6.3's text for
 /// a provider that is signed out or whose check failed; `Busy` while Arbor quits.
 pub fn start_update(core: &Core, args: StartUpdateArgs) -> Result<Vec<String>, ApiError> {
-    call(core, &START_UPDATE, args, |core, args| {
+    start_update_if(core, args, Arc::new(|| true))
+}
+
+/// [`start_update`] for a caller that may give up on the start while it waits for the sign-in
+/// check: `go` is asked once more for each class, just before its job's row is made, and for a
+/// watch trigger also before its files join the class's waiting watch job. A `false` is `Busy`
+/// [`WITHDRAWN`] with no row made and no file added for that class. Every check and the order of a
+/// start are the same.
+pub(crate) fn start_update_if(
+    core: &Core,
+    args: StartUpdateArgs,
+    go: Go,
+) -> Result<Vec<String>, ApiError> {
+    call(core, &START_UPDATE, (args, go), |core, (args, go)| {
         let picked = if args.selections.is_empty() {
             None
         } else {
@@ -367,8 +390,23 @@ pub fn start_update(core: &Core, args: StartUpdateArgs) -> Result<Vec<String>, A
         let trigger = JobTrigger::from_arg(args.trigger.as_deref());
         let selected_at = job_rows::selected_at(core.clock());
         let mut ids = Vec::new();
+        // Whether files of a class joined a watch job that waits.
+        let mut joined = false;
         for class in classes {
-            if trigger == JobTrigger::Watch
+            let course = class.course.clone();
+            let how = UpdateStart {
+                model: &args.model,
+                provider: &provider,
+                trigger,
+                selected_at,
+                go: &*go,
+            };
+            let watch = trigger == JobTrigger::Watch;
+            // Files that join a waiting watch job are more work for it, as a new job is: they are
+            // asked for like one, before anything is added.
+            let started = if watch && !go() {
+                Err(ApiError::busy(WITHDRAWN))
+            } else if watch
                 && hub.merge_into_queued_watch_job(&root_text, &class.course, &class.selections)
             {
                 library_line(
@@ -379,22 +417,17 @@ pub fn start_update(core: &Core, args: StartUpdateArgs) -> Result<Vec<String>, A
                         class.course
                     ),
                 );
+                joined = true;
                 continue;
-            }
-            let course = class.course.clone();
-            match start_class_update(
-                core,
-                &root,
-                &args.model,
-                &provider,
-                trigger,
-                selected_at,
-                class,
-            ) {
+            } else {
+                start_class_update(core, &root, &how, class)
+            };
+            match started {
                 Ok(id) => ids.push(id),
                 // The jobs that were made go on: their ids are given back and the log says what
-                // failed.
-                Err(error) if !ids.is_empty() => {
+                // failed. So for a start withdrawn after files joined a waiting job: told that the
+                // whole start was withdrawn, the caller would offer those files a second time.
+                Err(error) if !ids.is_empty() || (joined && error.message == WITHDRAWN) => {
                     library_line(core, &root, &format!("Could not start {course}: {error}"));
                     break;
                 }
@@ -431,15 +464,30 @@ fn unbuilt_classes(
         .collect()
 }
 
+/// What every class of one Update start has in common.
+#[derive(Clone, Copy)]
+struct UpdateStart<'a> {
+    model: &'a str,
+    provider: &'a str,
+    trigger: JobTrigger,
+    selected_at: u128,
+    /// Asked once more just before the job's row is made.
+    go: &'a dyn Fn() -> bool,
+}
+
 fn start_class_update(
     core: &Core,
     root: &Path,
-    model: &str,
-    provider: &str,
-    trigger: JobTrigger,
-    selected_at: u128,
+    how: &UpdateStart<'_>,
     class: ClassSelection,
 ) -> Result<String, ApiError> {
+    let UpdateStart {
+        model,
+        provider,
+        trigger,
+        selected_at,
+        go,
+    } = *how;
     let plan_json = sorted_keys(&serde_json::json!({
         "selections": class.selections,
         "courses": [class.course],
@@ -465,6 +513,7 @@ fn start_class_update(
             plan_json: &plan_json,
             spec,
         },
+        go,
     )
 }
 
@@ -507,7 +556,26 @@ pub struct StartStudyJobArgs {
 /// is not there; `Auth` with v0.6.3's text for a provider that is signed out or whose check
 /// failed; `Busy` while Arbor quits.
 pub fn start_study_job(core: &Core, args: StartStudyJobArgs) -> Result<String, ApiError> {
-    call(core, &START_STUDY_JOB, args, |core, args| {
+    start_study_job_if(core, args, Arc::new(|| true))
+}
+
+/// What a start asks, just before it makes a job's row (or adds files to a waiting watch job),
+/// whether it is still wanted. What the caller does about a `false` is its own to judge: the user's
+/// own calls pass one that always says yes.
+pub(crate) type Go = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What a start says when [`Go`] said no: a follow-up that was given up on starts nothing.
+pub(crate) const WITHDRAWN: &str = "Not started: the follow-up that asked for it was given up.";
+
+/// [`start_study_job`] for a caller that may give up on the start while it waits for the sign-in
+/// check: `go` is asked once more just before the job's row is made, and a `false` is `Busy`
+/// [`WITHDRAWN`] with nothing made. Every check and the order of a start are the same.
+pub(crate) fn start_study_job_if(
+    core: &Core,
+    args: StartStudyJobArgs,
+    go: Go,
+) -> Result<String, ApiError> {
+    call(core, &START_STUDY_JOB, (args, go), |core, (args, go)| {
         paths::course(&args.course)?;
         if !STUDY_SKILLS.contains(&args.skill.as_str()) {
             return Err(ApiError::invalid(format!(
@@ -581,6 +649,7 @@ pub fn start_study_job(core: &Core, args: StartStudyJobArgs) -> Result<String, A
                 plan_json: &plan_json,
                 spec,
             },
+            &*go,
         )
     })
 }

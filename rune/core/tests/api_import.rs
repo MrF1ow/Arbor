@@ -16,7 +16,7 @@ use arbor_core::import::ImportChoice::{KeepBoth, Replace, Update};
 use arbor_core::ErrorKind;
 use common::import_world::{digested_manifest, HASH_V1, JOB_RUNNING};
 use common::library_in;
-use core_support::{job_ended, make_repository, submit_update, Running, Setup};
+use core_support::{job_ended, make_repository, submit_update, Running, Setup, WAIT};
 use serde_json::{json, Value};
 
 const WORKER: &str = r#"
@@ -45,7 +45,10 @@ esac
 const SECRET_NAME: &str = "secret-notes-7f3a.pdf";
 
 fn start() -> Running {
-    let (setup, _) = Setup::new().with_library("bio", true);
+    let (setup, root) = Setup::new().with_library("bio", true);
+    // The library is a repository before Core starts: Core names it as it starts, and keeps the
+    // user's email it read from it.
+    make_repository(&root, Some("me@x.org"));
     setup.with_worker(WORKER).start()
 }
 
@@ -190,10 +193,15 @@ fn import_sources_refuses_an_overwrite_while_a_job_runs_in_the_class_and_not_a_k
     let kept = HashMap::from([(update.clone(), KeepBoth)]);
     let imported = import_sources(&run.core, import(&root, &[&update], Some(kept))).unwrap();
     assert_eq!(imported, vec!["lecture-2.pdf"]);
-    // Once the job ends the overwrite goes through.
+    // Once the job ends the overwrite goes through, when Core's own naming of the library, which
+    // follows a job, is done.
     fs::write(run.scratch.root.join("go"), "").unwrap();
     run.events
         .wait_until("the job to end", |events| job_ended(events, &id));
+    assert!(
+        run.core.wait_follow_ups_settled(WAIT),
+        "the library was never named"
+    );
     let imported = import_sources(&run.core, import(&root, &[&update], choices())).unwrap();
     assert_eq!(imported, vec!["lecture.pdf"]);
     assert_eq!(fs::read(root.join("Bio/lecture.pdf")).unwrap(), b"%PDF-v2");

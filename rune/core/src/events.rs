@@ -105,14 +105,20 @@ pub enum CoreEvent {
         message: String,
     },
     Dictation(DictationEvent),
+    /// A line for the activity log about what Core did after a job ended or a file changed: a
+    /// study job it could not start, or a follow-up that took too long. Never a toast.
     FollowUpLog {
         root: PathBuf,
         course: String,
         message: String,
     },
+    /// An auto-naming call ended with something to show: the sources it renamed (each as the path
+    /// it had and the path it has, from the library) and one line for each source it could not
+    /// name, as the worker wrote it. Not sent for a call that renamed and failed nothing.
     AutoNamed {
         root: PathBuf,
         moves: Vec<(PathBuf, PathBuf)>,
+        failures: Vec<String>,
     },
     /// A class's grade queue changed: `unsaved` writes are still waiting, the oldest one
     /// having first failed at `oldest_failed_at`.

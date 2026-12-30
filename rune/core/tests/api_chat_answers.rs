@@ -136,9 +136,11 @@ fn setup(chat: &str) -> (Setup, PathBuf, Pipes) {
 }
 
 fn start_with(setup: Setup, root: PathBuf, pipes: Pipes) -> Ctx {
-    let run = setup.start();
+    // The library is there before Core starts: Core names it as it starts, and reads the user's
+    // email from it.
     make_repository(&root, Some(EMAIL));
     put(&root, "Bio/digests/a.md", "# A\n\nText.\n");
+    let run = setup.start();
     Ctx { run, root, pipes }
 }
 

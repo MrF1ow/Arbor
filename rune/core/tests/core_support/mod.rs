@@ -555,6 +555,10 @@ impl Setup {
                 panic!("a test of dictation uses the fake watcher")
             }
         };
+        // Core names the active library once as it starts, and the library is held for a moment
+        // while it does: a test that acts on the library right away would be refused as busy. The
+        // wait is bounded, for a stand-in that answers nothing.
+        let _ = core.wait_follow_ups_settled(Duration::from_secs(5));
         Ok((self.scratch, events, secrets, core, bridge))
     }
 }

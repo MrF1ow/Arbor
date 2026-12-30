@@ -193,6 +193,9 @@ pub fn import_sources(core: &Core, args: ImportSourcesArgs) -> Result<Vec<String
             paths::component(subfolder, "subfolder")?;
         }
         let root = paths::existing_library(&args.root)?;
+        // The files it stores are not new files for the watch to report: it is not believed until
+        // a while after the import ends.
+        let _window = core.watch_window(&root);
         let root_text = root.to_string_lossy().into_owned();
         let busy = || {
             core.runner()
@@ -211,7 +214,7 @@ pub fn import_sources(core: &Core, args: ImportSourcesArgs) -> Result<Vec<String
             hooks: &hooks,
         };
         let choices = args.choices.clone().unwrap_or_default();
-        import::import_sources(
+        let stored = import::import_sources(
             &ImportRequest {
                 root: &root,
                 course: &args.course,
@@ -220,7 +223,10 @@ pub fn import_sources(core: &Core, args: ImportSourcesArgs) -> Result<Vec<String
                 choices: &choices,
             },
             &setup,
-        )
+        )?;
+        // The library wants a plan for what it holds now, whether or not the folder watch is on.
+        core.imported(&root);
+        Ok(stored)
     })
 }
 

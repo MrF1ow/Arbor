@@ -1027,6 +1027,11 @@ impl PythonBridge {
         deadline: Duration,
     ) -> Result<WorkerOutput, ApiError> {
         self.check_open()?;
+        let deadline = self
+            .inner
+            .cfg
+            .deadline_cap
+            .map_or(deadline, |cap| deadline.min(cap));
         let args = with_now(sub_args, self.now());
         let (code, finished) =
             self.one_shot_ended(&args, env, None, deadline, CAPTURE_DRAIN_GRACE)?;

@@ -212,6 +212,9 @@ pub fn replace_lecture(
         // dropped when the lecture was reset, put back when it was not, however the call ends. A
         // worker that exited 0 has reset it, also when its answer can't be read.
         let hold = core.hold_grades(&args.root, &args.course, &args.digest)?;
+        // The files the worker moves are not new files: the watch is not believed until a while
+        // after the call ends.
+        let _window = core.watch_window(&root);
         let reset = Cell::new(false);
         let answer = run_command_with(
             core,
@@ -259,6 +262,7 @@ pub fn split_source(core: &Core, args: SplitSourceArgs) -> Result<SourceMove, Ap
         assert_can_write(core.git(), &root)?;
         let area = core.user_area(&root)?;
         worker_files::split_source(&root, &area, &args.course, &args.path)?;
+        let _window = core.watch_window(&root);
         let sub = vec![
             "split-source".to_string(),
             "--root".to_string(),
@@ -378,6 +382,31 @@ fn auto_names_result(output: &WorkerOutput) -> Result<AutoNamesResult, ApiError>
     }
 }
 
+/// Whether the worker's answer says that this call moved no file: a list of moves with none in it,
+/// or a refusal that is its own failure lines (exit 1, nothing on standard output). Any other end,
+/// such as an answer that can't be read or a worker that was stopped, may follow moves.
+///
+/// The answer covers this call's own new moves, and no more. The worker first finishes a move that
+/// a killed worker left in its journal, and moves a file back when its commit fails, and lists
+/// neither: a call that did either can still answer `[]`, or fail with only failure lines. The
+/// window is then given back, and the watch's report of those moves is believed. That costs one
+/// plan (a read, one worker call), which finds nothing pending: a finished move carries the file's
+/// path in the manifest and its flags with it, and an undone one puts them back, so nothing starts
+/// and no review opens (see `backend/auto_update.rs`: nothing pending, nothing starts).
+fn answered_moving_nothing(
+    output: &WorkerOutput,
+    result: &Result<AutoNamesResult, ApiError>,
+) -> bool {
+    match result {
+        Ok(done) => done.moves.is_empty(),
+        Err(_) => {
+            output.code == Some(1)
+                && output.stdout.trim().is_empty()
+                && !auto_name_failure_lines(&output.stderr).is_empty()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyAutoNamesArgs {
     pub root: String,
@@ -431,8 +460,22 @@ fn skip_refused_names(core: &Core, root: &Path, flags: &FlagsFile) -> Result<(),
 /// failed is an error carrying those lines.
 ///
 /// A name the worker would give that fails the path check is skipped before any file moves: see
-/// [`skip_refused_names`]. Nobody calls this by itself yet; a caller asks at start and each time the
-/// library goes from busy to idle.
+/// [`skip_refused_names`]. Core asks at start and each time a library goes from busy to idle
+/// after a job ran in it (see the follow-up module of the backend).
+///
+/// The files it moves are Core's own, so the folder watch is not believed about them for the
+/// length of the call and for [`Timings::watch_ignore`](crate::Timings::watch_ignore) after it.
+/// The window is given back only when this call can have made no new move: the library kept the
+/// call out, the call was refused before the worker was asked, or the worker answered that it
+/// moved nothing. Any other end renews it, an error included (a deadline, an answer that can't be
+/// read, a worker that died), because the worker may have moved files before it failed, and a
+/// report of such a move believed would start an Update that costs the user money. v0.6.3 gave
+/// the window back on every error; this is a deliberate difference.
+///
+/// The answer does not cover every file the worker touches: it first finishes a move that a killed
+/// worker left in its journal, and moves a file back when its commit fails, and lists neither. A
+/// call that did either gives the window back too, and the report of those moves is believed once:
+/// one plan, which finds nothing pending (see [`answered_moving_nothing`]).
 ///
 /// Errors: `Invalid` for a viewer of a shared library (v0.6.3's refusal, before anything is asked)
 /// and "Invalid path" for a file the worker would read or write that leads out of the library;
@@ -444,6 +487,16 @@ pub fn apply_auto_names(
     core: &Core,
     args: ApplyAutoNamesArgs,
 ) -> Result<AutoNamesResult, ApiError> {
+    Ok(apply_auto_names_if_taken(core, args)?.unwrap_or_default())
+}
+
+/// [`apply_auto_names`] that says whether the library took the call: `None` when a job, a sync or
+/// a conflict kept it out (nothing was asked of the worker), and `Some` with what the worker named
+/// otherwise, which is empty when there was nothing to name.
+pub(crate) fn apply_auto_names_if_taken(
+    core: &Core,
+    args: ApplyAutoNamesArgs,
+) -> Result<Option<AutoNamesResult>, ApiError> {
     call(core, &APPLY_AUTO_NAMES, args, |core, args| {
         let root = paths::existing_library(&args.root)?;
         assert_can_write(core.git(), &root)?;
@@ -457,9 +510,15 @@ pub fn apply_auto_names(
             "--root".to_string(),
             root_text.clone(),
         ];
-        with_lecture_env(core, |lecture| {
+        // The files it moves are not new files. A window is given back (and never one a later
+        // call opened) only when nothing can have moved: a file the user drops into a class
+        // folder just after a job ended is not one of its moves.
+        let window = core.watch_window(&root);
+        let asked = Cell::new(false);
+        let moved_nothing = Cell::new(false);
+        let outcome = with_lecture_env(core, |lecture| {
             let Some(command) = LibraryCommand::begin(lecture, &root_text) else {
-                return Ok(AutoNamesResult::default());
+                return Ok(None);
             };
             let ran = command.run_after(
                 || {
@@ -468,19 +527,32 @@ pub fn apply_auto_names(
                     check_auto_name_files(&root, &area, &flags)?;
                     skip_refused_names(core, &root, &flags)
                 },
-                || run_captured(core, &sub),
+                || {
+                    asked.set(true);
+                    run_captured(core, &sub)
+                },
             );
             let Some(output) = ran? else {
                 // The library came to be held while the command waited for the lock.
-                return Ok(AutoNamesResult::default());
+                return Ok(None);
             };
             let result = auto_names_result(&output);
+            moved_nothing.set(answered_moving_nothing(&output, &result));
             command.note_result(&match &result {
                 Ok(done) => Ok(serde_json::to_value(&done.moves).unwrap_or_default()),
                 Err(error) => Err(error.clone()),
             });
-            result
-        })
+            result.map(Some)
+        });
+        // Once the worker was asked, any end but its own word that it moved nothing (a deadline,
+        // an answer that can't be read, a worker that died) may follow moves it made, and their
+        // reports are still to come.
+        if asked.get() && !moved_nothing.get() {
+            drop(window);
+        } else {
+            window.lift();
+        }
+        outcome
     })
 }
 
@@ -541,6 +613,7 @@ pub fn rename_lecture(
         assert_can_write(core.git(), &root)?;
         let area = core.user_area(&root)?;
         worker_files::rename_lecture(&root, &area, &args.course, &key)?;
+        let _window = core.watch_window(&root);
         let keep_source_name = Cell::new(false);
         let answer = run_command_with(
             core,

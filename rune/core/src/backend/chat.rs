@@ -436,13 +436,13 @@ impl Answers {
         true
     }
 
-    /// Cancels every answer of the library `root`, as its entry in the settings is written. Waits
-    /// for nothing and asks the disk nothing: a save that drops a library holds the settings lock
-    /// while this runs, and a drive that is gone, a usual reason to drop one, can take minutes to
-    /// say so.
-    pub(super) fn cancel_library(&self, root: &Path) {
+    /// Cancels every answer of the library `root`, which `resolved` is the folder of, once its
+    /// entry has left the settings. The answers are told to end and nothing more of them is saved;
+    /// nothing is waited for. The caller has looked at the disk for `resolved`, and has seen that
+    /// no other entry of the settings is that folder.
+    pub(super) fn cancel_library(&self, root: &Path, resolved: &Path) {
         let mut answers = self.list();
-        answers.retain(|a| a.root == root || a.key.library == root);
+        answers.retain(|a| a.root == root || a.key.library == root || a.key.library == resolved);
         for answer in answers {
             answer.cancel();
         }

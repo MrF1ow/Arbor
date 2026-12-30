@@ -68,7 +68,7 @@
 //! sync belongs to no job, but its events must keep their place among the hub's own `SyncState`
 //! events, and an event given to the sink any other way could overtake one still in the outbox.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,6 +142,15 @@ pub struct JobRunner {
     inner: Arc<Inner>,
 }
 
+/// A library that left the settings: the name the settings gave it, and the name the disk gives
+/// its folder (links resolved), which a job of it may go by as well, and the number of the save
+/// that dropped it (see [`JobRunner::leave`]).
+struct Gone {
+    library: PathBuf,
+    resolved: PathBuf,
+    landed: u64,
+}
+
 struct Inner {
     hub: Arc<JobHub>,
     bridge: PythonBridge,
@@ -157,6 +166,13 @@ struct Inner {
     quitting: AtomicBool,
     /// The jobs the quit cancelled; their end is not notified.
     quit_cancelled: Mutex<HashSet<String>>,
+    /// The libraries that left the settings, by the name their jobs go by (a `Path`, so that the
+    /// spelling of a trailing separator does not matter), each with the name the settings gave
+    /// the library that left, the name the disk gives its folder and the number of the save that
+    /// dropped it: a job of one that is released ends cancelled without starting, and the owed
+    /// sync of one is not run. Held for one read or one write of the map, never with another
+    /// lock.
+    left: Mutex<HashMap<PathBuf, Gone>>,
     /// How many job and sync threads this runner has started and not seen end.
     live: Mutex<usize>,
     /// Signalled when `live` falls to 0.
@@ -215,6 +231,7 @@ impl JobRunner {
                 gate: Mutex::new(()),
                 quitting: AtomicBool::new(false),
                 quit_cancelled: Mutex::new(HashSet::new()),
+                left: Mutex::new(HashMap::new()),
                 live: Mutex::new(0),
                 idle: Condvar::new(),
             }),
@@ -365,6 +382,96 @@ impl JobRunner {
         }
     }
 
+    /// The library the settings name `library`, whose folder the disk names `resolved`, left the
+    /// settings in the save numbered `landed` (the order in which saves landed), and its jobs go
+    /// by the name `root`: no job of it starts and no owed sync of it runs from now on, until
+    /// [`JobRunner::rejoin`]. A name that is marked already keeps the mark of the higher number,
+    /// with that save's own names: a save that marks late, after a newer one has marked the same
+    /// name, leaves the newer mark as it is.
+    pub fn leave(&self, root: &Path, library: &Path, resolved: &Path, landed: u64) {
+        let mut left = locked(&self.inner.left);
+        if left.get(root).is_some_and(|there| there.landed > landed) {
+            return;
+        }
+        left.insert(
+            root.to_path_buf(),
+            Gone {
+                library: library.to_path_buf(),
+                resolved: resolved.to_path_buf(),
+                landed,
+            },
+        );
+    }
+
+    /// The library `name` names is in the settings: every mark that goes by that name, and every
+    /// mark made for a library the settings named that, or whose folder the disk names that, is
+    /// taken back, and its jobs and its syncs go on as any library's do. Only the marks of the
+    /// save numbered `up_to` and of the ones before it are taken back: a newer save may have
+    /// dropped the library again, and what it marked stands. It asks the disk nothing, as the
+    /// settings are locked while it runs.
+    pub fn rejoin(&self, name: &Path, up_to: u64) {
+        locked(&self.inner.left).retain(|root, gone| {
+            gone.landed > up_to || (root != name && gone.library != name && gone.resolved != name)
+        });
+    }
+
+    /// Whether any library is marked as left.
+    pub fn has_left(&self) -> bool {
+        !locked(&self.inner.left).is_empty()
+    }
+
+    fn is_left(&self, root: &Path) -> bool {
+        locked(&self.inner.left).contains_key(root)
+    }
+
+    /// Cancels every job, waiting or running, of the libraries `is_it` says are gone (it answers
+    /// with the name the settings gave the library that left and the name the disk gives its
+    /// folder, or `None`), and marks each name those jobs go by as left (see
+    /// [`JobRunner::leave`]). Returns how many jobs it told to end. A waiting job ends cancelled
+    /// at once; a running one is told to stop as [`JobRunner::cancel`] tells it: its worker looks
+    /// at the cancel file between sources, so a commit that has begun is finished and the job then
+    /// ends cancelled. `is_it` may ask the disk: no lock is held while it runs. Asked once more
+    /// just before each cancel with the name the settings gave the library, `still_gone` keeps a
+    /// library that came back in the meantime from losing a job: the marks this made for it, and
+    /// the older ones, are taken back, and a newer save's stand. `landed` is the number of the
+    /// save that dropped the libraries.
+    ///
+    /// The names the jobs of a library go by that the caller knows (the settings' own and the
+    /// disk's) are marked by the caller before this lists the tickets, so that a job made after the
+    /// list is read is already marked. What this marks is a job's name that the caller does not
+    /// know, which only an existing ticket shows.
+    pub fn cancel_left(
+        &self,
+        is_it: &dyn Fn(&Path) -> Option<(PathBuf, PathBuf)>,
+        still_gone: &dyn Fn(&Path) -> bool,
+        landed: u64,
+    ) -> usize {
+        let hub = &self.inner.hub;
+        let mut tickets = hub.queued_tickets();
+        tickets.extend(hub.read(|sched| {
+            sched
+                .running_ids()
+                .iter()
+                .filter_map(|id| sched.running_ticket(id))
+                .collect::<Vec<_>>()
+        }));
+        let mut told = 0;
+        for ticket in tickets {
+            let root = Path::new(ticket.scope.root());
+            let Some((library, resolved)) = is_it(root) else {
+                continue;
+            };
+            self.leave(root, &library, &resolved, landed);
+            if !still_gone(&library) {
+                self.rejoin(&library, landed);
+                continue;
+            }
+            self.cancel(&ticket.id);
+            told += 1;
+        }
+        told
+    }
+
     /// Tells every running job to stop because the app is quitting. A job released after this ends
     /// cancelled without starting, and one that still waits when the app has gone is closed at the
     /// next start. None of them is notified. Writes to no database.
@@ -445,6 +552,11 @@ impl JobRunner {
         };
         if inner.quitting.load(Ordering::SeqCst) {
             locked(&inner.quit_cancelled).insert(ticket.id.clone());
+            job.finish(JobStatus::Cancelled, -1, Some(CANCELLED_BEFORE_START), None);
+            return;
+        }
+        // A job the hub released after its library left the settings never begins.
+        if self.is_left(Path::new(job.root())) {
             job.finish(JobStatus::Cancelled, -1, Some(CANCELLED_BEFORE_START), None);
             return;
         }
@@ -921,6 +1033,11 @@ impl HeldSync {
             // Not begun, so not ended either: the hub keeps the library held for it, and what the
             // sync would have cleared stays for the next start.
             self.ended = true;
+            return;
+        }
+        // The library left the settings: nothing of it runs. The sync is left owed, and the hold
+        // is let go as this is dropped.
+        if runner.is_left(Path::new(&self.root)) {
             return;
         }
         let args = owed_sync_args(&self.root, kind);
