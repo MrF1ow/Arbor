@@ -436,7 +436,7 @@ fn a_bridge_gives_uv_sync_five_minutes_unless_a_test_says_otherwise() {
     assert_eq!(text.matches("sync_deadline: SYNC_DEADLINE,").count(), 2);
 }
 
-// --- a bridge made for a test starts the real worker only with stand-in tools around it -----------
+// --- a bridge made for a test starts the real worker only with stand-in tools around it ----------
 //
 // The real worker looks for `claude`, `codex` and `grok` on the `PATH` it is given, and a test's
 // `PATH` ends with the one the test binary was started with, where the owner's own tools are. So
@@ -594,7 +594,7 @@ fn a_test_bridge_with_a_stand_in_worker_command_needs_none_of_the_tools() {
     assert_eq!(bridge.run_json(&probe(), PROMPT).unwrap()["ok"], 1);
 }
 
-// --- the stand-ins come first on every path a test bridge gives, whatever was set -------------------
+// --- the stand-ins come first on every path a test bridge gives, whatever was set ----------------
 //
 // A test that sets `PATH` on a test bridge must not put a `claude` ahead of the stand-ins: the check
 // that the stand-ins are there would pass, and the real worker would find the other one. So the
@@ -772,7 +772,7 @@ esac
     }
 }
 
-// --- a call whose token is already cancelled starts nothing ------------------------------------------
+// --- a call whose token is already cancelled starts nothing --------------------------------------
 
 #[test]
 fn a_streamed_call_whose_token_is_already_cancelled_starts_nothing_not_even_uv_sync() {
@@ -794,7 +794,7 @@ fn a_streamed_call_whose_token_is_already_cancelled_starts_nothing_not_even_uv_s
     assert!(!bridge.is_synced());
 }
 
-// --- a cancelled call stops waiting for `uv sync`, and the sync goes on for the others --------------
+// --- a cancelled call stops waiting for `uv sync`, and the sync goes on for the others -----------
 
 /// A `uv` whose `sync` writes `sync-pid`, tells the test it started, waits to be let go, and then
 /// writes `sync-ended` and works (or fails while `sync-fails` is there).
@@ -809,18 +809,19 @@ fn held_uv(started: &Fifo, release: &Fifo) -> String {
     )
 }
 
-type Streamed =
-    std::sync::mpsc::Receiver<(Result<serde_json::Value, arbor_core::ApiError>, Duration)>;
+type Streamed = std::sync::mpsc::Receiver<(
+    Result<serde_json::Value, arbor_core::ApiError>,
+    std::time::Instant,
+)>;
 
-/// A streamed call on a thread of its own. What it answered comes through the channel, with how
-/// long it took from the start of the call.
+/// A streamed call on a thread of its own. What it answered comes through the channel, with when
+/// it came back.
 fn stream_in_thread(bridge: &PythonBridge, token: &arbor_core::process::CancelToken) -> Streamed {
     let (send, receive) = std::sync::mpsc::channel();
     let (bridge, token) = (bridge.clone(), token.clone());
     std::thread::spawn(move || {
-        let start = std::time::Instant::now();
         let call = bridge.run_stream_lines(&probe(), None, &token, &mut |_, _| {});
-        let _ = send.send((call.result, start.elapsed()));
+        let _ = send.send((call.result, std::time::Instant::now()));
     });
     receive
 }
@@ -855,11 +856,13 @@ fn a_streamed_call_that_started_the_sync_comes_back_cancelled_and_the_sync_goes_
     let token = arbor_core::process::CancelToken::new();
     let call = stream_in_thread(&bridge, &token);
     started.wait(PROMPT);
+    let cancelled = std::time::Instant::now();
     token.cancel();
-    let (result, took) = call.recv_timeout(PROMPT).expect("the call came back");
+    let (result, back) = call.recv_timeout(PROMPT).expect("the call came back");
     let error = result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Cancelled, "{error}");
     assert_eq!(error.message, "worker cancelled: probe");
+    let took = back.duration_since(cancelled);
     assert!(took < CANCEL_BACK, "came back after {took:?}");
     // The sync is still running: it was not stopped, and the worker was never started.
     assert!(!bridge.is_synced());
@@ -897,15 +900,14 @@ fn a_streamed_call_that_waits_for_another_callers_sync_comes_back_cancelled_and_
     // The second call is waiting for the sync the first one started (the sync is held, so it can
     // do nothing else); the pause only gives it the time to get that far.
     std::thread::sleep(Duration::from_millis(300));
+    let cancelled = std::time::Instant::now();
     token.cancel();
-    let (result, took) = call.recv_timeout(PROMPT).expect("the call came back");
+    let (result, back) = call.recv_timeout(PROMPT).expect("the call came back");
     let error = result.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Cancelled, "{error}");
     assert_eq!(error.message, "worker cancelled: probe");
-    assert!(
-        took < CANCEL_BACK + Duration::from_millis(300),
-        "came back after {took:?}"
-    );
+    let took = back.duration_since(cancelled);
+    assert!(took < CANCEL_BACK, "came back after {took:?}");
     assert!(
         !first.is_finished(),
         "the other caller's sync was cut short"

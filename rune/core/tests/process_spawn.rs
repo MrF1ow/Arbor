@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use arbor_core::process::env::{is_withheld, AGENT_ENV_VARS, KEY_ENV_VARS};
 use arbor_core::process::{
-    run, CancelToken, Command, End, RunOptions, SpawnError, OUTPUT_LIMIT, STDERR_KEEP,
+    run, CancelToken, Command, End, RunOptions, SpawnError, DRAIN_GRACE, OUTPUT_LIMIT, STDERR_KEEP,
 };
 use common::standin::{
-    is_reaped, pid_exists, pid_in, python, sh, until_written, wait_until_dead, write_exec,
+    is_reaped, pid_exists, pid_in, python, sh, until_written, wait_until_dead, write_exec, Starts,
 };
 use common::{awkward, child_root, run_in_child, Scratch};
 
@@ -651,6 +651,34 @@ fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static)
         .unwrap_or_else(|_| panic!("{what}: the call was still running after {GIVE_UP:?}"))
 }
 
+/// As [`within`], for a call that takes time over each of many lines: it gives up when no line has
+/// come for [`GIVE_UP`], not after a fixed time for them all, which a machine whose short sleeps
+/// run long can exceed. `f` calls what it is given once a line. More than `most` lines fail the test
+/// too, so a call that passes lines for ever is not waited for.
+fn within_lines<T: Send + 'static>(
+    what: &str,
+    most: usize,
+    f: impl FnOnce(&dyn Fn()) -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let came = || {
+            let _ = tx.send(None);
+        };
+        let done = f(&came);
+        let _ = tx.send(Some(done));
+    });
+    let mut lines = 0;
+    loop {
+        match rx.recv_timeout(GIVE_UP) {
+            Ok(Some(done)) => return done,
+            Ok(None) => lines += 1,
+            Err(_) => panic!("{what}: nothing came for {GIVE_UP:?} after {lines} lines"),
+        }
+        assert!(lines <= most, "{what}: more than {most} lines came");
+    }
+}
+
 fn flood_pid(root: &std::path::Path) -> u32 {
     common::read(&root.join("flood-pid"))
         .trim()
@@ -920,8 +948,11 @@ fn lines_held_back_by_the_deadline_end_the_call_as_a_deadline_though_the_child_h
     let many = python(
         &scratch.root,
         "many.py",
-        "import sys\nsys.stdout.write('line\\n' * 1000)",
+        // It ends only once its first line was passed: a child seen to have ended before anything it
+        // wrote was read has all its lines passed, whatever the deadline.
+        "import os, sys, time\nsys.stdout.write('line\\n' * 1000)\nsys.stdout.flush()\ngo = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'go')\nwhile not os.path.exists(go):\n    time.sleep(0.001)",
     );
+    let go = scratch.root.join("go");
     // Some of the lines have to be passed before the deadline for it to hold the rest back: how
     // soon the first comes depends on the machine.
     let passed = Cell::new(false);
@@ -929,10 +960,14 @@ fn lines_held_back_by_the_deadline_end_the_call_as_a_deadline_though_the_child_h
         Duration::from_millis(150),
         || passed.get(),
         |deadline| {
-            let many = many.clone();
+            let (many, go) = (many.clone(), go.clone());
+            let _ = fs::remove_file(&go);
             let result = within("deadline", move || {
                 let mut lines = 0usize;
                 let mut on_line = |_: &[u8]| {
+                    if lines == 0 {
+                        fs::write(&go, "").unwrap();
+                    }
                     lines += 1;
                     std::thread::sleep(Duration::from_millis(5));
                 };
@@ -1024,7 +1059,7 @@ fn a_deadline_that_passes_while_the_lines_of_an_ended_child_are_passed_does_not_
 }
 
 /// The same with more than a read takes: the child wrote 100 KB, a full pipe (64 KiB) of it was
-/// read at once and takes the callback 2.6 s, the child wrote the rest and ended meanwhile, and
+/// read at once and takes the callback 2.6 s or more, the child wrote the rest and ended meanwhile, and
 /// the rest takes the callback longer than the grace.
 #[test]
 fn a_full_pipe_of_lines_left_by_a_child_that_ended_is_passed_whole_however_slow_the_callback_is() {
@@ -1034,19 +1069,21 @@ fn a_full_pipe_of_lines_left_by_a_child_that_ended_is_passed_whole_however_slow_
         "fills-the-pipe.py",
         "import sys, time\nsys.stdout.write('first\\n')\nsys.stdout.flush()\ntime.sleep(0.1)\nfor n in range(1000):\n    sys.stdout.write('%04d ' % n + 'x' * 94 + '\\n')\nsys.stdout.write('RESULT\\n')",
     );
-    let (finished, got, took) = within("a full pipe", move || {
+    let (finished, got, at) = within_lines("a full pipe", 1002, move |came| {
         let mut got: Vec<String> = Vec::new();
+        let mut at: Vec<Instant> = Vec::new();
         let mut on_line = |line: &[u8]| {
+            came();
+            at.push(Instant::now());
             got.push(String::from_utf8_lossy(line).into_owned());
             std::thread::sleep(Duration::from_millis(4));
         };
-        let start = Instant::now();
         let finished = run(
             Command::new(script),
             RunOptions::new().on_line(&mut on_line),
         )
         .unwrap();
-        (finished, got, start.elapsed())
+        (finished, got, at)
     });
     assert!(
         matches!(finished.end, End::Exited(s) if s.success()),
@@ -1060,7 +1097,11 @@ fn a_full_pipe_of_lines_left_by_a_child_that_ended_is_passed_whole_however_slow_
         .iter()
         .enumerate()
         .all(|(n, l)| l.starts_with(&format!("{n:04} "))));
-    assert!(took < GIVE_UP, "{took:?}");
+    // The last 300 lines fit in the pipe, so the child wrote them and ended while the callback was
+    // still at the lines read before them, which take it far longer: they are passed after its end
+    // was seen, and they alone took longer than the grace.
+    let rest = at[1001] - at[701];
+    assert!(rest > DRAIN_GRACE, "{rest:?}");
 }
 
 /// A process the child left behind floods the pipe after the child's own lines: all of the
@@ -1439,7 +1480,10 @@ fn the_limit_allows_exactly_that_much_and_not_one_byte_more() {
 const FEEDERS: usize = 8;
 /// How many such children each of them runs.
 const FEEDS: usize = 150;
-/// How long one of them may take: it takes milliseconds when nobody holds its pipe open.
+/// How long one of them may take once it has started, beyond the slowest start: it takes
+/// milliseconds when nobody holds its pipe open. Between its fork and its program's start another
+/// child holds every descriptor this process has open, so a start can hold a pipe as long as it
+/// takes, and that is the machine's doing.
 const FEED_LIMIT: Duration = Duration::from_secs(2);
 
 #[test]
@@ -1450,13 +1494,16 @@ fn children_started_by_many_threads_at_once_never_inherit_each_others_pipes() {
     let keeper = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || {
+            let mut slowest_start = Duration::ZERO;
             let mut alive = std::collections::VecDeque::new();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let begun = Instant::now();
                 let started = Command::new("sleep")
                     .arg("60")
                     .stdin_pipe()
                     .start()
                     .unwrap();
+                slowest_start = slowest_start.max(begun.elapsed());
                 alive.push_back(started);
                 if alive.len() > 12 {
                     alive.pop_front();
@@ -1464,47 +1511,70 @@ fn children_started_by_many_threads_at_once_never_inherit_each_others_pipes() {
             }
             // Dropping them kills and waits for each group.
             drop(alive);
+            slowest_start
         })
     };
+    // What the machine takes to start a child is not counted: that can be seconds.
+    let starts = Arc::new(Starts::new());
     let feeders: Vec<_> = (0..FEEDERS)
         .map(|n| {
+            let starts = Arc::clone(&starts);
             std::thread::spawn(move || {
-                let mut too_slow = Vec::new();
+                let mut calls = Vec::new();
+                let mut slowest_start = Duration::ZERO;
                 for i in 0..FEEDS {
                     let input = format!("feeder {n} call {i}\n").into_bytes();
                     let begun = Instant::now();
                     let finished = run(
-                        Command::new("cat").stdin_bytes(input.clone()),
+                        Command::new("cat")
+                            .stdin_bytes(input.clone())
+                            .in_fleet(starts.fleet(), false),
                         RunOptions::new().deadline(Duration::from_secs(8)),
                     )
                     .unwrap();
-                    let took = begun.elapsed();
+                    let back = Instant::now();
+                    // One that was never seen ended within a moment of its start.
+                    let started = finished.pid.and_then(|pid| starts.of(pid)).unwrap_or(back);
+                    slowest_start = slowest_start.max(started - begun);
                     let whole = matches!(finished.end, End::Exited(s) if s.success())
                         && finished.stdout == input;
-                    if !whole || took > FEED_LIMIT {
-                        too_slow.push(format!("call {i}: {:?} after {took:?}", finished.end));
-                    }
+                    calls.push((
+                        whole,
+                        back - started,
+                        format!("call {i}: {:?}", finished.end),
+                    ));
                 }
-                too_slow
+                (calls, slowest_start)
             })
         })
         .collect();
-    let begun = Instant::now();
-    let mut bad: Vec<String> = Vec::new();
-    for feeder in feeders {
-        bad.extend(feeder.join().unwrap());
-    }
+    let fed: Vec<_> = feeders.into_iter().map(|f| f.join().unwrap()).collect();
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    keeper.join().unwrap();
+    let slowest_start = fed
+        .iter()
+        .map(|(_, slowest)| *slowest)
+        .fold(keeper.join().unwrap(), Duration::max);
+    let mut bad: Vec<String> = Vec::new();
+    let mut longest = Duration::ZERO;
+    for (calls, _) in fed {
+        let mut in_all = Duration::ZERO;
+        for (whole, took, what) in calls {
+            let late = took.saturating_sub(slowest_start);
+            in_all += late;
+            if !whole || late > FEED_LIMIT {
+                bad.push(format!("{what} after {took:?}"));
+            }
+        }
+        longest = longest.max(in_all);
+    }
     assert!(
         bad.is_empty(),
-        "{} of {} children kept their input open or their output closed late: {bad:?}",
+        "{} of {} children kept their input open or their output closed late (slowest start {slowest_start:?}): {bad:?}",
         bad.len(),
         FEEDERS * FEEDS
     );
     assert!(
-        begun.elapsed() < Duration::from_secs(60),
-        "the whole run took {:?}",
-        begun.elapsed()
+        longest < Duration::from_secs(60),
+        "one thread's children took {longest:?}"
     );
 }

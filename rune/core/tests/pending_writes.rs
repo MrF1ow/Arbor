@@ -109,7 +109,7 @@ fn text(lines: &LogLines) -> String {
     lines.lines().join("\n")
 }
 
-// --- the file ----------------------------------------------------------------------------------------
+// --- the file ------------------------------------------------------------------------------------
 
 #[test]
 fn the_file_is_the_queue_in_the_documented_form_with_its_keys_in_order() {
@@ -242,7 +242,7 @@ fn the_file_is_owner_only_though_its_folder_can_be_read_by_anyone() {
     );
 }
 
-// --- a file that is not there or can't be used -------------------------------------------------------
+// --- a file that is not there or can't be used ---------------------------------------------------
 
 #[test]
 fn a_missing_file_is_an_empty_queue_and_nothing_is_made_or_renamed() {
@@ -643,7 +643,7 @@ fn a_key_the_form_does_not_have_is_logged_by_name_where_it_is_left_out_and_nothi
     assert!(!log.contains("SECRET-ANSWER-TEXT"), "{log}");
 }
 
-// --- a write that fails -------------------------------------------------------------------------------
+// --- a write that fails --------------------------------------------------------------------------
 
 #[test]
 fn a_write_that_fails_is_logged_the_queue_is_kept_and_the_next_change_writes_everything() {
@@ -816,7 +816,7 @@ fn a_change_that_panics_leaves_the_queue_exactly_as_it_was_in_memory_and_in_the_
     assert_eq!(folder.json()["lanes"].as_array().unwrap().len(), 1);
 }
 
-// --- Core's use of the store ---------------------------------------------------------------------------
+// --- Core's use of the store ---------------------------------------------------------------------
 
 /// A Core whose store has a write that could not be saved, because its folder was read-only. The
 /// folder is whole again when the test gets it.
@@ -930,7 +930,7 @@ fn a_core_dropped_without_a_quit_saves_the_queue_too() {
     assert!(until(WAIT, || holds_the_unsaved_write(&file)));
 }
 
-// --- a change that does not return, and a save with nothing to write ------------------------------------
+// --- a change that does not return, and a save with nothing to write -----------------------------
 
 /// A thread that is inside `change`, holding the queue's lock: its closure waits for the sender
 /// that is returned (or for ten seconds). The thread ends when the sender is used or dropped.

@@ -8,7 +8,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use arbor_core::log::{LogOutput, Report, RollingFile, LOG_FILE, MAX_LOG_BYTES, TAIL_CHARS};
-use arbor_core::redact::redact;
+use arbor_core::redact::{key_forms, redact};
 use arbor_core::{log_at, Level, LogWriter};
 
 use common::Scratch;
@@ -299,6 +299,110 @@ fn the_writer_hides_keys_and_url_credentials_in_every_form() {
             "{text:?}"
         );
     }
+}
+
+/// A key as a worker repeats it inside a line of JSON: its quote and its backslash escaped, a line
+/// break written as `\n`.
+#[test]
+fn a_key_is_hidden_as_a_line_of_json_quotes_it() {
+    let scratch = Scratch::new();
+    let log = open(&scratch);
+    log.register_secret("sk-test-quote\"inside\\slash-not-real\n");
+    log.register_secret("sk-test-upper\nlower-not-real");
+    log.log(
+        Level::Info,
+        "m",
+        r#"{"a":"sk-test-quote\"inside\\slash-not-real","b":"sk-test-upper\\nlower-not-real"}"#,
+    );
+    log.log(
+        Level::Info,
+        "m",
+        "sk-test-quote\"inside\\slash-not-real sk-test-upper\nlower-not-real",
+    );
+    assert_eq!(
+        lines(&scratch),
+        vec![
+            "2026-12-23T10:11:12.345Z INFO m {\"a\":\"***\",\"b\":\"***\"}".to_string(),
+            "2026-12-23T10:11:12.345Z INFO m *** ***".to_string(),
+        ]
+    );
+}
+
+/// The forms of a key that the log and the bridge to the worker both hide.
+#[test]
+fn a_key_is_hidden_trimmed_with_its_line_breaks_escaped_and_as_json_and_python_quote_it() {
+    assert!(key_forms("").is_empty());
+    assert!(key_forms(" \n\t ").is_empty());
+    assert_eq!(key_forms("  sk-plain\n"), ["sk-plain"]);
+    assert_eq!(
+        key_forms("sk-a\"b\\c"),
+        ["sk-a\"b\\c", "sk-a\\\"b\\\\c", "sk-a\"b\\\\c"]
+    );
+    assert_eq!(
+        key_forms("sk-a\nb\r\n"),
+        ["sk-a\nb", "sk-a\\nb", "sk-a\\\\nb"]
+    );
+}
+
+/// A key of plain printable ASCII is spelled the same by every tool that writes ASCII, so it gets
+/// the three forms it always had and no more.
+#[test]
+fn a_key_of_printable_ascii_gets_only_its_own_three_forms() {
+    assert_eq!(
+        key_forms("sk-test-plain-not-real"),
+        ["sk-test-plain-not-real"]
+    );
+    assert_eq!(
+        key_forms("sk-a\"b\\c'd"),
+        ["sk-a\"b\\c'd", "sk-a\\\"b\\\\c'd", "sk-a\"b\\\\c'd"]
+    );
+}
+
+/// A character outside printable ASCII is what Python's `json.dumps` (the worker's own), `repr`
+/// of the UTF-8 bytes (what `http.client` prints) and `ascii()` each spell their own way.
+#[test]
+fn a_key_with_a_character_outside_ascii_is_hidden_as_python_writes_it_in_ascii() {
+    assert_eq!(
+        key_forms("sk-a\u{2011}b"),
+        ["sk-a\u{2011}b", "sk-a\\u2011b", "sk-a\\xe2\\x80\\x91b"]
+    );
+    // Above U+FFFF: a pair of \u escapes in json.dumps, one \U in ascii().
+    assert_eq!(
+        key_forms("sk-\u{1F600}"),
+        [
+            "sk-\u{1F600}",
+            "sk-\\ud83d\\ude00",
+            "sk-\\xf0\\x9f\\x98\\x80",
+            "sk-\\U0001f600"
+        ]
+    );
+    // DEL, a character below U+0100, and a line break and a quote with them.
+    assert_eq!(
+        key_forms("sk-\u{7f}\u{e9}\"\n"),
+        [
+            "sk-\u{7f}\u{e9}\"",
+            "sk-\u{7f}\u{e9}\\\"",
+            "sk-\\u007f\\u00e9\\\"",
+            "sk-\\x7f\\xc3\\xa9\"",
+            "sk-\\x7f\\xe9\""
+        ]
+    );
+}
+
+#[test]
+fn a_key_with_a_character_outside_ascii_is_hidden_as_json_dumps_writes_it_in_a_log_line() {
+    let scratch = Scratch::new();
+    let log = open(&scratch);
+    log.register_secret("sk-test-hyphen\u{2011}emoji\u{1F600}-not-real\n");
+    log.log(
+        Level::Info,
+        "m",
+        r#"{"message": "bad key sk-test-hyphen\u2011emoji\ud83d\ude00-not-real"}"#,
+    );
+    assert_eq!(
+        lines(&scratch),
+        vec!["2026-12-23T10:11:12.345Z INFO m {\"message\": \"bad key ***\"}".to_string()]
+    );
 }
 
 /// The redactor on its own, given keys the writer would never register.

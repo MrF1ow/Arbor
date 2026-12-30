@@ -1,10 +1,10 @@
 //! The command line: no arguments opens the window; any argument has to be a headless run
 //! (`--snap`, `--script`, `--tree` and the rest of Rune's headless set) or `--help`. Everything else is
-//! refused with the usage and exit 2 (D32), before a window can open.
+//! refused with the usage and exit 2, before a window can open.
 //!
 //! The judge is Rune's own parser, not a copy of it: a copy drifts (a hand-made one let `--snap=out.png`,
-//! `out.png` and `--theme dark` through to a real window). A build without Rune's `tooling` (D36, a
-//! release build) has no parser to ask, and there every argument is refused.
+//! `out.png` and `--theme dark` through to a real window). A build without Rune's `tooling` (a
+//! release build made without `-F tooling`) has no parser to ask, and there every argument is refused.
 
 use rune::tooling::{dev_tooling_enabled, flags, Args, FlagValue, StartError};
 use std::ffi::OsString;
@@ -44,7 +44,7 @@ fn check_with(args: &[String], tooling: bool) -> Result<Run, String> {
     };
     if !tooling {
         return Err(format!(
-            "unknown argument {first}: this build has no agent tooling (D36), so it takes no arguments"
+            "unknown argument {first}: this build has no agent tooling, so it takes no arguments"
         ));
     }
     match Args::try_parse_from(args.to_vec()) {
@@ -141,7 +141,7 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// D36: a build without Rune's tooling takes no arguments at all, headless ones included.
+    /// A build without Rune's tooling takes no arguments at all, headless ones included.
     #[test]
     fn a_build_without_tooling_refuses_every_argument() {
         assert_eq!(check_with(&[], false), Ok(Run::Window));

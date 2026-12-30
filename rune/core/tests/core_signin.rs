@@ -263,7 +263,7 @@ fn a_check_that_hangs_holds_up_neither_a_save_nor_shutdown() {
     assert_eq!(run.core.background_threads(), 0);
 }
 
-// --- the provider the active library uses ---------------------------------------------------------
+// --- the provider the active library uses --------------------------------------------------------
 
 fn overriding(root: &Path, provider: &str) -> ProviderOverride {
     ProviderOverride {
@@ -452,7 +452,7 @@ fn settle_on(run: &Running, provider: &str) -> (usize, usize) {
     panic!("the refresh never settled: {last:?}");
 }
 
-// --- a change that comes while a check runs ------------------------------------------------------------
+// --- a change that comes while a check runs ------------------------------------------------------
 
 /// A worker whose `check-auth` takes its answer from `auth-answer` when it starts, and, while
 /// `hold` exists, waits for `fifo` once before it gives it.

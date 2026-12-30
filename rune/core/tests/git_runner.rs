@@ -674,7 +674,7 @@ fn real_git_that_needs_an_editor_a_hook_input_or_a_pager_never_waits_for_one() {
     assert!(start.elapsed() < Duration::from_secs(40));
 }
 
-// --- git stopped in the middle of a write leaves no lock behind ------------------------------------
+// --- git stopped in the middle of a write leaves no lock behind ----------------------------------
 //
 // Killed outright, `git add` can't remove `.git/index.lock`, and then every later call fails, the
 // other app's and the user's own too. A stop of `git` (its deadline, a cancel, a quit) asks it to
@@ -708,6 +708,13 @@ fn time_full_add(git: &Git, repo: &Path) -> Duration {
     took
 }
 
+/// How long the machine takes to start `git` and see it end, when it does next to nothing.
+fn time_start(git: &Git) -> Duration {
+    let begun = Instant::now();
+    assert!(git.run(None, &["--version"], &[]).unwrap().success());
+    begun.elapsed()
+}
+
 /// Where in an `add -A` that takes `full` the stops are made.
 fn stop_points(full: Duration) -> Vec<Duration> {
     [8u32, 4, 3, 2]
@@ -739,7 +746,8 @@ fn real_git_stopped_in_the_middle_of_add_by_its_deadline_leaves_no_index_lock_an
     let long = Git::for_test(&scratch.root, Duration::from_secs(120));
     // The first run reads every file from the disk; the time that matters is a warm one.
     time_full_add(&long, &repo);
-    let full = time_full_add(&long, &repo);
+    // A deadline counts from when `git` has started, so its start is no part of the time here.
+    let full = time_full_add(&long, &repo).saturating_sub(time_start(&long));
     let mut stopped = 0;
     for at in stop_points(full) {
         let git = Git::for_test(&scratch.root, at);
@@ -820,7 +828,7 @@ fn a_git_whose_token_is_already_cancelled_is_never_started() {
     assert_eq!(started, 0, "git was started for a cancelled call");
 }
 
-// --- a quit: which `git` is let finish ---------------------------------------------------------------------
+// --- a quit: which `git` is let finish -----------------------------------------------------------
 
 #[test]
 fn only_a_git_that_changes_the_library_is_one_a_quit_lets_finish() {

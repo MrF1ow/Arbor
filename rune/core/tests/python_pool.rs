@@ -536,7 +536,8 @@ fn the_server_gets_a_providers_key_in_the_request_and_never_in_its_own_environme
     let bridge = world.bridge(
         r#"
 own = sorted(k for k in os.environ if "KEY" in k or "ALLOW_REMOTE" in k or k == "CLAUDECODE")
-serve(lambda req: answer(req, json.dumps({"own": own, "request": req["env"]}) + "\n"))
+exact = lambda req: req["env"].get("ARBOR_OPENAI_API_KEY") == "sk-test-arbor-not-a-real-key"
+serve(lambda req: answer(req, json.dumps({"own": own, "request": req["env"], "key_is_exact": exact(req)}) + "\n"))
 "#,
     );
     let store = MemorySecretStore::new();
@@ -548,10 +549,10 @@ serve(lambda req: answer(req, json.dumps({"own": own, "request": req["env"]}) + 
         .run_json(&args(&["list-models", "--provider", "openai_api"]), PROMPT)
         .unwrap();
     assert_eq!(value["own"], serde_json::json!([]));
-    assert_eq!(
-        value["request"]["ARBOR_OPENAI_API_KEY"],
-        "sk-test-arbor-not-a-real-key"
-    );
+    // The server got the key exactly as it is kept; the answer, which the call hides keys in,
+    // has it as `***`.
+    assert_eq!(value["key_is_exact"], true);
+    assert_eq!(value["request"]["ARBOR_OPENAI_API_KEY"], "***");
     assert_eq!(value["request"]["ARBOR_ALLOW_REMOTE_API"], "1");
     // The same call with remote APIs blocked sends no key at all.
     connect(&bridge, &world, Arc::new(MemorySecretStore::new()), true);

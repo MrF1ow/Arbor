@@ -264,7 +264,7 @@ fn a_title_read_while_the_active_library_is_switched_is_not_served_for_the_libra
     }
 }
 
-// --- the git email --------------------------------------------------------------------------------
+// --- the git email -------------------------------------------------------------------------------
 
 fn dirname(run: &Running, root: &Path) -> String {
     run.core.user_area(root).unwrap().dirname().to_string()

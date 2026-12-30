@@ -1,9 +1,12 @@
 //! Stand-in programs for tests: small scripts written into a scratch folder.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arbor_core::process::Fleet;
@@ -122,6 +125,57 @@ pub fn until_written<T>(
             "the stand-in wrote nothing even with {deadline:?}"
         );
         deadline *= 2;
+    }
+}
+
+/// Notes when each child of a fleet had started. For a test of how long something takes after a
+/// child's start: how long the start itself takes is the machine's doing and can be seconds. A
+/// moment is noted when the child is first seen in the fleet, which is a little after its start.
+pub struct Starts {
+    fleet: Fleet,
+    seen: Arc<Mutex<HashMap<u32, Instant>>>,
+    done: Arc<AtomicBool>,
+}
+
+impl Starts {
+    pub fn new() -> Starts {
+        let starts = Starts {
+            fleet: Fleet::new(),
+            seen: Arc::default(),
+            done: Arc::default(),
+        };
+        let (fleet, seen, done) = (
+            starts.fleet.clone(),
+            starts.seen.clone(),
+            starts.done.clone(),
+        );
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                let groups = fleet.groups();
+                let now = Instant::now();
+                for pid in groups {
+                    seen.lock().unwrap().entry(pid).or_insert(now);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        starts
+    }
+
+    /// The fleet to start the children in.
+    pub fn fleet(&self) -> &Fleet {
+        &self.fleet
+    }
+
+    /// When `pid` had started; `None` for a child that ended before it was seen.
+    pub fn of(&self, pid: u32) -> Option<Instant> {
+        self.seen.lock().unwrap().get(&pid).copied()
+    }
+}
+
+impl Drop for Starts {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
     }
 }
 

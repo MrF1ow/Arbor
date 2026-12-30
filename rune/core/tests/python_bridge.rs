@@ -44,6 +44,17 @@ import json, os, sys
 print(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ), "stdin": sys.stdin.read()}))
 "#;
 
+/// [`REPORT`], and whether the key the worker got is exactly [`KEY`].
+fn report_with_key_check() -> String {
+    format!(
+        r#"
+import json, os, sys
+print(json.dumps({{"argv": sys.argv[1:], "env": dict(os.environ), "stdin": sys.stdin.read(),
+                  "key_is_exact": os.environ.get("ARBOR_OPENAI_API_KEY") == "{KEY}"}}))
+"#
+    )
+}
+
 fn connect(
     bridge: &PythonBridge,
     scratch: &Scratch,
@@ -434,7 +445,7 @@ fn a_bridge_that_is_not_connected_passes_no_key_and_no_address() {
 #[test]
 fn openai_env_pair_uses_memory_store_and_not_argv() {
     let scratch = Scratch::new();
-    let bridge = worker(&scratch, REPORT);
+    let bridge = worker(&scratch, &report_with_key_check());
     let store = MemorySecretStore::new();
     store.set("openai_api", KEY).unwrap();
     connect(
@@ -447,7 +458,10 @@ fn openai_env_pair_uses_memory_store_and_not_argv() {
     let seen = bridge
         .run_json(&args(&["list-models", "--provider", "openai_api"]), PROMPT)
         .unwrap();
-    assert_eq!(seen["env"]["ARBOR_OPENAI_API_KEY"], KEY);
+    // The worker got the key exactly as it is kept; the answer, which the call hides keys in,
+    // has it as `***`.
+    assert_eq!(seen["key_is_exact"], true);
+    assert_eq!(seen["env"]["ARBOR_OPENAI_API_KEY"], "***");
     assert_eq!(seen["env"]["ARBOR_ALLOW_REMOTE_API"], "1");
     // The key is in the environment of this call only, and in no argument.
     for arg in seen["argv"].as_array().unwrap() {
@@ -653,6 +667,13 @@ fn a_stream_can_be_stopped_and_its_whole_group_dies() {
         })
     };
     started.wait(PROMPT);
+    // The worker wrote its line before it said so, but the call may not have read it yet, and a
+    // cancel passes no line on.
+    let begun = Instant::now();
+    while lines.lock().unwrap().is_empty() {
+        assert!(begun.elapsed() < PROMPT, "the line was never passed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     token.cancel();
     let call = thread.join().unwrap();
     let error = call.result.unwrap_err();

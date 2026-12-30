@@ -8,6 +8,8 @@ One command here uses your normal `HOME`: the Claude Code pre-check in section 4
 
 Never run `arbor-rune` (the bundled one included) without `--snap`, `--script` or `--tree`: without one it opens a window on your screen. Never `open` the app. A live run is headless.
 
+Run every command here from the root of the repo.
+
 Build the app first, in your normal shell, where cargo and the toolchain work:
 
 ```sh
@@ -48,7 +50,7 @@ cat > "$SETTINGS_DIR/settings.json" <<EOF
   "knowledge_roots": [{"path": "$SCRATCH/library", "kind": "personal", "name": "Live run"}],
   "active_root": "$SCRATCH/library",
   "provider_id": "claude",
-  "model_id": "claude-haiku-5-5"
+  "model_id": "claude-sonnet-5-5"
 }
 EOF
 ```
@@ -63,13 +65,13 @@ Run `arbor-rune` under a clean environment, not your session's. Variables such a
 
 ```sh
 LIVE=(false)                                     # until the next lines set it, a command under it just fails
-CLAUDE=$(command -v claude)                      # the real claude CLI, not a wrapper that picks an account
+CLAUDE=$(command -v claude)                      # must be the claude CLI itself, not a wrapper that picks an account
 CLAUDE_DIR=$(dirname "${CLAUDE:?claude is not installed: stop here, the live run is not possible}")
 LIVE=(env -i HOME="$LIVE_HOME" PATH="${CLAUDE_DIR:?}:/usr/bin:/bin:/usr/sbin:/sbin" USER="$(id -un)"
   TERM=xterm-256color LANG=en_US.UTF-8 GIT_CONFIG_GLOBAL="$GIT_CONFIG_GLOBAL")
 ```
 
-Every command below except the pre-check starts with `"${LIVE[@]}"`: the command under the scratch environment. It is an array, not a function, so a command started with `&` is the process itself and `$!` is its PID. If the `CLAUDE_DIR` line printed its message, `claude` is missing: stop.
+Every command below except the pre-check starts with `"${LIVE[@]}"`: the command under the scratch environment. Its `PATH` holds the whole folder `claude` is in, other tools there included. It is an array, not a function, so a command started with `&` is the process itself and `$!` is its PID. If the `CLAUDE_DIR` line printed its message, `claude` is missing: stop.
 
 ## 3. Claude Code has no login under the scratch `HOME`
 
@@ -83,7 +85,7 @@ That is expected. It means the app can start and draw in a live run, but anythin
 
 ## 4. The pre-check
 
-This shows that the `claude` CLI on this Mac is installed, signed in and answering. It uses your normal login, by the owner's choice, because that login is in the Keychain. It runs `claude` alone, never the app, in an empty folder and without your session's variables:
+This shows that the `claude` CLI on this Mac is installed, signed in and answering. It uses your normal login, by the owner's choice, because that login is in the Keychain, which a scratch `HOME` can't see. It runs `claude` alone, never the app, in an empty folder and without your session's variables:
 
 ```sh
 mkdir "$SCRATCH/pre-check"

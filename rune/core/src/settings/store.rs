@@ -51,6 +51,8 @@ pub struct Saved {
     /// The settings the file held just before; the defaults if it held none.
     pub previous: Settings,
     /// Libraries that were listed, in the file or when this app last read it, and no longer are.
+    /// Only reported: nothing in Core reads it yet, so what belongs to a removed library (its jobs,
+    /// chat answers, search connection and queued grades) is not ended by a save.
     pub removed_roots: Vec<String>,
 }
 

@@ -62,7 +62,7 @@ use crate::process::{
     run, size_text, CancelToken, Command, End, Finished, Fleet, RunOptions, Sequence, SpawnError,
     Started, DRAIN_GRACE, OUTPUT_LIMIT,
 };
-use crate::redact::{redact, redact_keys};
+use crate::redact::{key_forms, redact, redact_keys};
 use crate::secrets::SecretStore;
 use crate::settings::Settings;
 use crate::worker_env::{
@@ -664,7 +664,9 @@ impl PythonBridge {
     // --- calls ---------------------------------------------------------------------------
 
     /// Runs one worker command and returns its JSON answer. `deadline` is how long it may take;
-    /// [`rules::worker_deadline`] has v0.6.3's for each command.
+    /// [`rules::worker_deadline`] has v0.6.3's for each command. This call's keys are hidden in
+    /// the answer (in its strings and field names) and in an error's text; an answer that holds
+    /// none is as the worker printed it.
     pub fn run_json(&self, sub_args: &[String], deadline: Duration) -> Result<Value, ApiError> {
         self.call_json(sub_args, deadline).result
     }
@@ -686,8 +688,8 @@ impl PythonBridge {
 
     /// Runs one worker command that prints a line of JSON per event, calls `on_line` for each as
     /// it arrives and returns the last JSON line, as [`PythonBridge::run_json`] would. There is
-    /// no deadline, as in v0.6.3. See [`PythonBridge::run_stream_lines`] to keep the raw lines
-    /// and to stop the run.
+    /// no deadline, as in v0.6.3. The events and the answer have this call's keys hidden (see
+    /// [`PythonBridge::run_stream_lines`]). That one also gives the lines, and stops the run.
     pub fn run_stream(
         &self,
         sub_args: &[String],
@@ -699,11 +701,13 @@ impl PythonBridge {
         .result
     }
 
-    /// The streamed run in full: `on_line` gets each line as the worker printed it and as an
-    /// event; `cancel` ends the call as `Cancelled` and kills the worker's whole group if it is
-    /// running (a token set before the call starts nothing, `uv sync` included, and one set while
-    /// the call waits for `uv sync` ends the wait within about 50 ms and leaves the sync running
-    /// for the others); `stdin` is what the worker reads, for `chat`.
+    /// The streamed run in full: `on_line` gets each line as the worker printed it and as an event,
+    /// with this call's keys hidden in both (a line that holds none is exactly as the worker
+    /// printed it, and so is its event), as are they in the answer's strings and field names and in
+    /// an error's text; `cancel` ends the call as `Cancelled` and kills the worker's whole group if
+    /// it is running (a token set before the call starts nothing, `uv sync` included, and one set
+    /// while the call waits for `uv sync` ends the wait within about 50 ms and leaves the sync
+    /// running for the others); `stdin` is what the worker reads, for `chat`.
     pub fn run_stream_lines(
         &self,
         sub_args: &[String],
@@ -712,9 +716,19 @@ impl PythonBridge {
         on_line: &mut dyn FnMut(&str, WorkerEvent),
     ) -> Call {
         let (env, denied) = self.env_for(sub_args);
+        let hider = Hider::of(&env);
+        let mut hidden_line = |line: &str, event: WorkerEvent| {
+            let hidden = hider.text(line);
+            if hidden == line {
+                on_line(line, event);
+            } else {
+                on_line(&hidden, WorkerEvent::parse(&hidden));
+            }
+        };
         let result = self
-            .stream_with_env(sub_args, &env, stdin, cancel, on_line)
-            .map_err(|e| hide_keys(e, &env));
+            .stream_with_env(sub_args, &env, stdin, cancel, &mut hidden_line)
+            .map(|value| hider.value(value))
+            .map_err(|e| hider.error(e));
         Call { result, denied }
     }
 
@@ -734,7 +748,7 @@ impl PythonBridge {
         on_line: &mut dyn FnMut(&str),
     ) -> Result<StreamEnd, ApiError> {
         let (env, _) = self.env_for(sub_args);
-        let hide = |text: &str| hide_in_text(text, &env);
+        let hider = Hider::of(&env);
         let mut last_line = String::new();
         let ended = self
             .stream_ended(
@@ -744,16 +758,16 @@ impl PythonBridge {
                 stop_waiting,
                 &CancelToken::new(),
                 &mut |line, _| {
-                    let line = hide(line);
+                    let line = hider.text(line);
                     on_line(&line);
                     last_line = line;
                 },
             )
-            .map_err(|e| hide_keys(e, &env))?;
+            .map_err(|e| hider.error(e))?;
         Ok(StreamEnd {
             code: ended.code,
             last_line,
-            stderr: hide(&ended.stderr),
+            stderr: hider.text(&ended.stderr),
         })
     }
 
@@ -786,6 +800,7 @@ impl PythonBridge {
                 worker_env_for_provider_id(provider, &keys, &settings)
             }
         };
+        let hider = Hider::of(&env);
         let ended = self
             .stream_ended(
                 &["chat".to_string()],
@@ -793,9 +808,9 @@ impl PythonBridge {
                 Some(request),
                 &|| cancel.is_cancelled(),
                 cancel,
-                &mut |line, _| on_line(&hide_in_text(line, &env)),
+                &mut |line, _| on_line(&hider.text(line)),
             )
-            .map_err(|e| hide_keys(e, &env))?;
+            .map_err(|e| hider.error(e))?;
         Ok(ended.code)
     }
 
@@ -819,9 +834,11 @@ impl PythonBridge {
 
     fn call(&self, sub_args: &[String], stdin: Option<&[u8]>, deadline: Duration) -> Call {
         let (env, denied) = self.env_for(sub_args);
+        let hider = Hider::of(&env);
         let result = self
             .json_with_env(sub_args, &env, stdin, deadline)
-            .map_err(|e| hide_keys(e, &env));
+            .map(|value| hider.value(value))
+            .map_err(|e| hider.error(e));
         Call { result, denied }
     }
 
@@ -1016,10 +1033,18 @@ impl PythonBridge {
         deadline: Duration,
     ) -> Result<WorkerOutput, ApiError> {
         let (env, _) = self.env_for(sub_args);
-        self.captured_with_env(sub_args, &env, deadline)
-            .map_err(|e| hide_keys(e, &env))
+        let hider = Hider::of(&env);
+        let output = self
+            .captured_with_env(sub_args, &env, deadline)
+            .map_err(|e| hider.error(e))?;
+        Ok(WorkerOutput {
+            stdout: hider.text(&output.stdout),
+            stderr: hider.text(&output.stderr),
+            code: output.code,
+        })
     }
 
+    /// What [`PythonBridge::run_captured`] gives, with no key hidden yet.
     fn captured_with_env(
         &self,
         sub_args: &[String],
@@ -1036,8 +1061,8 @@ impl PythonBridge {
         let (code, finished) =
             self.one_shot_ended(&args, env, None, deadline, CAPTURE_DRAIN_GRACE)?;
         Ok(WorkerOutput {
-            stdout: hide_in_text(&String::from_utf8_lossy(&finished.stdout), env),
-            stderr: hide_in_text(&String::from_utf8_lossy(&finished.stderr), env),
+            stdout: String::from_utf8_lossy(&finished.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&finished.stderr).into_owned(),
             code,
         })
     }
@@ -1245,33 +1270,60 @@ struct Ended {
     code: Option<i32>,
 }
 
-/// The keys `env` carries, in the order it has them.
-fn key_values(env: &WorkerEnv) -> Vec<String> {
-    env.pairs()
-        .iter()
-        .filter(|(name, _)| name.ends_with("_API_KEY"))
-        .map(|(_, value)| value.clone())
-        .collect()
+/// The keys one call carries, in every form [`key_forms`] gives, and what hides them from what the
+/// call hands back. A key never reaches a line, an event, an answer or an error text; a text that
+/// holds none stays as it was, byte for byte.
+struct Hider {
+    forms: Vec<String>,
 }
 
-/// `text` with every key the call carried replaced by `***`, and nothing else changed.
-fn hide_in_text(text: &str, env: &WorkerEnv) -> String {
-    let keys = key_values(env);
-    if keys.is_empty() {
-        return text.to_string();
+impl Hider {
+    fn of(env: &WorkerEnv) -> Hider {
+        let forms = env
+            .pairs()
+            .iter()
+            .filter(|(name, _)| name.ends_with("_API_KEY"))
+            .flat_map(|(_, value)| key_forms(value))
+            .collect();
+        Hider { forms }
     }
-    redact_keys(text, &keys)
-}
 
-/// `error` with every key the call carried replaced by `***`. No error text holds a key, even
-/// when the worker echoes one in its own message.
-fn hide_keys(error: ApiError, env: &WorkerEnv) -> ApiError {
-    let keys = key_values(env);
-    if keys.is_empty() {
-        return error;
+    /// `text` with every key the call carried replaced by `***`, and nothing else changed.
+    fn text(&self, text: &str) -> String {
+        if self.forms.is_empty() {
+            return text.to_string();
+        }
+        redact_keys(text, &self.forms)
     }
-    ApiError {
-        kind: error.kind,
-        message: redact(&error.message, &keys),
+
+    /// `error` with every key the call carried replaced by `***`. No error text holds a key, even
+    /// when the worker echoes one in its own message.
+    fn error(&self, error: ApiError) -> ApiError {
+        if self.forms.is_empty() {
+            return error;
+        }
+        ApiError {
+            kind: error.kind,
+            message: redact(&error.message, &self.forms),
+        }
+    }
+
+    /// `value` with every key in a string of it, or in the name of a field, replaced by `***`.
+    /// The strings are what the JSON says, with its escapes undone.
+    fn value(&self, value: Value) -> Value {
+        if self.forms.is_empty() {
+            return value;
+        }
+        match value {
+            Value::String(text) => Value::String(self.text(&text)),
+            Value::Array(items) => Value::Array(items.into_iter().map(|v| self.value(v)).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, v)| (self.text(&name), self.value(v)))
+                    .collect(),
+            ),
+            other => other,
+        }
     }
 }

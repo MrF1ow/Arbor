@@ -213,6 +213,37 @@ fn a_key_being_saved_is_hidden_from_the_log_and_from_the_error() {
     assert!(!log.contains(KEY));
 }
 
+/// A store whose error quotes the key the way a line of JSON or a Python error does.
+struct QuotingStore;
+
+impl SecretStore for QuotingStore {
+    fn set(&self, _account: &str, secret: &str) -> Result<(), SecretError> {
+        let quoted = secret.trim().replace('\n', "\\n").replace('"', "\\\"");
+        Err(SecretError::Other(format!("could not keep {quoted}")))
+    }
+
+    fn get(&self, _account: &str) -> Result<Option<String>, SecretError> {
+        Ok(None)
+    }
+
+    fn delete(&self, _account: &str) -> Result<(), SecretError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_key_is_hidden_from_the_error_of_a_save_whatever_way_the_store_quotes_it() {
+    let f = Fixture::new();
+    let error = set_provider_secret(
+        &QuotingStore,
+        &f.log,
+        "openai_api",
+        "sk-test-upper\nlower\"not-real\n",
+    )
+    .unwrap_err();
+    assert_eq!(error.message, "could not keep ***");
+}
+
 #[test]
 fn a_key_that_is_read_is_hidden_from_the_log() {
     for read in ["status", "env", "list"] {

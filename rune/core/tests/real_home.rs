@@ -643,7 +643,7 @@ fn a_relative_temp_folder_stops_the_test_binary_instead_of_giving_a_relative_hom
     );
 }
 
-// --- the owner's grades and the job files have one place each --------------------------------------------
+// --- the owner's grades and the job files have one place each ------------------------------------
 
 /// The file the pending grades are kept in is named only by the module that keeps them.
 const PENDING_FILE_NAME: &str = "rune-pending-writes.json";

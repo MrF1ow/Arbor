@@ -27,9 +27,10 @@
 //! * the job ended and the database is locked by another connection: the job's end waits for the
 //!   writer at most [`Limits::flush`], plus the attempt that was running, and the lines left are
 //!   lost;
-//! * the job ended and the database refuses for any other reason (a file that can't be written,
-//!   a full disk, a library folder that is gone): the batch gets one last attempt that starts after the job's end, and its lines
-//!   are lost with the reason in the log. Nothing the job's end waits for will change that.
+//! * the job ended and the database refuses for any other reason (a file that can't be written, a
+//!   full disk, a library folder that is gone): the batch gets one last attempt that starts after
+//!   the job's end, and its lines are lost with the reason in the log. Nothing the job's end waits
+//!   for will change that.
 //!
 //! While the worker still runs every failed batch is tried again, whatever the error: nothing
 //! waits for the writer then.

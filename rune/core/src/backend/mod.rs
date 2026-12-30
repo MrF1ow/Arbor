@@ -715,10 +715,11 @@ impl Core {
     /// the call to wait on ([`Call::wait`]). A panic in `f` fails only this call, as `Io`
     /// "Internal error: <message>". A call on the pool never waits for another call on the pool
     /// (the pool's four threads could all be waiting, with what they wait for still queued): `f`
-    /// calls the function the other call runs, or the call is made `How::own`. Once Arbor is quitting, a call that does not answer while
-    /// quitting (see [`How::answering_while_quitting`]) is refused as `Busy` "Arbor is quitting."
-    /// without running: one made after the quit began at once, and one that was made before it and
-    /// still waits for a thread when its turn comes, which is looked at again just before its work
+    /// calls the function the other call runs, or the call is made `How::own`. Once Arbor is
+    /// quitting, a call that does not answer while quitting (see
+    /// [`How::answering_while_quitting`]) is refused as `Busy` "Arbor is quitting." without
+    /// running: one made after the quit began at once, and one that was made before it and still
+    /// waits for a thread when its turn comes, which is looked at again just before its work
     /// begins, on the pool and on a thread of its own alike.
     pub fn call<T: Send + 'static>(
         &self,
