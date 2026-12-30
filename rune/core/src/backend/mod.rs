@@ -57,6 +57,7 @@
 
 mod caches;
 mod chat;
+mod grades;
 mod quit;
 mod signin;
 mod watch;
@@ -78,6 +79,8 @@ pub use watch::{WatchFeed, WatchSetup};
 
 use caches::{DigestTitles, DropTitlesFirst, GitEmails};
 use chat::Answers;
+pub use grades::GradeHold;
+use grades::Grades;
 use quit::Quit;
 use signin::{effective_provider, SignIn};
 use watch::{notify_setup, WatchHub, SETUP_LIMIT};
@@ -145,6 +148,8 @@ struct Inner {
     calls: Calls,
     /// The grade queue's file.
     pending: Arc<PendingWrites>,
+    /// The lanes that send what is in it.
+    grades: Grades,
     /// Every child Core starts, so that a quit can end them.
     fleet: Fleet,
     /// What the quit has done so far.
@@ -199,6 +204,9 @@ struct Owed {
     start: Option<BegunStart>,
     /// What the sink must be told when no thread could be made for the watch it moved.
     unwatched: Option<CoreEvent>,
+    /// The libraries this save dropped from the settings: their queued and held grades are
+    /// dropped once the settings lock is let go, as that asks the disk.
+    removed: Vec<String>,
 }
 
 /// Core's answer to what the user's folder in a library is called: the email git has for the
@@ -296,6 +304,7 @@ impl Core {
         };
         let log = LogWriter::open(&dirs, Level::from_environment(), clock.clone());
         let pending = PendingWrites::open(folder.join(pending_writes::FILE), log.clone());
+        let left_by_the_last_run = pending.snapshot();
         let fleet = Fleet::new();
         python.connect_fleet(fleet.clone());
         let settings = Arc::new(SettingsStore::new(&dirs, log.clone()));
@@ -379,6 +388,7 @@ impl Core {
             quit_ceiling: timings.quit_ceiling,
             calls,
             pending,
+            grades: Grades::new(timings.grade_retry, &left_by_the_last_run),
             fleet,
             quit: Arc::new(Quit::new()),
             answers: Answers::default(),
@@ -470,6 +480,7 @@ impl Core {
         if let Some(event) = owed.unwatched {
             inner.sink.send(event);
         }
+        inner.drop_grades_of(&owed.removed);
         match owed.start {
             Some(begun) => inner.finish_start(&saved.settings, begun),
             None => inner.apply_cap(),
@@ -800,6 +811,13 @@ impl Inner {
             self.runner
                 .advance(self.runner.hub().startup_library(&library.path));
         }
+        self.start_grades(
+            settings
+                .knowledge_roots
+                .iter()
+                .map(|library| PathBuf::from(&library.path))
+                .collect(),
+        );
         let inner = self.clone();
         self.spawn("arbor-start", move || {
             guard::catch_event(&inner.log, "making the start's slow parts", || {
@@ -909,10 +927,17 @@ impl Inner {
         // The libraries in `saved.removed_roots` are no longer listed; what belongs to them
         // (their jobs, chat answers, search connection and queued grades) is ended here by the
         // code that owns each. An answer is ended with no wait and nothing more of it is saved.
+        // The grade lanes of a library are only marked here, so that nothing is sent from them
+        // from now on: what is queued for it is dropped once the lock is let go.
         for root in &saved.removed_roots {
             self.answers.cancel_library(Path::new(root));
+            self.grades.library_removed(root);
         }
-        Owed { start, unwatched }
+        Owed {
+            start,
+            unwatched,
+            removed: saved.removed_roots.clone(),
+        }
     }
 
     /// Sets the cap of running jobs to what the settings say, and starts what it frees. The

@@ -93,7 +93,7 @@ type FolderId = (u64, u64);
 /// A class as an answer knows it: the name the call gave and, when the class's chat folder is
 /// there, which folder that is.
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct Class {
+pub(super) struct Class {
     name: String,
     folder: Option<FolderId>,
 }
@@ -102,7 +102,14 @@ impl Class {
     /// Looks at the disk for the chat folder of `name`. It is asked before any lock is taken: a
     /// disk that is slow must not hold the answers up.
     fn look(area: &UserArea, name: &str) -> Class {
-        let folder = fs::metadata(area.root().join(area.relative("chat")).join(name))
+        Class::at(&area.root().join(area.relative("chat")).join(name), name)
+    }
+
+    /// Looks at the disk for `folder`, which is the class `name`'s folder of some kind (its chat
+    /// folder, its own folder in the library). The grade queue's lanes and the hold of a Replace
+    /// know a class the same way a chat answer does, through this one rule.
+    pub(super) fn at(folder: &Path, name: &str) -> Class {
+        let folder = fs::metadata(folder)
             .ok()
             .map(|meta| (meta.dev(), meta.ino()));
         Class {
@@ -114,7 +121,7 @@ impl Class {
     /// The one rule for two classes being one: the same name, or the same folder on the disk. A
     /// volume that does not tell `Bio` from `bio` (or a composed letter from a taken-apart one)
     /// has one folder for both, and so one class. A class with no folder is known by its name.
-    fn is(&self, other: &Class) -> bool {
+    pub(super) fn is(&self, other: &Class) -> bool {
         self.name == other.name || self.folder.is_some() && self.folder == other.folder
     }
 }
@@ -128,7 +135,9 @@ struct Key {
     thread: String,
 }
 
-fn library_key(root: &Path) -> PathBuf {
+/// The library's own folder, with its links resolved when they can be, so two spellings of one
+/// library are one key.
+pub(super) fn library_key(root: &Path) -> PathBuf {
     fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 

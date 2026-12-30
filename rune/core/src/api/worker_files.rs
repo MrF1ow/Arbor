@@ -509,6 +509,18 @@ pub(crate) fn study_plan(
     commits_and_syncs(root, area)
 }
 
+/// What `study-progress` reads and writes for the class `course`, whichever action it is: every
+/// action loads the class's progress as `study-today` does for each class (migrating an older
+/// file, which writes the progress, the machine id and the locks), and every one commits what it
+/// finds changed, which a sync may follow.
+pub(crate) fn study_progress(root: &Path, area: &UserArea, course: &str) -> Result<(), ApiError> {
+    worker_may_read(root, ".arbor/courses.json")?;
+    worker_may_read(root, ".arbor/users")?;
+    let users = names_ending(root, Path::new(".arbor/users"), "");
+    study_class(root, area, course, &users)?;
+    commits_and_syncs(root, area)
+}
+
 /// What the worker of an Update or a study job reads and writes of the class `course`: the library's
 /// cache folder and `.gitignore`, the class's manifest, notebook, digests and part notes, the study
 /// files, the class's lock, the index, and the commit. (It looks at each part note itself, and

@@ -110,16 +110,18 @@ fn run_command(
     before: impl FnOnce() -> Result<(), ApiError>,
     sub: &[String],
 ) -> Result<Value, ApiError> {
-    run_command_with(core, root, busy, before, || sub.to_vec())
+    run_command_with(core, root, busy, before, || sub.to_vec(), |_| ())
 }
 
-/// [`run_command`] for a command whose arguments are known only once `before` has run.
+/// [`run_command`] for a command whose arguments are known only once `before` has run. `ended` is
+/// told of the worker's end before its answer is read.
 fn run_command_with(
     core: &Core,
     root: &Path,
     busy: &str,
     before: impl FnOnce() -> Result<(), ApiError>,
     sub: impl FnOnce() -> Vec<String>,
+    ended: impl FnOnce(&WorkerOutput),
 ) -> Result<Value, ApiError> {
     let root_text = root.to_string_lossy().into_owned();
     with_lecture_env(core, |lecture| {
@@ -128,6 +130,7 @@ fn run_command_with(
         };
         let ran = command.run_after(before, || {
             let output = run_captured(core, &sub())?;
+            ended(&output);
             lecture_command_json(&output)
         });
         let result = match ran {
@@ -165,6 +168,19 @@ pub struct ReplaceLectureArgs {
 /// changed), and "The library is busy. Try again in a moment." when a sync keeps the repository
 /// lock past the wait (the reading state is kept); `Io` with the worker's one-line refusal (the
 /// source file is missing, the file has more than one lecture, ...).
+///
+/// The lecture's waiting grades are held first, before anything is asked, reset or locked (see
+/// [`Core::hold_grades`]): the look at the disk that says which lane is the lecture's class, when
+/// the lanes do not know it yet, and a grade of the lecture that is on its way are waited for, for
+/// both as long as the wait for the library's lock, and the Replace answers `Busy` "The library is
+/// busy. Try again in a moment." (or "Arbor is quitting.") when they do not end, with the grades
+/// back in their lane and nothing changed. A Replace that finds the queue's file unwritable
+/// answers `Io` "... the Replace was not started." before anything is reset. Held grades a past
+/// run left for the lecture are judged first, as the start judges them: they are held when the
+/// digest's hash is the one they kept, and dropped when it is not. The held grades are dropped when
+/// the lecture was reset (the worker exited 0, whatever it printed) and put back at the front of
+/// their lane when it was not. A worker that was killed, by its deadline or by the quit, is taken
+/// not to have reset it.
 pub fn replace_lecture(
     core: &Core,
     args: ReplaceLectureArgs,
@@ -191,7 +207,13 @@ pub fn replace_lecture(
             "--digest".to_string(),
             key,
         ];
-        let answer = run_command(
+        // The lecture's waiting grades are held before anything is asked, reset or locked: sent
+        // after the reset they would land on the rebuilt lecture. The hold ends with the call:
+        // dropped when the lecture was reset, put back when it was not, however the call ends. A
+        // worker that exited 0 has reset it, also when its answer can't be read.
+        let hold = core.hold_grades(&args.root, &args.course, &args.digest)?;
+        let reset = Cell::new(false);
+        let answer = run_command_with(
             core,
             &root,
             REPLACE_BUSY,
@@ -201,9 +223,15 @@ pub fn replace_lecture(
                 worker_files::replace_lecture(&root, &area, &args.course)?;
                 reading.remove(&root, &lecture_id).map(drop)
             },
-            &sub,
-        )?;
-        typed(answer)
+            || sub,
+            |output| reset.set(output.code == Some(0)),
+        );
+        if reset.get() {
+            hold.discard();
+        } else {
+            hold.release();
+        }
+        typed(answer?)
     })
 }
 
@@ -550,6 +578,7 @@ pub fn rename_lecture(
                 }
                 sub
             },
+            |_| (),
         )?;
         typed(answer)
     })

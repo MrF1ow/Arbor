@@ -7,7 +7,9 @@
 //! refused it before the worker is asked, and `study_plan_toggle` is a per-user record, so a viewer
 //! may use it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -15,12 +17,12 @@ use serde_json::Value;
 
 use crate::api::paths;
 use crate::api::{
-    call, provider_for, typed, worker_files, worker_json, APPEND_CARD, READ_FLASHCARD_PROGRESS,
-    READ_QUIZ_PROGRESS, STUDY_PLAN, STUDY_PLAN_STATUS, STUDY_PLAN_TOGGLE, STUDY_TODAY,
-    WRITE_FLASHCARD_PROGRESS, WRITE_QUIZ_PROGRESS,
+    call, provider_for, typed, worker_files, worker_json, APPEND_CARD, FLUSH_GRADES,
+    READ_FLASHCARD_PROGRESS, READ_QUIZ_PROGRESS, STUDY_PLAN, STUDY_PLAN_STATUS, STUDY_PLAN_TOGGLE,
+    STUDY_PROGRESS, STUDY_TODAY, WRITE_FLASHCARD_PROGRESS, WRITE_QUIZ_PROGRESS,
 };
 use crate::error::ApiError;
-use crate::names::is_reserved_course_name;
+use crate::names::{is_reserved_course_name, lecture_digest_key};
 use crate::progress_files::{self, Kind, ProgressFile};
 use crate::role::assert_can_write;
 use crate::Core;
@@ -553,4 +555,303 @@ pub fn study_plan(core: &Core, args: StudyPlanArgs) -> Result<StudyPlanFile, Api
         }
         typed(worker_json(core, &sub)?)
     })
+}
+
+// --- study_progress ----------------------------------------------------------------------------
+
+/// The arguments of `study_progress`, as v0.6.3 took them. `action` is one of `due`, `weak`,
+/// `recommend`, `overview`, `stats`, `digest-stats` (answered at once) or `grade`, `quiz` (put in
+/// Core's queue). `id` and `result` are for the two writes; so are `digest` and `heading`.
+///
+/// A grade is stored in the queue file as these arguments are, without `write_id`: a field added
+/// later is optional, so an older queue still reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyProgressArgs {
+    pub root: String,
+    pub course: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    /// Core gives every write its own id, whatever the caller passes: this is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_id: Option<String>,
+}
+
+/// `due`: the ids of the cards that are due, and how many cards the deck has.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DueCards {
+    pub due_ids: Vec<String>,
+    pub count: u64,
+    pub deck_count: u64,
+}
+
+/// One weak topic, as `weak` and `overview` print it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressTopic {
+    pub kind: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub label: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub concept_id: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub digest: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub heading: Option<String>,
+    pub wrong: u64,
+    pub correct: u64,
+    pub wrong_rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeakTopics {
+    pub topics: Vec<ProgressTopic>,
+}
+
+/// One thing the worker suggests studying. The fields a kind of suggestion has are `count`
+/// (`due_cards`), `digest` and `heading` (`weakest_topic`, `unreviewed_digest`); the rest are kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recommendation {
+    pub kind: String,
+    pub label: String,
+    pub view: String,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub count: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub digest: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub heading: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recommendations {
+    pub items: Vec<Recommendation>,
+}
+
+/// `overview`: what `due`, `weak` and `recommend` print, in one answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgressOverview {
+    pub due: DueCards,
+    pub weak: WeakTopics,
+    pub recommend: Recommendations,
+}
+
+/// `stats`: the answers of this week and last, for the quiz and for the cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyStats {
+    pub quiz: QuizAccuracy,
+    pub cards: QuizAccuracy,
+}
+
+/// One lecture's numbers in `digest-stats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DigestRow {
+    pub cards: u64,
+    pub due: u64,
+    pub mastered: u64,
+    #[serde(default, deserialize_with = "or_default")]
+    pub mastery: Option<f64>,
+    pub quiz_correct: u64,
+    pub quiz_wrong: u64,
+    pub card_correct: u64,
+    pub card_wrong: u64,
+}
+
+/// `digest-stats`: a row for each lecture, by its digest key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DigestStats {
+    pub digests: BTreeMap<String, DigestRow>,
+}
+
+/// What `study_progress` answers: one variant for each action. `grade` and `quiz` answer `Queued`
+/// at once; how they end comes later as `GradesChanged` or `GradeDropped`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StudyProgress {
+    Due(DueCards),
+    Weak(WeakTopics),
+    Recommend(Recommendations),
+    Overview(ProgressOverview),
+    Stats(StudyStats),
+    DigestStats(DigestStats),
+    Queued,
+}
+
+/// The actions of `study_progress`: a write, which is queued, or a read, which asks the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Read(Read),
+    /// `grade` or `quiz`.
+    Write,
+}
+
+/// The actions that read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Due,
+    Weak,
+    Recommend,
+    Overview,
+    Stats,
+    DigestStats,
+}
+
+/// v0.6.3's own checks of the action and of what a write needs, with its texts.
+fn action_of(args: &StudyProgressArgs) -> Result<Action, ApiError> {
+    let action = args.action.as_str();
+    match action {
+        "due" => Ok(Action::Read(Read::Due)),
+        "weak" => Ok(Action::Read(Read::Weak)),
+        "recommend" => Ok(Action::Read(Read::Recommend)),
+        "overview" => Ok(Action::Read(Read::Overview)),
+        "stats" => Ok(Action::Read(Read::Stats)),
+        "digest-stats" => Ok(Action::Read(Read::DigestStats)),
+        "grade" | "quiz" => {
+            if args.id.is_none() {
+                return Err(ApiError::invalid(format!("{action} requires id")));
+            }
+            if args.result.is_none() {
+                return Err(ApiError::invalid(format!("{action} requires result")));
+            }
+            Ok(Action::Write)
+        }
+        _ => Err(ApiError::invalid(format!(
+            "unknown study-progress action: {action}"
+        ))),
+    }
+}
+
+/// The arguments of one `study-progress` call, in v0.6.3's order. Every value goes as
+/// `--name=value`, so one that starts with a dash is not taken for an option. `write_id` is the
+/// write's own (never the caller's) and is sent only for a write.
+///
+/// The text of `--heading` is empty when the call gave none: the worker's parser has the option
+/// take an optional value, and the empty one is what v0.6.3 sent.
+pub fn progress_argv(root: &Path, args: &StudyProgressArgs, write_id: Option<&str>) -> Vec<String> {
+    let mut argv = vec![
+        "study-progress".to_string(),
+        format!("--root={}", root.to_string_lossy()),
+        format!("--course={}", args.course),
+        args.action.clone(),
+    ];
+    if matches!(args.action.as_str(), "grade" | "quiz") {
+        argv.push(format!("--id={}", args.id.as_deref().unwrap_or_default()));
+        argv.push(format!(
+            "--result={}",
+            args.result.as_deref().unwrap_or_default()
+        ));
+        if let Some(digest) = args.digest.as_deref().filter(|d| !d.is_empty()) {
+            argv.push(format!("--digest={digest}"));
+        }
+        argv.push(format!(
+            "--heading={}",
+            args.heading.as_deref().unwrap_or_default()
+        ));
+        if let Some(id) = write_id.filter(|id| !id.is_empty()) {
+            argv.push(format!("--write-id={id}"));
+        }
+    }
+    argv
+}
+
+/// What a write is checked for before it is queued: v0.6.3's refusals, the class as every command
+/// checks it, the library path as a path (never as a folder: the disk is not asked, since a drive
+/// that is away now may be back when the send is made) and the digest as the lecture commands do.
+fn check_write(args: &StudyProgressArgs) -> Result<(), ApiError> {
+    paths::course(&args.course)?;
+    paths::absolute_root(&args.root)?;
+    if let Some(digest) = args.digest.as_deref().filter(|d| !d.is_empty()) {
+        lecture_digest_key(&args.course, digest)?;
+    }
+    Ok(())
+}
+
+/// Sends one queued write to the worker, as the queue's lane does. The class's files are checked
+/// first, as for every worker command that opens them.
+///
+/// Errors: `NotFound` for a library that is not there, `Invalid` "Invalid path" for a link that
+/// leaves it, the worker's own text otherwise.
+pub(crate) fn send_write(
+    core: &Core,
+    args: &StudyProgressArgs,
+    write_id: &str,
+) -> Result<(), ApiError> {
+    paths::course(&args.course)?;
+    let root = paths::existing_library(&args.root)?;
+    let area = core.user_area(&root)?;
+    worker_files::study_progress(&root, &area, &args.course)?;
+    worker_json(core, &progress_argv(&root, args, Some(write_id))).map(drop)
+}
+
+/// The study progress of a class, or a grade or quiz answer for it.
+///
+/// `due`, `weak`, `recommend`, `overview`, `stats` and `digest-stats` ask the worker and answer
+/// with their variant (also while Arbor quits). `grade` and `quiz` put the write in Core's queue,
+/// with a new `write_id` (the caller's is ignored), and answer [`StudyProgress::Queued`] at once:
+/// no process is started and the disk is not asked, so what a drive that is away says is found when
+/// the write is sent. They are queued while Arbor quits too, and are then in the queue file.
+///
+/// Errors: `Invalid` with v0.6.3's texts ("grade requires id", "quiz requires result", "unknown
+/// study-progress action: x"), for a class that is not one plain name, a library path that is not
+/// absolute and a digest that is not one; for a read, `NotFound` for a library that is not there,
+/// "Invalid path" for a link that leaves it, and the worker's text, kind `Io`.
+pub fn study_progress(core: &Core, args: StudyProgressArgs) -> Result<StudyProgress, ApiError> {
+    call(core, &STUDY_PROGRESS, args, |core, args| {
+        let read = match action_of(&args)? {
+            Action::Write => {
+                check_write(&args)?;
+                core.queue_grade(args)?;
+                return Ok(StudyProgress::Queued);
+            }
+            Action::Read(read) => read,
+        };
+        paths::course(&args.course)?;
+        let root = paths::existing_library(&args.root)?;
+        let area = core.user_area(&root)?;
+        worker_files::study_progress(&root, &area, &args.course)?;
+        let answer = worker_json(core, &progress_argv(&root, &args, None))?;
+        Ok(match read {
+            Read::Due => StudyProgress::Due(typed(answer)?),
+            Read::Weak => StudyProgress::Weak(typed(answer)?),
+            Read::Recommend => StudyProgress::Recommend(typed(answer)?),
+            Read::Overview => StudyProgress::Overview(typed(answer)?),
+            Read::Stats => StudyProgress::Stats(typed(answer)?),
+            Read::DigestStats => StudyProgress::DigestStats(typed(answer)?),
+        })
+    })
+}
+
+/// Asks Core to send the grades it holds back now, and waits until none is queued and none is on
+/// its way, or `timeout` has passed. Returns how many are still queued then: 0 means every grade
+/// has landed (or been dropped).
+///
+/// It wakes every lane that is waiting out a delay, so a grade that failed a moment ago is tried at
+/// once, and gives every lane that has grades a thread. It asks the disk nothing, so it is back by
+/// `timeout` whatever the disk does. It runs on a thread of its own and answers while Arbor quits:
+/// nothing more is sent then, so once the quit has begun it returns at once with the count of what
+/// is queued when no write is on its way, and waits (up to `timeout`) for the one that is.
+pub fn flush_grades(core: &Core, timeout: Duration) -> usize {
+    let flushed = call(core, &FLUSH_GRADES, timeout, |core, timeout| {
+        Ok(core.flush_grades(timeout))
+    });
+    // The call itself failed (a panic it caught): the queue is as it is.
+    flushed.unwrap_or_else(|_| core.queued_grades())
 }

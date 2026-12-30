@@ -26,13 +26,15 @@
 //!    thread waits for it no longer than the end of the grace, and goes on whether it has ended or
 //!    not;
 //! 2. the running jobs, every api call that is at work
-//!    ([`Calls::wait_idle`](crate::calls::Calls::wait_idle)) and every chat answer get
-//!    [`CoreConfig::quit_grace`] to end. A child that serves none of them (the login shell that is
-//!    asked for the `PATH`, a check of the sign-in, the idle `serve` worker) holds the quit up for
-//!    no time. An answer that ends in time replaces its cut-short line with the whole answer. One
-//!    that is still going when the grace is over has its cut-short line rewritten with the text it
-//!    has by then ([`Inner::save_late_chat_answers`], bounded by [`SAVE_WAIT`]), and what its
-//!    worker says after that is not saved;
+//!    ([`Calls::wait_idle`](crate::calls::Calls::wait_idle)), every chat answer and every grade
+//!    write that is on its way get [`CoreConfig::quit_grace`] to end. No grade write begins after
+//!    the quit has: the writes still in the queue stay in its file for the next start. A child
+//!    that serves none of them (the login shell that is asked for the `PATH`, a check of the
+//!    sign-in, the idle `serve` worker) holds the quit up for no time. An answer that ends in
+//!    time replaces its cut-short line with the whole answer. One that is still going when the
+//!    grace is over has its cut-short line rewritten with the text it has by then
+//!    ([`Inner::save_late_chat_answers`], bounded by [`SAVE_WAIT`]), and what its worker says
+//!    after that is not saved;
 //! 3. the grace is over, whatever the asking is stuck on: no commit or sync begins, and every child
 //!    is killed with its process group except a commit or sync that is already under way (a worker
 //!    running `commit-written` or `sync`, a `git` that changes the repository). Nothing waits for
@@ -229,6 +231,7 @@ impl Core {
         }
         inner.save_first();
         inner.quit.refusing.store(true, Ordering::SeqCst);
+        inner.grades.quit_began();
         let steps = inner.clone();
         let started = std::thread::Builder::new()
             .name("arbor-quit".to_string())
@@ -321,6 +324,7 @@ impl Inner {
     pub(super) fn quit_now(&self) {
         self.save_first();
         self.quit.refusing.store(true, Ordering::SeqCst);
+        self.grades.quit_began();
         self.end_without_waiting_for_syncs();
         self.log
             .log_if_free(Level::Info, "quit", "quit_now: the children are ended");
@@ -411,6 +415,7 @@ impl Inner {
                 .wait_idle(grace_end.saturating_duration_since(Instant::now()));
             self.calls.wait_idle(grace_end);
             self.wait_for_chat_answers(grace_end);
+            self.grades.wait_idle(grace_end);
         });
         // The fleet is still open: what an answer that goes on has by now is saved before its
         // worker is ended.

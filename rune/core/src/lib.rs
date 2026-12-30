@@ -21,6 +21,7 @@ pub mod error;
 pub mod events;
 mod fork_ready;
 pub mod git;
+pub mod grade_queue;
 pub mod guard;
 pub mod import;
 pub mod job_args;
@@ -60,7 +61,7 @@ pub mod usage_log;
 pub mod worker_env;
 
 pub use auth_cache::AuthCache;
-pub use backend::{Core, CoreUserNames, SignInCheck, WatchFeed, WatchSetup};
+pub use backend::{Core, CoreUserNames, GradeHold, SignInCheck, WatchFeed, WatchSetup};
 pub use backlog::EventBacklog;
 pub use calls::{Call, Calls, How, Spawner, Thread};
 pub use clock::{Clock, FixedClock, SystemClock};

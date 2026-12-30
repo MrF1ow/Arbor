@@ -74,6 +74,7 @@ case "$1" in
   usage) cat > /dev/null; echo '{"checked_at":"t","windows":[]}' ;;
   list-models) echo '{"models":[]}' ;;
   list-providers) echo '[]' ;;
+  study-progress) echo '{"due_ids":[],"count":0,"deck_count":0}' ;;
   study-today) echo '{"courses":[],"weak_topics":[],"quiz_accuracy":{"this_week":{"correct":0,"total":0},"last_week":{"correct":0,"total":0}},"next_exam":null}' ;;
   study-plan) case "$*" in *--provider*) echo '{"path":"Bio/study/plan.md","bytes":1}' ;; *) echo '{"done":0,"total":0,"tasks":[]}' ;; esac ;;
   plan-update) echo '{"synthesis_pending":[],"pending":[]}' ;;
@@ -98,7 +99,7 @@ fn invalid(error: &ApiError) -> bool {
 // --- the function table ------------------------------------------------------------------------
 
 /// Each function, the thread it runs on and whether it answers while Arbor quits.
-const EXPECTED: [(&str, Thread, bool); 78] = [
+const EXPECTED: [(&str, Thread, bool); 80] = [
     ("open_folder", Thread::Own, false),
     ("init_knowledge_repo", Thread::Own, false),
     ("init_arbor_db", Thread::Pool, false),
@@ -136,6 +137,8 @@ const EXPECTED: [(&str, Thread, bool); 78] = [
     ("study_today", Thread::Own, true),
     ("study_plan_toggle", Thread::Own, false),
     ("study_plan_status", Thread::Own, true),
+    ("study_progress", Thread::Own, true),
+    ("flush_grades", Thread::Own, true),
     ("import_sources", Thread::Own, false),
     ("classify_import", Thread::Own, false),
     ("replace_lecture", Thread::Own, false),
@@ -283,6 +286,7 @@ case "$1" in
   usage) cat > /dev/null; echo '{"checked_at":"t","windows":[]}' ;;
   list-models) echo '{"models":[]}' ;;
   list-providers) echo '[]' ;;
+  study-progress) echo '{"due_ids":[],"count":0,"deck_count":0}' ;;
   study-today) echo '{"courses":[],"weak_topics":[],"quiz_accuracy":{"this_week":{"correct":0,"total":0},"last_week":{"correct":0,"total":0}},"next_exam":null}' ;;
   study-plan) case "$*" in *--provider*) echo '{"path":"Bio/study/plan.md","bytes":1}' ;; *) echo '{"done":0,"total":0,"tasks":[]}' ;; esac ;;
   plan-update) echo '{"synthesis_pending":[],"pending":[]}' ;;

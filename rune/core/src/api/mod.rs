@@ -169,6 +169,13 @@ pub(crate) const STUDY_TODAY: Function = Function::new("study_today", "study").o
 pub(crate) const STUDY_PLAN_TOGGLE: Function = Function::new("study_plan_toggle", "study").own();
 pub(crate) const STUDY_PLAN_STATUS: Function =
     Function::new("study_plan_status", "study").own().answers();
+// study_progress asks the worker for a read and only queues a grade, which needs no child at
+// all; the one row is on a thread of its own and answers while Arbor quits, as the reads do and
+// as a grade is queued then too. flush_grades waits for the queue (up to the time it is given)
+// and answers while Arbor quits.
+pub(crate) const STUDY_PROGRESS: Function =
+    Function::new("study_progress", "study").own().answers();
+pub(crate) const FLUSH_GRADES: Function = Function::new("flush_grades", "study").own().answers();
 // study_plan makes a plan with a provider, in the worker, which commits.
 pub(crate) const STUDY_PLAN: Function = Function::new("study_plan", "study").own();
 // jobs: the plan runs a child, and the two cancels always get a thread of their own so that a full
@@ -303,6 +310,8 @@ pub const FUNCTIONS: &[Function] = &[
     STUDY_PLAN_TOGGLE,
     STUDY_PLAN_STATUS,
     STUDY_PLAN,
+    STUDY_PROGRESS,
+    FLUSH_GRADES,
     PLAN_UPDATE,
     START_UPDATE,
     START_STUDY_JOB,
@@ -361,6 +370,8 @@ pub const ANSWERS_WHILE_QUITTING: &[&str] = &[
     "read_quiz_progress",
     "study_today",
     "study_plan_status",
+    "study_progress",
+    "flush_grades",
     "list_jobs",
     "get_job_events",
     "cancel_job",

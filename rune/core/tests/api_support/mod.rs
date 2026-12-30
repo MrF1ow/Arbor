@@ -247,6 +247,26 @@ pub fn with_course() -> Vec<WithCourse> {
                 ))
             },
         },
+        // A read: a grade is queued whatever the disk says, so only a read finds a library missing.
+        WithCourse {
+            name: "study_progress",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(study_progress(
+                    core,
+                    StudyProgressArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        action: "due".into(),
+                        id: None,
+                        result: None,
+                        digest: None,
+                        heading: None,
+                        write_id: None,
+                    },
+                ))
+            },
+        },
         WithCourse {
             name: "study_plan",
             valid: "Bio",
@@ -1166,7 +1186,7 @@ pub struct Every {
     pub call: fn(&Core, &str) -> Result<(), ApiError>,
 }
 
-const ROOTLESS: [&str; 17] = [
+const ROOTLESS: [&str; 18] = [
     "start_dictation",
     "stop_dictation",
     "cancel_dictation",
@@ -1175,6 +1195,7 @@ const ROOTLESS: [&str; 17] = [
     "cancel_job",
     "sync_states",
     "cancel_all_jobs",
+    "flush_grades",
     "get_settings",
     "save_settings",
     "set_provider_secret",
@@ -1535,6 +1556,22 @@ pub fn every_function() -> Vec<Every> {
             }
         )),
         row!("cancel_all_jobs", |c, _r| cancel_all_jobs(c)),
+        row!("study_progress", |c, r| study_progress(
+            c,
+            StudyProgressArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                action: "due".into(),
+                id: None,
+                result: None,
+                digest: None,
+                heading: None,
+                write_id: None
+            }
+        )),
+        row!("flush_grades", |c, _r| {
+            Ok::<_, ApiError>(flush_grades(c, std::time::Duration::ZERO))
+        }),
         row!("study_plan", |c, r| study_plan(
             c,
             StudyPlanArgs {
