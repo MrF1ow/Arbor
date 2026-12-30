@@ -89,7 +89,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 pub use caches::markdown_title;
-pub use quit::{CLOSE_WAIT, JOB_END_WAIT};
+pub use quit::{CLOSE_WAIT, JOB_END_WAIT, SAVE_WAIT};
 pub use signin::SignInCheck;
 pub use watch::{WatchFeed, WatchSetup};
 
@@ -547,7 +547,9 @@ impl Core {
 
     /// The settings, read again only when the file has changed. A file that could not be read when
     /// Core started and now can be gets its start (the watch and the first look at the libraries),
-    /// as a start would have made it.
+    /// as a start would have made it, unless a quit has begun or Core has ended: then it gets none.
+    /// The grades a past run left are sent only by that start, so an app that starts with settings
+    /// it cannot read has to read them again.
     pub fn settings(&self) -> Result<Settings, ApiError> {
         let settings = self.inner.settings.get()?;
         self.inner.ensure_started(&settings);
@@ -892,7 +894,8 @@ impl Inner {
     }
 
     /// Does what a start does for `settings`, once: whichever of `start`, a read of the settings
-    /// or a save finds the file readable first.
+    /// or a save finds the file readable first. Once a quit has begun, or Core has ended, none is
+    /// made.
     fn ensure_started(self: &Arc<Self>, settings: &Settings) {
         if let Some(begun) = self.begin_start(settings) {
             self.finish_start(settings, begun);
@@ -901,12 +904,14 @@ impl Inner {
 
     /// The part of a start that has its place among the saves: the watch of the active library.
     /// It is begun with the lock held that says the start was made, so whoever finds it made has
-    /// the watch in place. `None` when the start was made before. Tells the sink nothing and waits
-    /// for nothing slow; the caller owes [`Inner::finish_start`], with no lock held.
+    /// the watch in place. `None` when the start was made before, and when a quit has begun or Core
+    /// has ended, asked with that lock held: nothing new starts then, and the start is left to be
+    /// made by a run that is not ending. Tells the sink nothing and waits for nothing slow; the
+    /// caller owes [`Inner::finish_start`], with no lock held.
     fn begin_start(&self, settings: &Settings) -> Option<BegunStart> {
         let active = settings.active_root.clone().map(PathBuf::from);
         let mut started = lock(&self.started);
-        if *started {
+        if *started || self.quit.refusing() || self.closed.load(Ordering::SeqCst) {
             return None;
         }
         *started = true;

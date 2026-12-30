@@ -46,11 +46,13 @@
 //!
 //! [`JobRunner::stop_for_quit`] tells the running jobs to stop and leaves the queue alone: it writes
 //! to no database, so a locked one can't hold up the quit. After it a job that is released ends
-//! cancelled without starting, on its own thread; one that is never released keeps its waiting row,
-//! which the next start closes. The quit raises that flag itself before it asks anything
-//! ([`JobRunner::refuse_starts`]), so a job that is released while the asking is stuck on a lock
-//! ends the same way. And no owed sync starts: a sync that is running goes on, one that has not begun is left for the
-//! next start. Its `sync-owed` file in the library stays where it is and the hub is not told the
+//! cancelled without starting, on its own thread, and so does one that was released before and has
+//! not been announced as started yet (it looks at the flag again once its row is marked started);
+//! one that is never released keeps its waiting row, which the next start closes. The quit raises
+//! that flag itself before it asks anything ([`JobRunner::refuse_starts`]), so a job that is
+//! released while the asking is stuck on a lock ends the same way. And no owed sync starts: a sync
+//! that is running goes on, one that has not begun is left for the next start. Its `sync-owed` file
+//! in the library stays where it is and the hub is not told the
 //! sync was done. The sync a commit owed only in the hub's memory is lost with the quit, as in
 //! v0.6.3; the next commit or Sync now makes it up.
 //!
@@ -538,6 +540,16 @@ impl JobRunner {
 
     // --- one job ---------------------------------------------------------------------------
 
+    /// Ends `job` cancelled without starting, and says so, when a quit has begun.
+    fn ended_by_quit(&self, job: &mut RunningJob) -> bool {
+        if !self.inner.quitting.load(Ordering::SeqCst) {
+            return false;
+        }
+        locked(&self.inner.quit_cancelled).insert(job.ticket.id.clone());
+        job.finish(JobStatus::Cancelled, -1, Some(CANCELLED_BEFORE_START), None);
+        true
+    }
+
     fn run(&self, job: &mut RunningJob) {
         let inner = &self.inner;
         let ticket = job.ticket.clone();
@@ -550,9 +562,7 @@ impl JobRunner {
             );
             return;
         };
-        if inner.quitting.load(Ordering::SeqCst) {
-            locked(&inner.quit_cancelled).insert(ticket.id.clone());
-            job.finish(JobStatus::Cancelled, -1, Some(CANCELLED_BEFORE_START), None);
+        if self.ended_by_quit(job) {
             return;
         }
         // A job the hub released after its library left the settings never begins.
@@ -583,6 +593,11 @@ impl JobRunner {
                 "jobs",
                 &format!("could not mark job {} started: {error}", ticket.id),
             );
+        }
+        // The row's mark may have waited for a database another connection held, and a quit can
+        // have begun in that time.
+        if self.ended_by_quit(job) {
+            return;
         }
         inner.hub.emit(started_event(&ticket, spec.course()));
         match spec {

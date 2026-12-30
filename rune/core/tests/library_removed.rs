@@ -710,6 +710,69 @@ fn a_library_removed_by_its_link_in_the_save_after_the_one_that_listed_it_stays_
 }
 
 #[test]
+fn a_save_held_at_its_look_at_the_disk_after_the_settings_lock_holds_up_no_part_of_a_quit() {
+    let rig = start(|_, _, _| {});
+    // The save that removes the library has changed the settings and let the lock go; its look at
+    // the disk, to mark the library as left, never answers.
+    let (entered, entered_rx) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let dropping = Arc::new(Mutex::new(None::<std::thread::ThreadId>));
+    let held = Arc::new(AtomicBool::new(false));
+    let (is_dropping, was_held, the_library) = (dropping.clone(), held.clone(), rig.a.clone());
+    rig.core()
+        .set_library_look_hook(Some(Arc::new(move |path: &Path| {
+            let mine = *is_dropping.lock().unwrap() == Some(std::thread::current().id());
+            if mine && path == the_library && !was_held.swap(true, Ordering::SeqCst) {
+                let _ = entered.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        })));
+    let (core, a, b) = (rig.run.core.clone(), rig.a.clone(), rig.b.clone());
+    let saving = std::thread::spawn(move || {
+        *dropping.lock().unwrap() = Some(std::thread::current().id());
+        let (a, b) = (
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        );
+        edit(&core, |settings| {
+            settings.knowledge_roots.retain(|entry| entry.path != a);
+            settings.active_root = Some(b.clone());
+            settings.knowledge_root = Some(b);
+        })
+        .unwrap();
+    });
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("the removal never asked the disk");
+    // None of the three waits for that save: the first two return at once, and the shutdown by the
+    // deadline of a quit, which is the ceiling and two seconds of waiting for threads.
+    let began = std::time::Instant::now();
+    rig.core().begin_quit();
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    let began = std::time::Instant::now();
+    rig.core().quit_now();
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
+    let began = std::time::Instant::now();
+    rig.core().shutdown();
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "shutdown took {:?}",
+        began.elapsed()
+    );
+    release.send(()).unwrap();
+    saving.join().unwrap();
+}
+
+#[test]
 fn a_library_listed_again_by_the_save_that_lands_while_its_removal_is_marking_runs_its_next_job() {
     let rig = start(|_, _, _| {});
     // The saving call that drops the library is held at its first look at the disk, with the

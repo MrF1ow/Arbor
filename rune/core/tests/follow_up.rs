@@ -36,7 +36,8 @@ const QUIZ_NOT_STARTED: &str = "Quiz not started: the flashcards job failed.";
 /// study job waits at `gstarted`/`ggo-<class>` when `hold-<skill>` is there, fails when `fail-<skill>` is,
 /// and ends cancelled when its cancel file is there by then. A naming call waits at
 /// `nstarted`/`ngo` when `hold-names` is there (the first one only), and writes `overlap` if another
-/// naming call is out beside it.
+/// naming call is out beside it. When `move-names` is there it then renames `Bio/a.pdf`, and its
+/// answer is what `stdout-names` holds.
 const WORKER: &str = r#"
 echo "$*" >> "$here/calls"
 case "$1" in
@@ -71,7 +72,8 @@ case "$1" in
     if ! mkdir "$here/in-names" 2>/dev/null; then echo x >> "$here/overlap"; fi
     if mv "$here/hold-names" "$here/held-names" 2>/dev/null; then printf x > 'PIPES/nstarted'; read -r _ < 'PIPES/ngo'; fi
     rmdir "$here/in-names" 2>/dev/null
-    echo '[]' ;;
+    if [ -e "$here/move-names" ]; then mv "$3/Bio/a.pdf" "$3/Bio/Cells.pdf"; fi
+    if [ -e "$here/stdout-names" ]; then cat "$here/stdout-names"; else echo '[]'; fi ;;
 esac
 "#;
 
@@ -805,6 +807,101 @@ fn a_library_whose_look_at_the_disk_hangs_is_given_up_on_and_the_thread_goes_on_
 }
 
 #[test]
+fn a_helper_held_in_a_look_at_the_disk_holds_up_neither_quit_now_nor_the_shutdown_after_it() {
+    let rig = start(Choice::default());
+    let other = library_in(&rig.run.scratch, "other");
+    library(&other, None, true, true);
+    core_support::edit(rig.core(), |settings| list(settings, &other, false)).unwrap();
+    let (entered, entered_rx) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let (answered, answered_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let hung = other.clone();
+    rig.core()
+        .set_library_look_hook(Some(Arc::new(move |path: &Path| {
+            if path == hung {
+                let _ = entered.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                let _ = answered.send(());
+            }
+        })));
+    submit_update(rig.core(), &other, "Bio", 1);
+    entered_rx
+        .recv_timeout(WAIT)
+        .expect("the look at the other library was never made");
+    // The look never answers. The quit that must return at once does, and so does the shutdown
+    // that follows it; the thread of the follow-ups ends with the helper still held.
+    let began = std::time::Instant::now();
+    rig.core().quit_now();
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "quit_now took {:?}",
+        began.elapsed()
+    );
+    rig.core().shutdown();
+    assert!(!rig.core().follow_up_thread_running());
+    let _ = release.send(());
+    // The helper's look is answered, and that is the last look it makes; what it does after it
+    // (the library is not the active one, so it ends) leaves no mark of its own: a window follows
+    // the answer, in which a job or a line would show.
+    answered_rx
+        .recv_timeout(WAIT)
+        .expect("the held look was never answered");
+    std::thread::sleep(core_support::NOTHING);
+    rig.assert_nothing_started();
+}
+
+#[test]
+fn a_naming_call_that_ends_after_a_quit_began_announces_nothing_and_its_moves_stay() {
+    let rig = Rig::with_a_long_quit_grace(Choice::default());
+    let other = library_in(&rig.run.scratch, "other");
+    library(&other, None, true, true);
+    put(&other, "Bio/a.pdf", "pdf");
+    core_support::edit(rig.core(), |settings| list(settings, &other, false)).unwrap();
+    rig.mark("hold-names");
+    rig.mark("move-names");
+    fs::write(
+        rig.run.scratch.root.join("stdout-names"),
+        r#"[{"from":"Bio/a.pdf","to":"Bio/Cells.pdf"}]"#,
+    )
+    .unwrap();
+    // The first time a library is the active one it is named; the call holds.
+    switch_to(rig.core(), &other).unwrap();
+    rig.nstarted.wait(WAIT);
+    // The quit begins while the call is out, and a held call keeps its grace open.
+    let (release, call) = rig.hold_a_call();
+    rig.core().begin_quit();
+    rig.ngo.signal(WAIT);
+    // The call ends with its move: the worker renames the file and is gone. The follow-up thread
+    // was stopped when the quit began, so its answer reaches nobody who could announce it, and
+    // that leaves no mark of its own: the window that follows is the one in which an announcement
+    // would show, with the grace still open.
+    assert!(
+        core_support::until(WAIT, || {
+            other.join("Bio/Cells.pdf").exists() && rig.core().fleet().counts().0 == 0
+        }),
+        "the naming call never ended"
+    );
+    std::thread::sleep(core_support::NOTHING);
+    let named = |rig: &Rig| {
+        rig.run
+            .events
+            .all()
+            .iter()
+            .filter(|event| matches!(event, CoreEvent::AutoNamed { .. }))
+            .count()
+    };
+    assert_eq!(named(&rig), 0, "announced during the grace");
+    release.send(()).unwrap();
+    assert_eq!(call.wait(), Ok(()));
+    rig.core().shutdown();
+    std::thread::sleep(core_support::NOTHING);
+    assert_eq!(named(&rig), 0, "announced after the shutdown");
+    assert!(other.join("Bio/Cells.pdf").exists(), "the move stays");
+    assert!(!other.join("Bio/a.pdf").exists());
+}
+
+#[test]
 fn a_flashcards_start_held_at_its_last_look_while_its_link_is_removed_is_made_and_cancelled_unrun()
 {
     // The settings list the library only as a link to it; its jobs go by the folder's own name as
@@ -1066,6 +1163,87 @@ fn flashcards_that_wait_for_their_sign_in_check_are_not_started_after_the_user_s
     rig.cgo.signal(WAIT);
     rig.assert_started_only(&[]);
     assert_eq!(queued_study(&rig.run.events.all()), 0);
+}
+
+impl Rig {
+    /// A Core whose quit waits for the start that is out instead of stopping it.
+    fn with_a_long_quit_grace(choice: Choice) -> Rig {
+        start_with(choice, |setup| {
+            setup.quit_grace = Some(Duration::from_secs(3600));
+        })
+    }
+
+    /// A call held in Core: the quit's grace stays open, with the worker alive, until it is let go.
+    fn hold_a_call(&self) -> (mpsc::Sender<()>, arbor_core::calls::Call<()>) {
+        let (began, began_rx) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let call = self.core().call("held", arbor_core::How::own(), move || {
+            began.send(()).unwrap();
+            let _ = released.recv();
+            Ok(())
+        });
+        began_rx.recv_timeout(WAIT).unwrap();
+        (release, call)
+    }
+
+    /// The start that waited for its sign-in check has been let go during a quit, with the grace
+    /// still open on `held`: nothing was started, queued or said, and so it is after the grace has
+    /// ended and Core has shut down. A start the quit refuses leaves no line and no event of its own;
+    /// the last thing of it that shows is the end of its sign-in check, after which only the refusal
+    /// is left to do. It is waited for before the grace is let end, so a start that is slow is not
+    /// refused by the workers having been closed instead. A start the quit refuses is not a failure
+    /// to tell the user of, so the log file has no line of it either.
+    fn assert_a_quit_stopped_the_start(
+        &self,
+        held: (mpsc::Sender<()>, arbor_core::calls::Call<()>),
+    ) {
+        assert!(
+            core_support::until(WAIT, || self.core().fleet().counts().0 == 0),
+            "the sign-in check never ended"
+        );
+        // What the helper does after that is a few steps; this is the window in which a line or a
+        // job would show, with the worker alive.
+        std::thread::sleep(core_support::NOTHING);
+        let (release, call) = held;
+        release.send(()).unwrap();
+        assert_eq!(call.wait(), Ok(()));
+        self.core().shutdown();
+        std::thread::sleep(core_support::NOTHING);
+        self.assert_nothing_started();
+        assert_eq!(self.lines(), vec![]);
+        assert_eq!(queued_study(&self.run.events.all()), 0);
+        assert!(!self
+            .run
+            .log()
+            .contains("a follow-up after a job ended failed"));
+    }
+}
+
+#[test]
+fn flashcards_that_wait_for_their_sign_in_check_are_not_started_when_a_quit_begins() {
+    let rig = Rig::with_a_long_quit_grace(Choice::default());
+    rig.mark("hold-check");
+    rig.update("Bio", 1);
+    rig.cstarted.wait(WAIT);
+    let held = rig.hold_a_call();
+    rig.core().begin_quit();
+    rig.cgo.signal(WAIT);
+    rig.assert_a_quit_stopped_the_start(held);
+}
+
+#[test]
+fn a_quiz_that_waits_for_its_sign_in_check_is_not_started_when_a_quit_begins() {
+    let rig = Rig::with_a_long_quit_grace(Choice {
+        flashcards: false,
+        ..Choice::default()
+    });
+    rig.mark("hold-check");
+    rig.update("Bio", 1);
+    rig.cstarted.wait(WAIT);
+    let held = rig.hold_a_call();
+    rig.core().begin_quit();
+    rig.cgo.signal(WAIT);
+    rig.assert_a_quit_stopped_the_start(held);
 }
 
 #[test]

@@ -538,7 +538,13 @@ impl Worker {
                 false
             });
             let now = Instant::now();
-            let due = self.names.next_due();
+            // Once a quit has begun a retry is not made, so it is not waited for: a retry that
+            // stays due would end the wait at once, every time.
+            let due = match self.inner.upgrade() {
+                Some(inner) if ending(&inner) => None,
+                Some(_) => self.names.next_due(),
+                None => return None,
+            };
             let event = match due {
                 Some(at) if at <= now => {
                     self.retry_due(now);
@@ -574,7 +580,7 @@ impl Worker {
             _ => {}
         }
         // Nothing of this starts once a quit has begun.
-        if inner.quit.refusing() || inner.closed.load(Ordering::SeqCst) {
+        if ending(inner) {
             return Flow::On;
         }
         match event {
@@ -884,6 +890,11 @@ pub(super) fn last_look(
             )
             .is_ok_and(|settings| wanted(&settings))
     })
+}
+
+/// Whether a quit has begun or Core has ended: nothing of this starts then.
+fn ending(inner: &Inner) -> bool {
+    inner.quit.refusing() || inner.closed.load(Ordering::SeqCst)
 }
 
 /// Whether the quiz alone is the follow-up the settings want: flashcards off, the quiz on.

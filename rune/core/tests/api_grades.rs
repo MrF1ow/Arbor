@@ -14,11 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use arbor_core::api::settings::get_settings;
 use arbor_core::api::study::*;
 use arbor_core::events::CoreEvent;
 use arbor_core::pending_writes::{PendingWrite, Queue, FILE};
-use arbor_core::{ApiError, Core, ErrorKind, Timings};
-use common::standin::Fifo;
+use arbor_core::{ApiError, Core, ErrorKind, How, Timings};
+use common::standin::{Fifo, KillFleetOnDrop};
 use common::{fixed_time, library_in};
 use core_support::{make_repository, until, Running, Setup, NOTHING, WAIT};
 use serde_json::{json, Value};
@@ -650,6 +651,7 @@ fn a_queued_grade_survives_a_core_restart_and_is_sent_before_one_made_after_it()
     fs::create_dir_all(&pipes).unwrap();
     let never = Fifo::new(&pipes, "never");
     let (scratch, _events, _secrets, core) = setup.start_unguarded().unwrap();
+    let _ends_children = KillFleetOnDrop(core.fleet().clone());
     fs::write(scratch.root.join("mode-old"), "never\n").unwrap();
     study_progress(&core, write_args(&root, "Bio", "grade", "old")).unwrap();
     assert!(until(WAIT, || fs::read_to_string(
@@ -959,4 +961,158 @@ fn a_write_on_its_way_that_hangs_at_a_quit_is_ended_with_the_grace_and_stays_in_
         queue.lanes[0].writes[0].attempts, 0,
         "the quit's kill is not the write's failure"
     );
+}
+
+// --- a settings file that cannot be read at the start ----------------------------------------------
+
+/// A scratch folder with a queue a past run left, and a settings file that cannot be read.
+fn unreadable_with_a_queue() -> (Setup, PathBuf, PathBuf) {
+    let setup = Setup::new();
+    let pipes = pipes_dir_for(&setup);
+    let worker = worker().replace("PIPES", &pipes.to_string_lossy());
+    let (mut setup, root) = setup.with_library("lib", true);
+    make_library(&root);
+    setup.worker = worker;
+    setup.timings = Some(quick());
+    leave(&setup.scratch, json!([lane_json(&root, "Bio", "kept", 2)]));
+    let file = setup.scratch.dirs().config().join("settings.json");
+    core_support::write_settings(&setup.scratch, setup.settings.as_ref().unwrap());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    (setup, root, file)
+}
+
+/// Whether the worker has been asked to send the grade the past run left.
+fn asked_for_the_grade(here: &Path) -> bool {
+    fs::read_to_string(here.join("argv")).is_ok_and(|argv| argv.contains("--id=kept"))
+}
+
+fn without_settings(setup: Setup) -> Setup {
+    Setup {
+        settings: None,
+        ..setup
+    }
+}
+
+#[test]
+fn with_settings_that_cannot_be_read_no_grade_is_sent_and_a_quit_leaves_the_queue_as_it_was() {
+    for quit in ["begin_quit and shutdown", "quit_now"] {
+        let (setup, _root, file) = unreadable_with_a_queue();
+        let queue_file = setup.scratch.dirs().config().join(FILE);
+        let before: Value =
+            serde_json::from_str(&fs::read_to_string(&queue_file).unwrap()).unwrap();
+        let (scratch, _events, _secrets, core) = without_settings(setup).start_unguarded().unwrap();
+        let _ends_children = KillFleetOnDrop(core.fleet().clone());
+        assert!(core.settings().is_err(), "the file was read");
+        // No lane is made for a queue nobody has looked at the libraries for.
+        assert!(
+            !until(NOTHING, || asked_for_the_grade(&scratch.root)),
+            "the worker was asked for the grade"
+        );
+        assert_eq!(core.pending_writes().snapshot().lanes.len(), 1);
+        match quit {
+            "quit_now" => core.quit_now(),
+            _ => core.begin_quit(),
+        }
+        core.shutdown();
+        drop(core);
+        let after: Value = serde_json::from_str(&fs::read_to_string(&queue_file).unwrap()).unwrap();
+        assert_eq!(after, before, "{quit} changed the queue");
+        // The next start, with a file that can be read, sends it once.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut next = Setup::new();
+        next.scratch = scratch;
+        next.worker = worker().replace("PIPES", &next.scratch.root.join("pipes").to_string_lossy());
+        next.timings = Some(quick());
+        let run = next.start();
+        assert!(
+            until(WAIT, || run.core.pending_writes().snapshot().is_empty()),
+            "{quit}: the grade was not sent by the next start"
+        );
+        let landed = fs::read_to_string(run.scratch.root.join("landed")).unwrap();
+        assert_eq!(landed.lines().collect::<Vec<_>>(), ["kept"], "{quit}");
+    }
+}
+
+#[test]
+fn the_first_read_of_settings_that_succeeds_makes_the_grade_lanes_and_nothing_does_before() {
+    let (setup, _root, file) = unreadable_with_a_queue();
+    let run = without_settings(setup).start();
+    assert!(run.core.settings().is_err());
+    assert!(
+        !until(NOTHING, || asked_for_the_grade(&run.scratch.root)),
+        "something read the settings by itself"
+    );
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !until(NOTHING, || asked_for_the_grade(&run.scratch.root)),
+        "a lane started without a read of the settings"
+    );
+    run.core.settings().unwrap();
+    assert!(until(WAIT, || run
+        .core
+        .pending_writes()
+        .snapshot()
+        .is_empty()));
+    let landed = fs::read_to_string(run.scratch.root.join("landed")).unwrap();
+    assert_eq!(landed.lines().collect::<Vec<_>>(), ["kept"]);
+}
+
+#[test]
+fn a_read_of_settings_that_succeeds_during_a_quit_starts_no_watch_and_no_child_and_the_next_start_sends_the_grade(
+) {
+    let (mut setup, root, file) = unreadable_with_a_queue();
+    // The grace stays open for as long as a call is held.
+    setup.quit_grace = Some(Duration::from_secs(3600));
+    let queue_file = setup.scratch.dirs().config().join(FILE);
+    let before: Value = serde_json::from_str(&fs::read_to_string(&queue_file).unwrap()).unwrap();
+    let (scratch, _events, _secrets, core) = without_settings(setup).start_unguarded().unwrap();
+    let _ends_children = KillFleetOnDrop(core.fleet().clone());
+    assert!(core.settings().is_err(), "the file was read");
+    // The sign-in refresh looks once at the start, with the settings it has: that child is the
+    // start's own, and only what comes after it is looked for.
+    let argv = scratch.root.join("argv");
+    assert!(
+        until(WAIT, || argv.exists()),
+        "the first sign-in look never came"
+    );
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (began, began_rx) = std::sync::mpsc::channel::<()>();
+    let held = core.call("held", How::own(), move || {
+        began.send(()).unwrap();
+        let _ = released.recv();
+        Ok(())
+    });
+    began_rx.recv_timeout(WAIT).unwrap();
+    core.begin_quit();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    // The lookup still answers, with the settings that can be read now.
+    let settings = get_settings(&core).unwrap();
+    assert_eq!(settings.active_root.as_deref(), root.to_str());
+    assert_eq!(core.watcher_threads(), 0, "a watch began after the quit");
+    assert_eq!(core.watched_root(), None);
+    let calls = fs::read_to_string(&argv).unwrap();
+    assert!(
+        !until(NOTHING, || fs::read_to_string(&argv).unwrap() != calls),
+        "a child was started after the quit began: {calls:?} and then {:?}",
+        fs::read_to_string(&argv)
+    );
+    assert_eq!(core.pending_writes().snapshot().lanes.len(), 1);
+    release.send(()).unwrap();
+    held.wait().unwrap();
+    core.shutdown();
+    drop(core);
+    let after: Value = serde_json::from_str(&fs::read_to_string(&queue_file).unwrap()).unwrap();
+    assert_eq!(after, before, "the queue changed");
+    // The next start finds the file readable and sends the grade.
+    let mut next = Setup::new();
+    next.scratch = scratch;
+    next.worker = worker().replace("PIPES", &next.scratch.root.join("pipes").to_string_lossy());
+    next.timings = Some(quick());
+    let run = next.start();
+    assert!(
+        until(WAIT, || run.core.pending_writes().snapshot().is_empty()),
+        "the grade was not sent by the next start"
+    );
+    let landed = fs::read_to_string(run.scratch.root.join("landed")).unwrap();
+    assert_eq!(landed.lines().collect::<Vec<_>>(), ["kept"]);
 }

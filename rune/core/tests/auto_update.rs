@@ -13,16 +13,19 @@ mod core_support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use arbor_core::api::courses::{import_sources, ImportSourcesArgs};
 use arbor_core::api::lectures::{apply_auto_names, ApplyAutoNamesArgs, AutoNamesResult};
-use arbor_core::events::{CoreEvent, JobTrigger, WorkerEvent};
+use arbor_core::events::{CoreEvent, JobStatus, JobTrigger, WorkerEvent};
 use arbor_core::{ApiError, Core, ErrorKind, Timings};
 use common::library_in;
 use common::standin::Fifo;
 use core_support::{
-    edit, job_ended, list, make_repository, submit_update, switch_to, until, Running, Setup, WAIT,
+    edit, job_ended, list, make_repository, submit_update, switch_to, until, Running, Setup,
+    NOTHING, WAIT,
 };
 use serde_json::{json, Value};
 
@@ -65,6 +68,9 @@ struct Choice {
     watch_ignore: Duration,
     /// The longest any call of the worker may take, for a test that ends one at its deadline.
     deadline_cap: Option<Duration>,
+    /// How long a quit waits for calls and jobs before it stops the workers, when not the short
+    /// default.
+    quit_grace: Option<Duration>,
 }
 
 impl Default for Choice {
@@ -77,6 +83,7 @@ impl Default for Choice {
             // Long: no test waits for it unless it is about it.
             watch_ignore: Duration::from_secs(3600),
             deadline_cap: None,
+            quit_grace: None,
         }
     }
 }
@@ -134,6 +141,11 @@ fn library(root: &Path, choice: &Choice) {
 }
 
 fn start(choice: Choice) -> Rig {
+    start_with(choice, |_, _| {})
+}
+
+/// [`start`], with `change` given the setup and the library's folder before the Core starts.
+fn start_with(choice: Choice, change: impl FnOnce(&mut Setup, &Path)) -> Rig {
     let setup = Setup::new();
     let pipes = setup.scratch.dir.path().join("pipes");
     let fifos = [
@@ -144,6 +156,7 @@ fn start(choice: Choice) -> Rig {
     setup.worker = WORKER.replace("PIPES", &pipes.to_string_lossy());
     setup.auth_refresh = Some(Duration::from_secs(3600));
     setup.deadline_cap = choice.deadline_cap;
+    setup.quit_grace = choice.quit_grace;
     setup.timings = Some(Timings {
         watch_ignore: choice.watch_ignore,
         ..Timings::fast()
@@ -154,6 +167,7 @@ fn start(choice: Choice) -> Rig {
         settings.model_id = choice.model.map(str::to_string);
     }
     library(&root, &choice);
+    change(&mut setup, &root);
     let run = setup.start();
     run.events.wait_until("the first sign-in look", |events| {
         events
@@ -1312,4 +1326,247 @@ fn files_that_joined_a_waiting_watch_job_are_not_in_the_review_when_auto_update_
     // A review with Bio's files in it could be confirmed, and they would be paid for twice.
     assert_eq!(rig.reviews(), vec![]);
     rig.the_updates_end(&own);
+}
+
+// --- a quit begins while a start waits for its sign-in check or for its last look ----------------
+
+fn jobs_ended_in(events: &[CoreEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, CoreEvent::JobFinished { .. }))
+        .count()
+}
+
+const LONG_GRACE: Duration = Duration::from_secs(3600);
+
+/// What the log file says of a start that was withdrawn before its job was made.
+const WITHDRAWN_LINE: &str = "an auto-update's start was withdrawn before its job was made";
+
+/// A call held in Core, so that the grace of a quit stays open, with the worker alive, until the
+/// test lets it go.
+struct HeldCall {
+    release: mpsc::Sender<()>,
+    call: arbor_core::calls::Call<()>,
+}
+
+impl HeldCall {
+    fn end(self) {
+        self.release.send(()).unwrap();
+        assert_eq!(self.call.wait(), Ok(()));
+    }
+}
+
+impl Rig {
+    fn hold_a_call(&self) -> HeldCall {
+        let (began, began_rx) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let call = self.core().call("held", arbor_core::How::own(), move || {
+            began.send(()).unwrap();
+            let _ = released.recv();
+            Ok(())
+        });
+        began_rx.recv_timeout(WAIT).unwrap();
+        HeldCall { release, call }
+    }
+
+    fn long_grace() -> Choice {
+        Choice {
+            quit_grace: Some(LONG_GRACE),
+            ..Choice::default()
+        }
+    }
+
+    /// The start has been turned away while the quit's grace is still open, its helper has been
+    /// through everything it does after that, and Core has shut down: nothing is out that could
+    /// still say or start something. `seen` is the event that shows the turning away (it is waited
+    /// for before the grace is let end, so a start that is slow is not refused by the workers
+    /// having been closed instead) and `shown` is whether it has happened. A start the quit itself
+    /// refuses leaves no line and no event of its own; there the last thing of it that shows is
+    /// the end of its sign-in check, after which only the refusal is left to do.
+    fn the_start_is_over(&self, held: HeldCall, seen: &str, shown: impl Fn() -> bool) {
+        assert!(until(WAIT, shown), "{seen} was never seen");
+        // What the helper does after that is a few steps: this is the window in which a review or a
+        // job would show, with the grace still open and the worker alive.
+        std::thread::sleep(NOTHING);
+        held.end();
+        self.core().shutdown();
+        assert!(self.core().runner().wait_idle(WAIT));
+        std::thread::sleep(NOTHING);
+    }
+
+    /// The line of a start that was withdrawn before its job was made is in the log file.
+    fn start_withdrawn(&self) -> bool {
+        self.run.log().contains(WITHDRAWN_LINE)
+    }
+
+    /// No child of Core is alive: the sign-in check that held the start has ended.
+    fn no_child_is_alive(&self) -> bool {
+        self.core().fleet().counts().0 == 0
+    }
+
+    /// Nothing the start was for happened, and the worker was asked for nothing more than it was
+    /// before the quit. No job was made for it either: a job that was made and cancelled would
+    /// have a row and an end.
+    fn assert_quit_left_the_start_undone(&self, said_before: Vec<String>) {
+        self.assert_nothing_was_started_or_asked_for(said_before);
+        assert_eq!(
+            jobs_ended_in(&self.run.events.all()),
+            0,
+            "a job was made for a start that a quit refused"
+        );
+        assert!(
+            !self.run.log().contains("the auto-update's plan failed"),
+            "a quit is not a failed plan"
+        );
+    }
+}
+
+#[test]
+fn an_update_that_waits_for_its_sign_in_check_starts_nothing_and_says_nothing_when_a_quit_begins() {
+    let rig = start(Rig::long_grace());
+    let said = rig.plan_waiting_for_its_sign_in_check();
+    let held = rig.hold_a_call();
+    rig.core().begin_quit();
+    rig.cgo.signal(WAIT);
+    rig.the_start_is_over(held, "the withdrawn line", || rig.start_withdrawn());
+    rig.assert_quit_left_the_start_undone(said);
+}
+
+#[test]
+fn an_update_an_import_asked_for_starts_nothing_and_opens_no_review_when_a_quit_begins_at_its_sign_in_check(
+) {
+    let rig = start(Rig::long_grace());
+    rig.plan(&[row("Bio/a2.pdf", "Bio")], &[]);
+    rig.mark("hold-check");
+    rig.import();
+    rig.cstarted.wait(WAIT);
+    let said = rig.lines();
+    let held = rig.hold_a_call();
+    rig.core().begin_quit();
+    rig.cgo.signal(WAIT);
+    // An import's start is refused by the quit itself, not withdrawn by its look.
+    rig.the_start_is_over(held, "the end of the sign-in check", || {
+        rig.no_child_is_alive()
+    });
+    rig.assert_quit_left_the_start_undone(said);
+}
+
+/// A look at the disk of the follow-up thread's helpers that is held: `entered` says it is held,
+/// `release` lets it go.
+struct HeldLook {
+    armed: Arc<AtomicBool>,
+    entered: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+/// A rig whose settings list the library only as a link to its folder, so that each look at
+/// whether a folder is a listed or the active library asks the disk, and a look can be held there.
+fn start_by_link_with_a_look_to_hold(choice: Choice) -> (Rig, HeldLook) {
+    let rig = start_with(choice, |setup, root| {
+        let link = root.with_file_name("lib-link");
+        std::os::unix::fs::symlink(root, &link).unwrap();
+        let settings = setup.settings.as_mut().unwrap();
+        let text = link.to_string_lossy().into_owned();
+        settings.knowledge_roots[0].path = text.clone();
+        settings.active_root = Some(text.clone());
+        settings.knowledge_root = Some(text);
+    });
+    let armed = Arc::new(AtomicBool::new(false));
+    let taken = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let (is_armed, is_taken) = (armed.clone(), taken.clone());
+    rig.core()
+        .set_library_look_hook(Some(Arc::new(move |_: &Path| {
+            if is_armed.load(Ordering::SeqCst) && !is_taken.swap(true, Ordering::SeqCst) {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        })));
+    (
+        rig,
+        HeldLook {
+            armed,
+            entered,
+            release,
+        },
+    )
+}
+
+impl HeldLook {
+    /// The sign-in check is let go and the start is held at its first look at the disk.
+    fn hold_the_start_at_its_look(&self, rig: &Rig) {
+        self.armed.store(true, Ordering::SeqCst);
+        rig.cgo.signal(WAIT);
+        self.entered
+            .recv_timeout(WAIT)
+            .expect("the start's look was never made");
+    }
+}
+
+#[test]
+fn a_quit_that_begins_between_the_two_looks_of_a_withdrawn_start_opens_no_review_and_says_nothing()
+{
+    let (rig, look) = start_by_link_with_a_look_to_hold(Rig::long_grace());
+    rig.plan(&[row("Bio/a2.pdf", "Bio")], &[]);
+    rig.mark("hold-check");
+    rig.import();
+    rig.cstarted.wait(WAIT);
+    let said = rig.lines();
+    // Auto-update goes off while the start waits: the first look withdraws it, and without a quit
+    // the second look hands the plan to the review (a test above shows it).
+    rig.set_library(false, true);
+    look.hold_the_start_at_its_look(&rig);
+    let held = rig.hold_a_call();
+    rig.core().begin_quit();
+    let _ = look.release.send(());
+    rig.the_start_is_over(held, "the withdrawn line", || rig.start_withdrawn());
+    rig.assert_quit_left_the_start_undone(said);
+}
+
+#[test]
+fn a_quit_that_begins_while_the_last_look_of_a_start_is_held_starts_no_worker_and_says_nothing() {
+    let (rig, look) = start_by_link_with_a_look_to_hold(Rig::long_grace());
+    rig.plan(&[row("Bio/a2.pdf", "Bio")], &[]);
+    rig.mark("hold-check");
+    rig.import();
+    rig.cstarted.wait(WAIT);
+    let said = rig.lines();
+    look.hold_the_start_at_its_look(&rig);
+    // The look answers yes, as the quit began after it asked whether Core was ending: the job
+    // that is made is not run.
+    let held = rig.hold_a_call();
+    rig.core().quit_now();
+    let _ = look.release.send(());
+    // The job that was made in the moment before the quit ends cancelled, and no worker is asked.
+    rig.the_start_is_over(held, "the end of the job that was made", || {
+        jobs_ended_in(&rig.run.events.all()) == 1
+    });
+    let events = rig.run.events.all();
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        CoreEvent::JobStarted { .. } | CoreEvent::JobQueued { .. } | CoreEvent::ReviewNeeded { .. }
+    )));
+    let ends: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            CoreEvent::JobFinished {
+                status, summary, ..
+            } => Some((*status, summary.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        [(
+            JobStatus::Cancelled,
+            "Cancelled before it started".to_string()
+        )]
+    );
+    rig.assert_nothing_was_started_or_asked_for(said);
+    assert!(
+        !rig.run.log().contains("the auto-update's plan failed"),
+        "a quit is not a failed plan"
+    );
 }

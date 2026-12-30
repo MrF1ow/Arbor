@@ -254,7 +254,8 @@ impl Core {
     /// twice, from two threads, and right after `start`: a second call waits for the first, then
     /// returns. It returns by [`THREAD_WAIT`] past the ceiling (counted from the start of the quit),
     /// or past its own call when that comes later, whatever hangs: that is one deadline, and what
-    /// is done after the ceiling waits for what is left of it.
+    /// is done after the ceiling waits for what is left of it. Never from the app's sink or from a
+    /// thread of Core's: it would wait for itself until its deadline; there, `begin_quit`.
     pub fn shutdown(&self) {
         let inner = &self.inner;
         let mut done = lock(&inner.shut_down);
