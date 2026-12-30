@@ -618,20 +618,21 @@ fn each_row_of_the_logic_core_owns_has_a_proof() {
 }
 
 /// What the port does differently from v0.6.3 is written down once each, in lines that begin
-/// `A known difference from v0.6.3`: naming a refused lecture, the folder opener, and a class made
-/// in a library that is gone.
+/// `A known difference from v0.6.3`: naming a refused lecture, the folder opener, a class made in
+/// a library that is gone, and a study file whose fields are not of the types the app reads.
 #[test]
 fn the_known_differences_from_v063_are_each_written_down() {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../PARITY.md"))
         .unwrap();
     let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let known = flat.matches("**A known difference from v0.6.3**").count();
-    assert_eq!(known, 3, "the lines of known differences");
+    assert_eq!(known, 4, "the lines of known differences");
     for said in [
         "when naming a lecture is refused",
         "\"open folder\" waits for the system's program",
         "refuses a path that is not absolute",
         "\"Library folder not found: <path>\"",
+        "a study file whose fields are not of the types the app reads is an error",
     ] {
         assert!(flat.contains(said), "PARITY.md says nothing like: {said}");
     }

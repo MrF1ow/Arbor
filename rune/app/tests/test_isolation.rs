@@ -10,9 +10,11 @@
 //!   (`PythonBridge`) itself: the one way is `core_support::Setup`, which puts every folder in a
 //!   scratch folder, the keys in memory and the worker's place taken by a stand-in.
 //! * A test starts only the programs of [`MAY_START`] (by a literal), its own executable and the app
-//!   (with a headless flag); a program that is not a literal is allowed only in the files of
+//!   (with a headless flag); a shell by its literal path only in the files of
+//!   [`MAY_START_A_SHELL`], and a program that is not a literal only in the files of
 //!   [`MAY_START_A_COMPUTED_PROGRAM`]. It names no command line that starts a provider's program or
-//!   the Keychain's tool, and no other way to start a program.
+//!   the Keychain's tool, and no other way to start a program; in the files that may start a shell,
+//!   no literal handed to it after `-c` names one of them (or `open`) as any word.
 //! * A test builds no `KeychainStore` (outside an `#[ignore]`d test and `tests/keychain.rs`), names
 //!   no `keyring` entry, and asks no login shell.
 //! * A test names no way to a home folder: `home_dir`, `getpwuid`, `NSHomeDirectory`, the crates and
@@ -63,16 +65,40 @@ const MAY_NAME_HOME: [(&str, &str); 4] = [
 ];
 
 /// The programs a test may start by a literal name: system tools, by their absolute paths. Nothing
-/// else is named in a `Command::new`: not a provider's program, the Keychain's tool, a shell by
-/// its short name, or anything that opens a window or asks the system.
-const MAY_START: [&str; 7] = [
+/// else is named in a `Command::new`: not a provider's program, the Keychain's tool, a shell (see
+/// [`MAY_START_A_SHELL`]), or anything that opens a window or asks the system.
+const MAY_START: [&str; 6] = [
     "/bin/chmod",
     "/bin/kill",
     "/bin/sleep",
     "/bin/ps",
     "/usr/bin/mkfifo",
     "/bin/cat",
-    "/bin/bash",
+];
+
+/// The shell a test file of [`MAY_START_A_SHELL`] may start by its literal path.
+const SHELL: &str = "/bin/bash";
+
+/// The test files that start [`SHELL`] by a literal, and why. A shell runs whatever line it is
+/// given, so the scan cannot tell from the program what a test starts with it: in these files and
+/// in those of [`MAY_START_A_COMPUTED_PROGRAM`] every literal handed to a shell as the script after
+/// `-c` is read word by word (see [`SHELL_SCRIPT_WORDS`]).
+const MAY_START_A_SHELL: [(&str, &str); 1] = [(
+    "app/tests/ci_checks.rs",
+    "runs `scripts/ci-test.sh`, the CI test step, with an empty environment, a scratch `TMPDIR` \
+     and a stand-in for `cargo` first on `PATH`",
+)];
+
+/// The names that no literal handed to a shell as its script may hold as a word: the programs
+/// whose names, at the start of a command line, are refused, and `open`, which starts an app.
+const SHELL_SCRIPT_WORDS: [&str; 7] = [
+    "claude",
+    "codex",
+    "grok",
+    SECURITY,
+    "osascript",
+    "tccutil",
+    "open",
 ];
 
 /// The test files that start a program whose name is not a literal, and why. Anywhere else a
@@ -502,6 +528,64 @@ fn program_of(code: &str, text: &str) -> Program {
     Program::Computed
 }
 
+/// Whether `literal` is the flag that tells a shell to run the next argument as a script: `-c`, or
+/// that letter after others (`-lc`).
+fn is_a_script_flag(literal: &str) -> bool {
+    literal.starts_with('-')
+        && !literal.starts_with("--")
+        && literal.len() <= 4
+        && literal.ends_with('c')
+        && literal[1..]
+            .chars()
+            .all(|letter| letter.is_ascii_alphabetic())
+}
+
+/// The literals that are handed to a shell as its script: the one that stands as the next argument
+/// after a literal flag of [`is_a_script_flag`], in `.arg("-c").arg("…")`, `.args(["-c", "…"])`
+/// and `["-c", "…"]`. A script that is not written out at that place (a variable, a constant, a
+/// `format!`) is not seen: `code` is the source as [`code_only`] gives it and `text` the same bytes
+/// with the literals in.
+fn shell_scripts(code: &str, text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(open) = code[at..].find('"').map(|n| n + at) {
+        let Some(close) = code[open + 1..].find('"').map(|n| n + open + 1) else {
+            break;
+        };
+        at = close + 1;
+        if !is_a_script_flag(&text[open + 1..close]) {
+            continue;
+        }
+        let after = code[close + 1..].trim_start();
+        let after = after
+            .strip_prefix(',')
+            .or_else(|| {
+                after
+                    .strip_prefix(')')
+                    .and_then(|rest| rest.trim_start().strip_prefix(".arg("))
+            })
+            .unwrap_or("")
+            .trim_start();
+        if after.starts_with('"') {
+            let from = code.len() - after.len() + 1;
+            if let Some(to) = code[from..].find('"') {
+                found.push(text[from..from + to].to_string());
+            }
+        }
+    }
+    found
+}
+
+/// The names `script` holds as words, each as its last part when it is a path: a word is what
+/// stands between spaces, quotes, `;`, `&`, `|`, `(`, `)`, `$`, `` ` `` and the like.
+fn script_words(script: &str) -> Vec<&str> {
+    script
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/')))
+        .filter_map(|word| word.rsplit('/').next())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
 /// Which programs a chunk starts, and whether it starts `arbor-rune` with no window flag.
 fn program_problems(path: &str, chunk: &Chunk, literals: &[String]) -> Vec<String> {
     let (code, text) = (&chunk.code, &chunk.text);
@@ -510,6 +594,7 @@ fn program_problems(path: &str, chunk: &Chunk, literals: &[String]) -> Vec<Strin
     let may_compute = MAY_START_A_COMPUTED_PROGRAM
         .iter()
         .any(|(file, _)| *file == path);
+    let may_start_a_shell = MAY_START_A_SHELL.iter().any(|(file, _)| *file == path);
     for name in names_for(code, "Command") {
         for at in word_positions(code, &name) {
             match new_after(code, at + name.len()) {
@@ -521,6 +606,7 @@ fn program_problems(path: &str, chunk: &Chunk, literals: &[String]) -> Vec<Strin
                     let argument = first_argument(code, open);
                     match program_of(argument, &text[open..open + argument.len()]) {
                         Program::Literal(program) if MAY_START.contains(&program.as_str()) => {}
+                        Program::Literal(program) if program == SHELL && may_start_a_shell => {}
                         Program::Literal(program) => {
                             found.push(format!("starts the program \"{program}\""));
                         }
@@ -561,6 +647,15 @@ fn program_problems(path: &str, chunk: &Chunk, literals: &[String]) -> Vec<Strin
             let program = first.rsplit('/').next().unwrap_or("");
             if line.split_whitespace().count() > 1 && COMMAND_LINE_PROGRAMS.contains(&program) {
                 found.push(format!("has a command line that starts {program}"));
+            }
+        }
+    }
+    if may_start_a_shell || may_compute {
+        for script in shell_scripts(code, text) {
+            for word in script_words(&script) {
+                if SHELL_SCRIPT_WORDS.contains(&word) {
+                    found.push(format!("has a shell script that names {word}"));
+                }
             }
         }
     }
@@ -1650,7 +1745,6 @@ fn the_programs_and_forms_the_apps_tests_use_today_are_not_found() {
         "/bin/ps",
         "/usr/bin/mkfifo",
         "/bin/cat",
-        "/bin/bash",
     ]
     .iter()
     .map(|program| {
@@ -1700,9 +1794,14 @@ fn the_programs_and_forms_the_apps_tests_use_today_are_not_found() {
             in_a_test("let mut command = Command::new(program); command.args(args);"),
         ),
         (
-            "a file named like a provider, and a shell that only echoes",
+            "a file named like a provider, and a program that only reads it",
             IN_TESTS,
-            in_a_test("fs::write(bin.join(\"claude\"), \"#!/bin/sh\\necho claude\\n\").unwrap(); Command::new(\"/bin/bash\").arg(\"-c\").arg(\"echo claude\").status().unwrap();"),
+            in_a_test("fs::write(bin.join(\"claude\"), \"#!/bin/sh\\necho claude\\n\").unwrap(); Command::new(\"/bin/cat\").arg(bin.join(\"claude\")).status().unwrap();"),
+        ),
+        (
+            "a shell, in the file that runs the CI script",
+            IN_THE_SHELL_FILE,
+            in_a_test("Command::new(\"/bin/bash\").arg(SCRIPT).env_clear().output().unwrap();"),
         ),
         (
             "a name that only starts like Command",
@@ -1723,6 +1822,110 @@ fn the_programs_and_forms_the_apps_tests_use_today_are_not_found() {
         &in_a_test("let mut command = Command::new(shell); command.status().unwrap();")
     )
     .is_empty());
+}
+
+/// The file the planted shell scripts stand in where a shell is allowed: the one of
+/// [`MAY_START_A_SHELL`].
+const IN_THE_SHELL_FILE: &str = "app/tests/ci_checks.rs";
+
+/// Command lines handed to a shell that start a program the first word of the line does not name:
+/// the case, its code, and the word the scan must name.
+fn shell_lines() -> Vec<(&'static str, String, String)> {
+    let lines = [
+        (
+            "after exec",
+            r#"Command::new("/bin/bash").arg("-c").arg("exec claude -p hi").status().unwrap();"#,
+            "claude",
+        ),
+        (
+            "after cd and &&",
+            r#"Command::new("/bin/bash").args(["-c", "cd /tmp && claude -p hi"]).status().unwrap();"#,
+            "claude",
+        ),
+        (
+            "alone",
+            r#"Command::new("/bin/bash").args(["-c", "claude"]).status().unwrap();"#,
+            "claude",
+        ),
+        (
+            "after env",
+            r#"Command::new("/bin/bash").args(["-c", "env SECURITY find-generic-password -s x"]).status().unwrap();"#,
+            SECURITY,
+        ),
+        (
+            "open the app",
+            r#"Command::new("/bin/bash").args(["-c", "open -a Arbor"]).status().unwrap();"#,
+            "open",
+        ),
+    ];
+    lines
+        .into_iter()
+        .map(|(case, code, word)| {
+            (
+                case,
+                in_a_test(&code.replace("SECURITY", SECURITY)),
+                word.to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_shell_is_started_by_no_file_but_the_one_that_needs_it() {
+    let mut cases: Vec<Planted> = Vec::new();
+    for (case, source, _) in shell_lines() {
+        cases.push((case, IN_TESTS, source, "starts the program \"/bin/bash\""));
+    }
+    cases.push((
+        "a shell that runs a script of the repository",
+        IN_TESTS,
+        in_a_test(r#"Command::new("/bin/bash").arg("scripts/ci.sh").status().unwrap();"#),
+        "starts the program \"/bin/bash\"",
+    ));
+    let wrong = missed(&cases);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn what_a_shell_is_handed_to_run_is_read_for_a_provider_the_keychain_tool_and_open_in_every_word() {
+    let mut wrong = Vec::new();
+    for (case, source, word) in shell_lines() {
+        let wanted = format!("has a shell script that names {word}");
+        let got = problems(IN_THE_SHELL_FILE, &source);
+        if !got.iter().any(|problem| problem.contains(&wanted)) {
+            wrong.push(format!("{case}: wanted {wanted:?}, got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    // what a script says that is none of them is not found, nor is a program run with no script
+    let fine: Vec<(&str, &str, String)> = vec![
+        (
+            "a script of the repository, run with an empty environment",
+            IN_THE_SHELL_FILE,
+            in_a_test(r#"Command::new("/bin/bash").arg(SCRIPT).env_clear().output().unwrap();"#),
+        ),
+        (
+            "a script that names only system tools",
+            IN_THE_SHELL_FILE,
+            in_a_test(
+                r#"Command::new("/bin/bash").args(["-c", "cd /tmp && ls -l | wc -l"]).status().unwrap();"#,
+            ),
+        ),
+        (
+            "a word that only starts like a provider",
+            IN_THE_SHELL_FILE,
+            in_a_test(
+                r#"Command::new("/bin/bash").args(["-c", "echo claudette opened"]).status().unwrap();"#,
+            ),
+        ),
+        (
+            "a literal that no shell flag hands on",
+            IN_THE_SHELL_FILE,
+            in_a_test(r#"Command::new("/bin/bash").arg(SCRIPT).arg("claude").status().unwrap();"#),
+        ),
+    ];
+    let wrong = wrongly_found(&fine);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -2378,6 +2581,26 @@ fn the_files_that_may_start_a_program_walk_the_environment_or_name_a_path_still_
                 .iter()
                 .any(|problem| problem.contains("not a literal")),
             "{file} starts no computed program any more ({reason}): drop it from the list ({without:?})"
+        );
+    }
+    assert!(
+        MAY_START_A_SHELL
+            .iter()
+            .any(|(file, _)| *file == IN_THE_SHELL_FILE),
+        "the planted shell scripts stand in {IN_THE_SHELL_FILE}, which is not on the list"
+    );
+    for (file, reason) in MAY_START_A_SHELL {
+        let chunk = Chunk {
+            code: code_only(text_of(file)),
+            text: text_of(file).clone(),
+        };
+        let literals = string_literals(&chunk.text);
+        let wanted = format!("starts the program \"{SHELL}\"");
+        assert!(
+            program_problems("app/tests/other.rs", &chunk, &literals)
+                .iter()
+                .any(|problem| problem == &wanted),
+            "{file} starts no shell by its path any more ({reason}): drop it from the list"
         );
     }
     for (file, reason) in MAY_WALK_THE_ENVIRONMENT {

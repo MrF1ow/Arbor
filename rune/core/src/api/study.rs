@@ -22,7 +22,7 @@ use crate::api::{
     STUDY_PROGRESS, STUDY_TODAY, WRITE_FLASHCARD_PROGRESS, WRITE_QUIZ_PROGRESS,
 };
 use crate::error::ApiError;
-use crate::names::{is_reserved_course_name, lecture_digest_key};
+use crate::names::is_reserved_course_name;
 use crate::progress_files::{self, Kind, ProgressFile};
 use crate::role::assert_can_write;
 use crate::Core;
@@ -774,12 +774,31 @@ pub fn progress_argv(root: &Path, args: &StudyProgressArgs, write_id: Option<&st
 
 /// What a write is checked for before it is queued: v0.6.3's refusals, the class as every command
 /// checks it, the library path as a path (never as a folder: the disk is not asked, since a drive
-/// that is away now may be back when the send is made) and the digest as the lecture commands do.
+/// that is away now may be back when the send is made) and the digest as [`check_digest`] has it.
 fn check_write(args: &StudyProgressArgs) -> Result<(), ApiError> {
     paths::course(&args.course)?;
     paths::absolute_root(&args.root)?;
     if let Some(digest) = args.digest.as_deref().filter(|d| !d.is_empty()) {
-        lecture_digest_key(&args.course, digest)?;
+        check_digest(digest)?;
+    }
+    Ok(())
+}
+
+/// The digest a grade or a quiz answer names. It is queued and sent exactly as it was given, in any
+/// spelling a card holds it in (`digests/<file>.md`, `<class>/digests/<file>.md`, the bare file
+/// name, with backslashes, under a class's older name), as v0.6.3 queued any: a grade is not lost
+/// for how its digest is written. The lecture commands take the two forms of a screen only
+/// ([`crate::names::lecture_digest_key`]); a hold on a lecture still finds a write of it in each
+/// spelling ([`crate::grade_queue::same_lecture`]).
+///
+/// Refused as `Invalid` "Invalid digest path": one with a NUL byte, an absolute path, and one with
+/// a `..` part, the parts being split at both `/` and `\`.
+fn check_digest(digest: &str) -> Result<(), ApiError> {
+    if digest.contains('\0')
+        || Path::new(digest).is_absolute()
+        || digest.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(ApiError::invalid("Invalid digest path"));
     }
     Ok(())
 }
@@ -811,8 +830,9 @@ pub(crate) fn send_write(
 ///
 /// Errors: `Invalid` with v0.6.3's texts ("grade requires id", "quiz requires result", "unknown
 /// study-progress action: x"), for a class that is not one plain name, a library path that is not
-/// absolute and a digest that is not one; for a read, `NotFound` for a library that is not there,
-/// "Invalid path" for a link that leaves it, and the worker's text, kind `Io`.
+/// absolute and a digest that holds a NUL byte, is absolute or has a `..` part ("Invalid digest
+/// path"); for a read, `NotFound` for a library that is not there, "Invalid path" for a link that
+/// leaves it, and the worker's text, kind `Io`.
 pub fn study_progress(core: &Core, args: StudyProgressArgs) -> Result<StudyProgress, ApiError> {
     call(core, &STUDY_PROGRESS, args, |core, args| {
         let read = match action_of(&args)? {

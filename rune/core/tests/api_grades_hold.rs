@@ -909,6 +909,33 @@ fn the_grades_of_both_spellings_of_the_class_and_of_the_digest_are_one_hold() {
     assert_eq!(w.landed(), ["b0", "b1"]);
 }
 
+#[test]
+fn a_grade_whose_digest_is_spelled_as_a_card_holds_it_joins_the_hold_on_its_lecture() {
+    let mut w = world();
+    w.replace_holds();
+    let replacing = w.replacing();
+    w.replace_reached();
+    // The hold is open on `digests/a.md`: a grade of the lecture made now joins it, however the
+    // card spells the digest, and a grade of the other lecture does not.
+    for (id, digest) in [
+        ("a1", "a.md"),
+        ("a2", "digests\\a.md"),
+        ("a3", "Older/digests/a.md"),
+        ("a4", "Bio/digests/a.md"),
+    ] {
+        w.grade("Bio", id, digest).unwrap();
+    }
+    w.grade("Bio", "b1", "b.md").unwrap();
+    assert_eq!(w.held_ids(), ["a1", "a2", "a3", "a4"], "{:?}", w.queue());
+    assert_eq!(w.lane_ids("Bio"), ["b1"]);
+    w.replace_go();
+    replacing.join().unwrap().unwrap();
+    assert_eq!(flush_grades(w.core(), WAIT), 0);
+    // The Replace dropped the grades it held; the other lecture's was sent.
+    assert_eq!(w.sent(), ["b1"]);
+    assert_eq!(w.file()["held"], json!([]));
+}
+
 // --- a restart and the held grades ----------------------------------------------------------------
 
 /// A Core made on a queue file a past run left, with a library of its own and the quick retries.
@@ -1166,6 +1193,188 @@ fn a_save_that_drops_a_library_drops_its_queued_and_held_grades_and_sends_none_a
     );
     assert_eq!(sent.iter().filter(|id| *id == "n").count(), 1, "{sent:?}");
     assert!(w.landed().contains(&"keep".to_string()), "{:?}", w.landed());
+}
+
+#[test]
+fn a_lane_made_under_a_link_is_marked_when_the_folder_the_link_leads_to_leaves_the_settings() {
+    let setup = Setup::new();
+    let worker = worker_for(&setup);
+    let (setup, folder) = setup.with_library("lib", true);
+    let (mut setup, second) = setup.with_library("second", false);
+    make_library(&folder);
+    make_library(&second);
+    // The settings list the folder by the name the disk gives it (links resolved), which is the one
+    // a lane's key has.
+    let listed = fs::canonicalize(&folder).unwrap();
+    let (before, after) = (
+        folder.to_string_lossy().into_owned(),
+        listed.to_string_lossy().into_owned(),
+    );
+    {
+        let settings = setup.settings.as_mut().unwrap();
+        for entry in &mut settings.knowledge_roots {
+            if entry.path == before {
+                entry.path = after.clone();
+            }
+        }
+        settings.active_root = Some(after.clone());
+        settings.knowledge_root = Some(after);
+    }
+    let folder = listed;
+    let link = folder.with_file_name("lib-link");
+    symlink(&folder, &link).unwrap();
+    setup.worker = worker;
+    setup.timings = Some(slow());
+    // The grades are made under the link, which the settings do not list: only the folder is.
+    let mut w = World {
+        run: setup.start(),
+        root: link,
+        pipes: HashMap::new(),
+    };
+    w.holdable("n");
+    w.modes("n", &["hold"]);
+    w.grade("Bio", "n", "digests/b.md").unwrap();
+    w.reached("n");
+    w.grade("Bio", "q", "digests/b.md").unwrap();
+    // The save that takes the folder out is held where it drops the grades, after it has marked the
+    // lanes of the library.
+    let dropping = Opened(Arc::new(Gate::default()));
+    let at_drop = dropping.0.clone();
+    let steps = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = steps.clone();
+    w.core().set_lane_step_hook(Some(Arc::new(move |step, _| {
+        seen.lock().unwrap().push(step.to_string());
+        if step == "dropping" {
+            at_drop.wait();
+        }
+    })));
+    let saving = {
+        let (core, name) = (w.core().clone(), folder.clone());
+        std::thread::spawn(move || take_out(&core, &name))
+    };
+    assert!(dropping.held(1), "the save never came to the grades");
+    // The grade on its way lands in that time: the lane is marked, so it ends and sends nothing
+    // behind it.
+    w.go("n");
+    assert!(
+        until(WAIT, || {
+            steps.lock().unwrap().iter().any(|step| step == "ended") || w.sent().len() > 1
+        }),
+        "the lane neither ended nor sent: {:?}",
+        steps.lock().unwrap()
+    );
+    assert_eq!(
+        w.sent(),
+        ["n"],
+        "a grade was sent from a lane that had left"
+    );
+    dropping.open();
+    saving.join().unwrap();
+    assert_eq!(flush_grades(w.core(), WAIT), 0);
+    assert_eq!(w.sent(), ["n"]);
+}
+
+#[test]
+fn a_hold_a_library_left_with_is_not_one_that_a_hold_of_the_library_that_came_back_joins() {
+    let setup = Setup::new();
+    let worker = worker_for(&setup);
+    let (setup, kept) = setup.with_library("lib", true);
+    let (mut setup, second) = setup.with_library("second", false);
+    make_library(&kept);
+    make_library(&second);
+    setup.worker = worker;
+    setup.timings = Some(slow());
+    let w = World {
+        run: setup.start(),
+        root: second.clone(),
+        pipes: HashMap::new(),
+    };
+    let text = second.to_string_lossy().into_owned();
+    // A Replace holds the lecture's grades, and the library leaves the settings and comes back
+    // while it is still out.
+    let first = w.core().hold_grades(&text, "Bio", "digests/a.md").unwrap();
+    take_out(w.core(), &second);
+    edit(w.core(), |settings| {
+        core_support::list(settings, &second, false)
+    })
+    .unwrap();
+    // A Replace of the same lecture in the library that is back is the only one that holds it now:
+    // the grade made meanwhile is held with it, and not sent.
+    let again = w.core().hold_grades(&text, "Bio", "digests/a.md").unwrap();
+    w.grade("Bio", "g", "digests/a.md").unwrap();
+    assert_eq!(w.held_ids(), ["g"], "{:?}", w.queue());
+    assert_eq!(w.lane_ids("Bio"), Vec::<String>::new());
+    // It ends before the old one does: the grade is put back at once, and is not kept for a Replace
+    // of a library that had left.
+    again.release();
+    assert_eq!(
+        w.held_ids(),
+        Vec::<String>::new(),
+        "the grade stayed held for the hold of a library that had left"
+    );
+    assert_eq!(flush_grades(w.core(), WAIT), 0);
+    assert_eq!(w.landed(), ["g"]);
+    first.release();
+}
+
+#[test]
+fn a_start_judges_only_the_grades_the_last_run_left_and_not_one_made_since() {
+    let setup = Setup::new();
+    let worker = worker_for(&setup);
+    let (mut setup, root) = setup.with_library("lib", true);
+    make_library(&root);
+    setup.worker = worker;
+    setup.timings = Some(quick());
+    // The digest of a held grade is a pipe: the start's look at it waits until the test lets go, so
+    // that the check of the queued grades, which comes after, can be made to wait for a new grade.
+    fs::remove_file(root.join("Bio/digests/a.md")).unwrap();
+    let digest = Fifo::new(&root.join("Bio/digests"), "a.md");
+    leave(
+        &setup.scratch,
+        json!([lane_with(&root, "Gone", &["lost"])]),
+        json!([hold_json(
+            &root,
+            "Bio",
+            "digests/a.md",
+            &sha256_hex(b"before"),
+            &["h1"]
+        )]),
+    );
+    let run = setup.start();
+    let (opened, opened_rx) = channel::<()>();
+    let (close, close_rx) = channel::<()>();
+    let path = digest.path().to_path_buf();
+    let holder = std::thread::spawn(move || {
+        let writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let _ = opened.send(());
+        let _ = close_rx.recv();
+        drop(writer);
+    });
+    opened_rx
+        .recv_timeout(WAIT)
+        .expect("the start never looked at the held digest");
+    // A grade of the class that is gone, made in this run, is in its lane when the check comes.
+    study_progress(
+        &run.core,
+        write_args(&root, "Gone", "grade", "fresh", Some("digests/z.md")),
+    )
+    .unwrap();
+    close.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(
+        until(WAIT, || run.log().contains("its lanes are let go")),
+        "{}",
+        run.log()
+    );
+    assert_eq!(flush_grades(&run.core, WAIT), 0);
+    // Only the one the last run left is dropped; the new one is the caller's and is sent.
+    let log = run.log();
+    assert!(
+        log.contains("dropped 1 queued grades of Gone"),
+        "the grades the last run left were not the only ones judged: {log}"
+    );
+    let landed = fs::read_to_string(run.scratch.root.join("landed")).unwrap_or_default();
+    assert_eq!(landed.lines().collect::<Vec<_>>(), ["fresh"], "{log}");
 }
 
 // --- how a lane is found and ended ------------------------------------------------------------------
@@ -1754,6 +1963,58 @@ fn a_grade_made_later_in_the_first_spelling_does_not_pass_one_made_earlier_in_th
     looks.open();
     w.drained();
     assert_eq!(w.landed(), ["g1", "g2", "g3"]);
+}
+
+#[test]
+fn a_start_keeps_the_queued_grades_of_a_library_that_is_away_and_drops_those_of_a_class_that_is_gone(
+) {
+    let setup = Setup::new();
+    let worker = worker_for(&setup);
+    let (setup, away) = setup.with_library("away", false);
+    let (mut setup, root) = setup.with_library("lib", true);
+    make_library(&root);
+    make_library(&away);
+    // The drive of the second library is away: its folder is not there.
+    fs::remove_dir_all(&away).unwrap();
+    setup.worker = worker;
+    // A write that is sent and fails waits out a long delay, so the queue is as the start left it.
+    setup.timings = Some(slow());
+    leave(
+        &setup.scratch,
+        json!([
+            lane_with(&away, "Bio", &["q1", "q2"]),
+            lane_with(&root, "Gone", &["lost"]),
+        ]),
+        json!([]),
+    );
+    let run = setup.start();
+    assert!(
+        until(WAIT, || run.log().contains("its lanes are let go")),
+        "{}",
+        run.log()
+    );
+    // The queued grades of the library that is away wait for it; the class that is gone from a
+    // library that is there can't take its grades, so they are dropped, with a line in the log.
+    let queue = run.core.pending_writes().snapshot();
+    let lanes: Vec<(&str, Vec<String>)> = queue
+        .lanes
+        .iter()
+        .map(|lane| (lane.root.as_str(), ids_of(&lane.writes)))
+        .collect();
+    assert_eq!(
+        lanes,
+        [(
+            away.to_str().unwrap(),
+            vec!["q1".to_string(), "q2".to_string()]
+        )],
+        "{queue:?}"
+    );
+    let log = run.log();
+    assert!(
+        log.contains("dropped 1 queued grades of Gone") && log.contains("the class folder is gone"),
+        "{log}"
+    );
+    assert!(!log.contains("queued grades of Bio"), "{log}");
 }
 
 #[test]

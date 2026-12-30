@@ -87,6 +87,11 @@ fn worker() -> String {
 
 /// A Core with one library (the active one, with the classes Bio and Chem) and `timings`.
 fn world_with(timings: Timings) -> World {
+    world_dated(timings, None)
+}
+
+/// [`world_with`], dating what Core writes by `clock` when there is one.
+fn world_dated(timings: Timings, clock: Option<Arc<dyn arbor_core::Clock>>) -> World {
     let setup = Setup::new();
     let pipes = pipes_dir_for(&setup);
     let worker = worker().replace("PIPES", &pipes.to_string_lossy());
@@ -94,6 +99,7 @@ fn world_with(timings: Timings) -> World {
     make_library(&root);
     let mut setup = setup.with_worker(&worker);
     setup.timings = Some(timings);
+    setup.clock = clock;
     World {
         run: setup.start(),
         root,
@@ -427,6 +433,29 @@ fn the_writes_of_a_class_reach_the_worker_in_the_order_they_were_made_even_after
     // The last change says nothing is left, and no failure.
     w.told_nothing_is_left("Bio");
     assert!(w.dropped().is_empty());
+}
+
+#[test]
+fn a_write_that_fails_again_keeps_the_time_of_its_first_failure() {
+    // Each time Core reads the clock it is a millisecond later, so a time set again would differ.
+    let w = world_dated(quick(), Some(Arc::new(common::files::StepClock::new())));
+    w.modes("a", &["transient", "transient", "transient", "ok"]);
+    w.grade("Bio", "a").unwrap();
+    w.drained();
+    w.told_nothing_is_left("Bio");
+    let failing_since: Vec<_> = w
+        .changes("Bio")
+        .into_iter()
+        .filter_map(|(_, since)| since)
+        .collect();
+    assert!(
+        failing_since.len() >= 3,
+        "the class was told of each failure: {failing_since:?}"
+    );
+    assert!(
+        failing_since.iter().all(|since| *since == failing_since[0]),
+        "the time of the first failure was replaced: {failing_since:?}"
+    );
 }
 
 #[test]

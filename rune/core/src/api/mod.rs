@@ -416,11 +416,33 @@ pub(crate) fn typed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
 }
 
 /// Runs one worker command and gives its answer, with the kind of its error set from its text:
-/// see [`worker_error`].
+/// see [`worker_error`]. What it returned is told to the hub ([`run_noting_the_hub`]).
 pub(crate) fn worker_json(core: &Core, sub: &[String]) -> Result<Value, ApiError> {
-    core.bridge()
-        .run_json(sub, crate::python::rules::worker_deadline(sub))
-        .map_err(worker_error)
+    run_noting_the_hub(core, sub).map_err(worker_error)
+}
+
+/// Runs one worker command and gives what the bridge gave, and tells the hub of the library the
+/// command names with `--root` what it returned, whether it worked or not. A command that runs in
+/// a library may have committed and synced (a grade, a card, the class settings): when the sync
+/// stopped on a conflict, the worker says so on its standard error and leaves the session file,
+/// and the library is held from here, before anything else could start in it, and the app is told
+/// at once. A command that names no library tells nobody.
+///
+/// The caller holds no lock the hub takes: the hub's own is taken for the note and let go, and the
+/// events the note queued are sent on this thread after that, as for any change of the hub's.
+pub(crate) fn run_noting_the_hub(core: &Core, sub: &[String]) -> Result<Value, ApiError> {
+    let result = core
+        .bridge()
+        .run_json(sub, crate::python::rules::worker_deadline(sub));
+    if let Some(root) = crate::python::rules::library_of(sub, None) {
+        core.runner().hub().note_worker_result(
+            &root,
+            result
+                .as_ref()
+                .is_ok_and(crate::sync_result::reports_sync_conflict),
+        );
+    }
+    result
 }
 
 /// `error` of the bridge with its kind set from its text: the viewer's refusal is `Invalid` (a role

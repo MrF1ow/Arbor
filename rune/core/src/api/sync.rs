@@ -32,15 +32,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::api::{
-    call, paths, typed, worker_error, worker_files, READ_SYNC_CONFLICT, SYNC_ABORT, SYNC_CONTINUE,
-    SYNC_NOW, SYNC_RESOLVE, SYNC_SET_REMOTE, SYNC_SET_SHARED, SYNC_SHOW, SYNC_STATES,
+    call, paths, run_noting_the_hub, typed, worker_error, worker_files, READ_SYNC_CONFLICT,
+    SYNC_ABORT, SYNC_CONTINUE, SYNC_NOW, SYNC_RESOLVE, SYNC_SET_REMOTE, SYNC_SET_SHARED, SYNC_SHOW,
+    SYNC_STATES,
 };
 use crate::conflict_session;
 use crate::error::{ApiError, ErrorKind};
 use crate::events::SyncStateRow;
 use crate::job_runner::ManualRun;
 use crate::library_paths::resolve_in_root;
-use crate::python::rules::worker_deadline;
 use crate::python_json::read_like_python;
 use crate::remote_address::require_allowed;
 use crate::repo_locks::hold_repo_lock_within;
@@ -89,11 +89,10 @@ fn sync_error(error: ApiError) -> ApiError {
     refused_credentials(worker_error(error))
 }
 
-/// Runs one sync command of the worker and gives its answer.
+/// Runs one sync command of the worker and gives its answer. The hub is told what it returned, as
+/// for every command that names a library ([`run_noting_the_hub`]).
 pub(super) fn run(core: &Core, sub: &[String]) -> Result<Value, ApiError> {
-    core.bridge()
-        .run_json(sub, worker_deadline(sub))
-        .map_err(sync_error)
+    run_noting_the_hub(core, sub).map_err(sync_error)
 }
 
 /// The worker's argument list: its command, the library, then `rest`.

@@ -277,6 +277,60 @@ fn a_study_file_that_is_missing_or_not_the_right_json_fails_with_the_systems_or_
 }
 
 #[test]
+fn a_study_file_whose_fields_are_not_of_the_types_it_names_is_an_error_not_a_value() {
+    let run = start();
+    let root = library(&run, "lib");
+    // v0.6.3 gave any JSON the file held; a file read as `StudyFile` is refused where a field is of
+    // another type, with the parser's text. Each: the file's text and what the error says.
+    let files = [
+        (
+            "number_id.json",
+            r#"{"cards":[{"id":7,"front":"Q"}]}"#,
+            "invalid type: integer `7`, expected a string",
+        ),
+        (
+            "text_version.json",
+            r#"{"schema_version":"1","cards":[]}"#,
+            "invalid type: string \"1\", expected u64",
+        ),
+        (
+            "cards_object.json",
+            r#"{"cards":{"id":"a"}}"#,
+            "invalid type: map, expected a sequence",
+        ),
+        (
+            "course_list.json",
+            r#"{"course":["Bio"]}"#,
+            "invalid type: sequence, expected a string",
+        ),
+        (
+            "a_card_that_is_text.json",
+            r#"{"questions":["x"]}"#,
+            "invalid type: string \"x\", expected struct StudyItem",
+        ),
+    ];
+    for (file, body, says) in files {
+        api_support::put(&root, &format!("Bio/study/{file}"), body);
+        let error = study(&run, &root, "Bio", file).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Io, "{file}");
+        assert!(
+            error.message.contains(says),
+            "{file}: {:?} does not say {says:?}",
+            error.message
+        );
+    }
+    // the same fields of the right types, and what the types do not name, are read
+    api_support::put(
+        &root,
+        "Bio/study/fine.json",
+        r#"{"schema_version":1,"cards":[{"id":"a","front":7}],"other":[1,"x"]}"#,
+    );
+    let file = study(&run, &root, "Bio", "fine.json").unwrap();
+    assert_eq!(file.cards.unwrap()[0].extra["front"], 7);
+    assert_eq!(file.extra["other"], json!([1, "x"]));
+}
+
+#[test]
 fn a_study_file_with_a_key_twice_gives_the_last_one_as_v063_did() {
     let run = start();
     let root = library(&run, "lib");

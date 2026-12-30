@@ -19,6 +19,9 @@ proof name must match a `fn` under `rune/` or a scene.
   started the program and answered at once, whatever the path.
 - **A known difference from v0.6.3**: making a class in a library whose folder is gone says
   "Library folder not found: <path>", where v0.6.3 showed the system's own text for the missing folder.
+- **A known difference from v0.6.3**: reading a study file gives it as typed data, so a study file whose fields are
+  not of the types the app reads is an error with the parser's text (for example an `id` that is a number, or `cards`
+  that is not a list), where v0.6.3 gave whatever JSON the file held.
 
 | id | item | phase | proof |
 |---|---|---|---|

@@ -11,7 +11,8 @@ use serde_json::json;
 
 use crate::api::paths;
 use crate::api::{
-    call, typed, CHECK_AUTH, LIST_MODELS, LIST_PROVIDERS, READ_PROVIDER_USAGE, USAGE_SUMMARY,
+    call, run_noting_the_hub, typed, CHECK_AUTH, LIST_MODELS, LIST_PROVIDERS, READ_PROVIDER_USAGE,
+    USAGE_SUMMARY,
 };
 use crate::backend::SignInCheck;
 use crate::calls::QUITTING;
@@ -203,7 +204,7 @@ pub fn list_models(core: &Core, args: ListModelsArgs) -> Result<ModelList, ApiEr
             sub.push("--provider".to_string());
             sub.push(provider);
         }
-        typed(core.bridge().run_json(&sub, worker_deadline(&sub))?)
+        typed(run_noting_the_hub(core, &sub)?)
     })
 }
 
@@ -228,7 +229,7 @@ pub fn list_providers(core: &Core, args: ListProvidersArgs) -> Result<Vec<Provid
     call(core, &LIST_PROVIDERS, args, |core, args| {
         let mut sub = vec!["list-providers".to_string()];
         root_args(&mut sub, args.root.as_deref())?;
-        typed(core.bridge().run_json(&sub, worker_deadline(&sub))?)
+        typed(run_noting_the_hub(core, &sub)?)
     })
 }
 

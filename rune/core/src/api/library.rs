@@ -20,9 +20,9 @@ use serde_json::Value;
 
 use crate::api::paths;
 use crate::api::{
-    call, typed, CREATE_COURSE, GET_KNOWLEDGE_SETTINGS, INIT_ARBOR_DB, INIT_KNOWLEDGE_REPO,
-    LIBRARY_SHOW, LIST_COURSES, OPEN_DEADLINE, OPEN_FOLDER, SAVE_KNOWLEDGE_SETTINGS,
-    START_FOLDER_WATCH,
+    call, run_noting_the_hub, typed, CREATE_COURSE, GET_KNOWLEDGE_SETTINGS, INIT_ARBOR_DB,
+    INIT_KNOWLEDGE_REPO, LIBRARY_SHOW, LIST_COURSES, OPEN_DEADLINE, OPEN_FOLDER,
+    SAVE_KNOWLEDGE_SETTINGS, START_FOLDER_WATCH,
 };
 use crate::calls::QUITTING;
 use crate::db::{remove_stale_vector_index, with_connection};
@@ -31,7 +31,6 @@ use crate::library_paths::{resolve_for_write, resolve_in_root};
 use crate::log::Level;
 use crate::names::is_course_dir_name;
 use crate::process::{self, End, Fleet, RunOptions};
-use crate::python::rules::worker_deadline;
 use crate::Core;
 
 /// What starts the system's file manager on a folder.
@@ -377,7 +376,7 @@ pub fn library_show(core: &Core, args: LibraryShowArgs) -> Result<LibraryShow, A
             "--root".to_string(),
             root.to_string_lossy().into_owned(),
         ];
-        let answer = core.bridge().run_json(&sub, worker_deadline(&sub))?;
+        let answer = run_noting_the_hub(core, &sub)?;
         library_show_of(answer)
     })
 }

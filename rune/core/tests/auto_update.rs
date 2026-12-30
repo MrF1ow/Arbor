@@ -710,6 +710,46 @@ fn a_plan_that_is_out_when_its_library_leaves_the_settings_starts_nothing_and_sa
 }
 
 #[test]
+fn what_a_library_wanted_behind_a_plan_that_was_out_is_forgotten_when_it_left_the_settings() {
+    let rig = start(Choice::default());
+    rig.mark("hold-plan");
+    rig.plan(&[], &[]);
+    rig.report("Bio/one.pdf");
+    rig.pstarted.wait(WAIT);
+    // A second report comes behind the plan that is out: one more plan is wanted.
+    rig.report("Bio/two.pdf");
+    assert!(
+        rig.core().wait_follow_ups_looked_at(WAIT),
+        "the follow-up thread never caught up"
+    );
+    // The library leaves the settings and comes back as the active one while the first plan is out:
+    // what it wanted before it left is not planned for the library that came back.
+    let other = common::library_in(&rig.run.scratch, "other");
+    library(&other, &Choice::default());
+    let path = rig.root.to_string_lossy().into_owned();
+    core_support::edit(rig.core(), |settings| {
+        core_support::list(settings, &other, true);
+        settings.knowledge_roots.retain(|entry| entry.path != path);
+    })
+    .unwrap();
+    assert!(
+        rig.core().wait_follow_ups_looked_at(WAIT),
+        "the follow-up thread never caught up"
+    );
+    core_support::edit(rig.core(), |settings| {
+        core_support::list(settings, &rig.root, true)
+    })
+    .unwrap();
+    rig.pgo.signal(WAIT);
+    rig.settle();
+    assert_eq!(
+        rig.plans(),
+        1,
+        "a plan was made for what the library wanted before it left"
+    );
+}
+
+#[test]
 fn reports_that_wait_behind_a_busy_thread_are_one_plan() {
     let rig = start(Choice {
         // The Update that ends below makes its follow-up wait for a sign-in check.

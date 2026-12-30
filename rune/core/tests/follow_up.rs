@@ -427,6 +427,40 @@ fn a_failed_or_cancelled_flashcards_job_starts_no_quiz_and_says_so_in_the_log_an
     );
 }
 
+#[test]
+fn a_quiz_that_waits_for_flashcards_is_forgotten_when_its_library_leaves_the_settings() {
+    let rig = start(Choice::default());
+    rig.mark("hold-flashcards");
+    rig.update("Bio", 1);
+    rig.gstarted.wait(WAIT);
+    let flashcards = study_jobs_started(&rig.run.events.all()).remove(0);
+    // The library leaves the settings, and another is the active one, while the flashcards run: the
+    // quiz that waited for them is not waited for any more.
+    let other = library_in(&rig.run.scratch, "other");
+    library(&other, None, false, false);
+    let path = rig.root.to_string_lossy().into_owned();
+    core_support::edit(rig.core(), |settings| {
+        list(settings, &other, true);
+        settings.knowledge_roots.retain(|entry| entry.path != path);
+    })
+    .unwrap();
+    assert!(
+        rig.core().wait_follow_ups_looked_at(WAIT),
+        "the follow-up thread never caught up"
+    );
+    rig.mark("fail-flashcards");
+    rig.ggo.signal(WAIT);
+    rig.run
+        .events
+        .wait_until("the flashcards job to end", |events| {
+            core_support::job_ended(events, &flashcards)
+        });
+    rig.settle();
+    assert_eq!(rig.lines(), vec![], "a quiz was waited for");
+    assert!(!rig.run.log().contains(QUIZ_NOT_STARTED));
+    assert_eq!(rig.skills(), ["flashcards:Bio"]);
+}
+
 fn study_args(rig: &Rig, class: &str, skill: &str) -> StartStudyJobArgs {
     StartStudyJobArgs {
         root: rig.root.to_string_lossy().into_owned(),

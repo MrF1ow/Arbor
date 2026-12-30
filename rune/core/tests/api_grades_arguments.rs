@@ -13,13 +13,15 @@ use std::time::Duration;
 use arbor_core::api::study::*;
 use arbor_core::events::CoreEvent;
 use arbor_core::ErrorKind;
-use common::api_values::{UP, UP_FILE};
+use common::api_values::{
+    ABS_DIGEST, ABS_HOSTS, UP, UP_AFTER_BACKSLASH, UP_AFTER_FILE, UP_FILE, UP_IN_DIGESTS,
+};
 use common::library_in;
-use core_support::{make_repository, Running, Setup};
+use core_support::{make_repository, Running, Setup, WAIT};
 
 /// The worker: every call's arguments go to `argv`.
 const WORKER: &str = r#"
-line=$(printf '%s\037' "$@"); echo "$line" >> "$here/argv"
+line=$(printf '%s\037' "$@"); printf '%s\n' "$line" >> "$here/argv"
 case "$1" in
   check-auth) echo '{"authenticated":true}' ;;
   *) echo '{}' ;;
@@ -246,6 +248,86 @@ fn a_wrong_argument_is_refused_with_v063s_words_and_nothing_is_queued() {
         .all()
         .iter()
         .all(|event| !matches!(event, CoreEvent::GradesChanged { .. })));
+    let argv = fs::read_to_string(run.scratch.root.join("argv")).unwrap_or_default();
+    assert!(!argv.contains("study-progress"), "{argv}");
+}
+
+// --- the digest, as a card holds it ---------------------------------------------------------------
+
+/// The ways a card, or a quiz question, can write the digest it came from: both forms the screens
+/// know, the bare file name, a backslash, a class's older name, and a file that is not a note.
+const SPELLINGS: [&str; 7] = [
+    "digests/a.md",
+    "Bio/digests/a.md",
+    "a.md",
+    "digests\\a.md",
+    "Older/digests/a.md",
+    "digests/a.txt",
+    "digests/a..md",
+];
+
+/// What the worker was given for `--digest` in each `study-progress` call, in order.
+fn digests_sent(run: &Running) -> Vec<String> {
+    fs::read_to_string(run.scratch.root.join("argv"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("study-progress"))
+        .filter_map(|line| {
+            line.split('\u{1f}')
+                .find_map(|part| part.strip_prefix("--digest=").map(str::to_string))
+        })
+        .collect()
+}
+
+#[test]
+fn a_grade_or_a_quiz_answer_is_queued_and_sent_with_the_digest_as_it_was_given() {
+    let (run, root) = start();
+    fs::create_dir_all(root.join("Bio/study")).unwrap();
+    fs::create_dir_all(root.join("Bio/digests")).unwrap();
+    for (at, spelling) in SPELLINGS.iter().enumerate() {
+        for action in ["grade", "quiz"] {
+            let mut args = write_args(&root, "Bio", action, &format!("c{at}"));
+            args.digest = Some((*spelling).into());
+            assert_eq!(
+                study_progress(&run.core, args).unwrap(),
+                StudyProgress::Queued,
+                "{action} {spelling:?}"
+            );
+        }
+    }
+    assert_eq!(flush_grades(&run.core, WAIT), 0);
+    let mut sent = digests_sent(&run);
+    let mut given: Vec<String> = SPELLINGS
+        .iter()
+        .flat_map(|spelling| [spelling.to_string(), spelling.to_string()])
+        .collect();
+    sent.sort();
+    given.sort();
+    assert_eq!(sent, given);
+}
+
+#[test]
+fn a_digest_with_a_nul_an_absolute_path_or_a_parent_part_is_refused_in_every_spelling() {
+    let (run, root) = start();
+    for bad in [
+        UP_FILE,
+        UP_IN_DIGESTS,
+        UP_AFTER_FILE,
+        "digests\\..\\x.md",
+        "..\\x.md",
+        UP_AFTER_BACKSLASH,
+        ABS_HOSTS,
+        ABS_DIGEST,
+        "digests/a\0.md",
+        "\0",
+    ] {
+        let mut args = write_args(&root, "Bio", "grade", "x");
+        args.digest = Some(bad.into());
+        let error = study_progress(&run.core, args).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{bad:?}");
+        assert_eq!(error.message, "Invalid digest path", "{bad:?}");
+    }
+    assert_eq!(flush_grades(&run.core, Duration::ZERO), 0);
     let argv = fs::read_to_string(run.scratch.root.join("argv")).unwrap_or_default();
     assert!(!argv.contains("study-progress"), "{argv}");
 }

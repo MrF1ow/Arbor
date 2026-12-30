@@ -287,6 +287,46 @@ fn a_library_is_named_the_first_time_it_is_the_active_one_and_not_again_when_it_
     assert_eq!(asked(&run), 2);
 }
 
+/// The call a job's end asks for a library that the settings do not list answers that it is not
+/// there. It has returned, so it is not out any more: the follow-ups settle, and the library, listed
+/// and made the active one later, is named as any library is the first time it is the active one.
+#[test]
+fn a_naming_call_that_found_its_library_unlisted_is_not_left_out_and_the_library_is_named_when_listed(
+) {
+    let (setup, root) = scratch_library(Setup::new().with_worker(WORKER), "lib", true);
+    library(&root, None);
+    let away = common::library_in(&setup.scratch, "away");
+    library(&away, None);
+    let run = setup.start();
+    settle(&run);
+    assert_eq!(asked(&run), 1, "the active library is named at start");
+    // A job ran in a library that is not listed: its end asks for a call, which finds it gone.
+    let id = submit_update(&run.core, &away, "Bio", 1);
+    run.events
+        .wait_until("the Update to end", |events| job_ended(events, &id));
+    assert!(
+        run.core.wait_follow_ups_settled(WAIT),
+        "a naming call stays out after it has returned"
+    );
+    assert_eq!(
+        asked(&run),
+        1,
+        "nothing was named in the library that is not listed"
+    );
+    // The library is listed and is the active one now: named, the first time it is.
+    core_support::edit(&run.core, |settings| {
+        core_support::list(settings, &away, true)
+    })
+    .unwrap();
+    assert!(
+        until(WAIT, || asked(&run) == 2),
+        "the library was never named when it was listed: {:?}",
+        run.calls()
+    );
+    assert!(run.calls_to("apply-auto-names")[1].ends_with(&away.to_string_lossy().to_string()));
+    settle(&run);
+}
+
 #[test]
 fn a_settings_file_that_could_not_be_read_at_start_brings_the_naming_when_it_is_read() {
     let (setup, root) = scratch_library(Setup::new().with_worker(WORKER), "lib", true);

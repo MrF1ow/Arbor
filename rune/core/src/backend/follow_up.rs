@@ -712,8 +712,10 @@ impl Worker {
         let how = match answer {
             Answer::Viewer => Done::Ran,
             Answer::Gone => {
-                // Not one of the settings' libraries now (or not yet): nothing of it is kept.
-                self.names.remove(root);
+                // Not one of the settings' libraries when the call looked (it left, or is not
+                // listed yet). The call has returned, so it is not out any more.
+                let call = self.names.returned_unlisted(root);
+                self.ask(inner, call);
                 return;
             }
             Answer::KeptOut => Done::KeptOut,

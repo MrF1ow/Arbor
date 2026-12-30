@@ -259,6 +259,11 @@ pub struct StudyFile {
 
 /// A study file of a class.
 ///
+/// The file is read as [`StudyFile`], typed, where v0.6.3 gave any JSON the file held: a file whose
+/// fields are not of the types named there (an `id` that is a number, `cards` that is not a list, a
+/// file that is a list) is an error, not a value. This stays, and `rune/PARITY.md` lists it as a
+/// known difference. A key that stands twice is its last, as in v0.6.3.
+///
 /// Errors: `Invalid` for a class or file name that is not one plain name, and "Invalid path" for a
 /// link that leads out of the library; `NotFound` ("No such file or directory (os error 2)", the
 /// system's text, as in v0.6.3) for a file that is not there; `Io` for one that is not JSON of the

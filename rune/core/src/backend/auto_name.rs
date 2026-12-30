@@ -224,6 +224,28 @@ impl Names {
         }
     }
 
+    /// The call for `root` has returned, and the library was not one of the settings' libraries
+    /// when it looked. The call is not out any more, whichever way the library went meanwhile:
+    ///
+    /// * it left and stayed away, or was never listed: nothing of it is kept;
+    /// * it left and came back while the call was out: the new life is kept, free of the call of
+    ///   the earlier one, and what it asked while that was out is asked now.
+    ///
+    /// [`Names::remove`] is for a library that leaves the settings, and keeps the call that is out.
+    pub(super) fn returned_unlisted(&mut self, root: &Path) -> Option<Call> {
+        let library = self.libraries.get_mut(root)?;
+        if library.gone || !library.old_out {
+            self.libraries.remove(root);
+            return None;
+        }
+        library.in_flight = false;
+        library.old_out = false;
+        if std::mem::take(&mut library.ask_after) {
+            return Self::ask_at_idle(library);
+        }
+        None
+    }
+
     fn ask_at_idle(library: &mut Library) -> Option<Call> {
         if !library.armed {
             return None;
@@ -409,6 +431,83 @@ mod tests {
         );
         assert_eq!(names.done(&lib(), Done::Ran, Instant::now()), None);
         assert!(!names.out(&lib()));
+    }
+
+    #[test]
+    fn a_call_that_found_its_library_gone_for_good_frees_it_and_keeps_nothing() {
+        let mut names = names();
+        assert_eq!(names.active(&lib()), Some(call(true)));
+        names.remove(&lib());
+        assert!(names.out(&lib()), "the call is still out");
+        // The call returns: its library is not listed, and nothing of it is kept.
+        assert_eq!(names.returned_unlisted(&lib()), None);
+        assert!(!names.out(&lib()));
+        assert!(!names.in_flight(), "nothing is out for any library");
+        assert_eq!(names.next_due(), None);
+        assert_eq!(names.active(&lib()), Some(call(true)), "as new");
+    }
+
+    #[test]
+    fn a_call_that_found_its_library_gone_after_it_left_twice_frees_it_too() {
+        let mut names = names();
+        names.active(&lib());
+        names.remove(&lib());
+        assert_eq!(names.active(&lib()), None);
+        names.remove(&lib());
+        assert_eq!(names.returned_unlisted(&lib()), None);
+        assert!(!names.in_flight());
+        assert_eq!(names.active(&lib()), Some(call(true)), "as new");
+    }
+
+    #[test]
+    fn a_call_that_found_its_library_gone_leaves_the_new_life_of_one_that_came_back_and_asks_what_it_asked_meanwhile(
+    ) {
+        let mut names = names();
+        names.active(&lib());
+        names.remove(&lib());
+        // Back as the active library while the call of its earlier life is out: not asked beside it.
+        assert_eq!(names.active(&lib()), None);
+        assert!(names.out(&lib()));
+        // The old call returns, its look at the settings having been made while the library was
+        // away. The new life is kept, no call of its own is out, and what it asked is asked now.
+        assert_eq!(names.returned_unlisted(&lib()), Some(call(true)));
+        assert!(names.out(&lib()), "the call it asked for is out");
+        // That call returns like any other: nothing of the earlier life is left.
+        assert_eq!(names.done(&lib(), Done::Busy, Instant::now()), None);
+        assert!(
+            names.retry_at(&lib()).is_some(),
+            "a refusal is retried as for any call"
+        );
+        assert!(!names.out(&lib()));
+    }
+
+    #[test]
+    fn a_call_that_found_its_library_gone_leaves_a_new_life_that_asked_nothing_free_and_armed_as_it_was(
+    ) {
+        let mut names = names();
+        names.active(&lib());
+        names.remove(&lib());
+        // A job started in the library that came back: nothing was asked while the call was out.
+        names.job_started(&lib());
+        assert!(names.out(&lib()));
+        assert_eq!(names.returned_unlisted(&lib()), None);
+        assert!(!names.out(&lib()), "no call is out");
+        assert!(!names.in_flight());
+        // The new life is kept: its job, ended while nothing is out, asks.
+        assert_eq!(edge(&mut names, SyncState::Idle, 1), None);
+        assert_eq!(edge(&mut names, SyncState::Idle, 0), Some(call(true)));
+    }
+
+    #[test]
+    fn a_call_that_found_a_library_that_was_never_listed_frees_it_and_keeps_nothing() {
+        let mut names = names();
+        // Asked for a library the settings do not list (yet): no removal came first.
+        assert_eq!(names.active(&lib()), Some(call(true)));
+        assert!(names.out(&lib()));
+        assert_eq!(names.returned_unlisted(&lib()), None);
+        assert!(!names.out(&lib()));
+        assert!(!names.in_flight());
+        assert_eq!(names.active(&lib()), Some(call(true)), "as new");
     }
 
     #[test]

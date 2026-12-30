@@ -7,9 +7,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::api::paths;
-use crate::api::{call, typed, REINDEX_KNOWLEDGE, SEARCH_KNOWLEDGE};
+use crate::api::{call, run_noting_the_hub, typed, REINDEX_KNOWLEDGE, SEARCH_KNOWLEDGE};
 use crate::error::ApiError;
-use crate::python::rules::worker_deadline;
 use crate::search::search_documents;
 pub use crate::search::SearchHit;
 use crate::Core;
@@ -70,6 +69,6 @@ pub fn reindex_knowledge(core: &Core, args: ReindexKnowledgeArgs) -> Result<Rein
             "--root".to_string(),
             root.to_string_lossy().into_owned(),
         ];
-        typed(core.bridge().run_json(&sub, worker_deadline(&sub))?)
+        typed(run_noting_the_hub(core, &sub)?)
     })
 }
