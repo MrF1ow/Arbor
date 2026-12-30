@@ -199,7 +199,9 @@ fn leader_has_ended(pid: libc::pid_t) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::may_signal;
+    use super::{may_signal, Group};
+    use crate::process::Command;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn group_numbers_that_are_not_a_childs_are_never_signalled() {
@@ -222,5 +224,67 @@ mod tests {
                 "group {group}"
             );
         }
+    }
+
+    /// Starts `program` as a group leader of its own, with no fleet.
+    fn start(program: &str, args: &[&str]) -> Group {
+        Command::new(program)
+            .args(args)
+            .start()
+            .unwrap_or_else(|e| panic!("{program} did not start: {e:?}"))
+            .group
+    }
+
+    /// A group whose leader ended and was waited for, with its number set to `number`: what the
+    /// system giving that number to another process looks like from the group's side.
+    fn waited_for_with_number_of(number: u32) -> Group {
+        let mut ended = start("true", &[]);
+        ended.wait().expect("wait for the child that ends at once");
+        assert!(ended.is_reaped());
+        // Only now: until the wait set its status, the number is still its own, so a panic
+        // before this line can never leave a group holding another process's number with no
+        // status.
+        ended.pid = number as libc::pid_t;
+        ended
+    }
+
+    /// Looks for as long as a signal needs to land, and fails the moment `running` has ended.
+    fn assert_still_running(running: &mut Group, after: &str) {
+        let until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < until {
+            let status = running.try_wait().expect("look at the running child");
+            assert!(
+                status.is_none(),
+                "the child that was never asked to stop ended after {after}: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_group_whose_leader_was_waited_for_is_never_signalled() {
+        // Declared first, so it is dropped last: its own drop ends it however the test ends.
+        let mut running = start("sleep", &["30"]);
+        assert!(running.try_wait().expect("look").is_none());
+        let number = running.pid();
+
+        // The second kind of group is dropped before `running` on a panic, and it only ever
+        // holds `running`'s number once it has a status.
+        let mut killed = waited_for_with_number_of(number);
+        killed.kill();
+        assert_still_running(&mut running, "kill");
+        drop(killed);
+
+        let mut stopped = waited_for_with_number_of(number);
+        let status = stopped
+            .stop_gently(Duration::ZERO)
+            .expect("stop a group that was waited for");
+        assert!(status.success(), "the status it was waited for with");
+        assert_still_running(&mut running, "stop_gently");
+        drop(stopped);
+
+        let dropped = waited_for_with_number_of(number);
+        drop(dropped);
+        assert_still_running(&mut running, "the drop");
     }
 }

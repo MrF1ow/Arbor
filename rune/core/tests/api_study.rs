@@ -20,7 +20,8 @@ use arbor_core::progress_files::{Counts, ProgressEntry, ProgressFile};
 use arbor_core::role::VIEWER_WRITE_DENIED;
 use arbor_core::{ApiError, ErrorKind};
 use common::library_in;
-use core_support::{make_repository, Running, Setup};
+use common::standin::Fifo;
+use core_support::{job_ended, make_repository, submit_update, Running, Setup, WAIT};
 use serde_json::{json, Value};
 
 const ME: &str = "me@x.org";
@@ -33,6 +34,12 @@ line=$(printf '%s\037' "$@"); echo "$line" >> "$here/argv"
 if [ -e "$here/fail-$1" ]; then cat "$here/fail-$1" >&2; exit 1; fi
 if [ -e "$here/answer-$1" ]; then cat "$here/answer-$1"; exit 0; fi
 case "$1" in
+  check-auth) echo '{"authenticated":true}' ;;
+  update)
+    echo '{"type":"run_started"}'
+    if [ -p "$here/job-enter" ]; then printf x > "$here/job-enter"; read x < "$here/job-gate"; fi
+    echo '{"type":"run_done"}' ;;
+  sync) echo '{"ok":true,"action":"pushed"}' ;;
   study-today) echo '{"courses":[],"weak_topics":[],"quiz_accuracy":{"this_week":{"correct":0,"total":0},"last_week":{"correct":0,"total":0}},"next_exam":null}' ;;
   study-plan) echo '{"done":0,"total":0,"tasks":[]}' ;;
   course-meta) echo '{}' ;;
@@ -788,6 +795,34 @@ fn append_card_passes_the_arguments_as_v063_built_them() {
             "digests/a.md"
         ]
     );
+}
+
+#[test]
+fn a_card_is_added_while_a_job_runs_in_the_library() {
+    let run = start();
+    let root = library(&run, None);
+    let enter = Fifo::new(&run.scratch.root, "job-enter");
+    let gate = Fifo::new(&run.scratch.root, "job-gate");
+    let job = submit_update(&run.core, &root, "Bio", 1);
+    // The job is in its worker and stays there until the gate is signalled.
+    enter.wait(WAIT);
+    assert!(!job_ended(&run.events.all(), &job));
+
+    let added = append_card(&run.core, card(&root)).expect("a running job does not stop a card");
+
+    assert_eq!(added.id, "c1");
+    let cards: Vec<_> = argv(&run)
+        .into_iter()
+        .filter(|call| call[0] == "append-card")
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert!(
+        !job_ended(&run.events.all(), &job),
+        "the card was added beside the job, not after it"
+    );
+    gate.signal(WAIT);
+    run.events
+        .wait_until("the job to end", |events| job_ended(events, &job));
 }
 
 #[test]

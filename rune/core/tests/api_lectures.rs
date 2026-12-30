@@ -318,7 +318,15 @@ fn keep_progress_works_when_the_digest_is_gone_and_while_a_sync_conflict_holds_t
 
 #[test]
 fn keep_progress_with_the_flags_lock_held_fails_and_changes_nothing() {
-    let run = start();
+    // A wait long enough to measure against; the lower bound is all that is claimed of it.
+    let wait = Duration::from_millis(200);
+    let run = Setup::new()
+        .with_worker(WORKER)
+        .with_timings(Timings {
+            flags_lock: wait,
+            ..Timings::fast()
+        })
+        .start();
     let root = library(&run, None);
     seed_flags(&root, pending());
     let before = fs::read(root.join(FLAGS)).unwrap();
@@ -326,7 +334,9 @@ fn keep_progress_with_the_flags_lock_held_fails_and_changes_nothing() {
         fs::File::create(root.join(".arbor/users/me@x.org/local/source-flags.lock")).unwrap();
     lock.lock().unwrap();
 
+    let started = Instant::now();
     let error = keep_progress(&run.core, keep(&root)).unwrap_err();
+    let waited = started.elapsed();
 
     assert_eq!(
         kind_and_text(&error),
@@ -335,8 +345,16 @@ fn keep_progress_with_the_flags_lock_held_fails_and_changes_nothing() {
             "Couldn't update the library's flags. Try again."
         )
     );
-    drop(lock);
+    assert!(waited >= wait, "gave up after {waited:?}, before the wait");
     assert_eq!(fs::read(root.join(FLAGS)).unwrap(), before);
+
+    drop(lock);
+    keep_progress(&run.core, keep(&root)).unwrap();
+    assert_eq!(
+        flags_json(&root)[SOURCE],
+        json!({"auto_name": false, "rebuild": true, "replace_pending": false}),
+        "once the lock is free the call goes through"
+    );
 }
 
 #[test]
@@ -843,7 +861,9 @@ fn split_source_frees_the_library_soon_after_a_worker_that_left_a_pipe_holder() 
     let moved = split_source(&run.core, split(&root)).unwrap();
 
     // The holder waits for a byte only this test writes: a call that waited for the end of the
-    // pipes would still be here at its deadline.
+    // pipes would stay until the command's own deadline (120 s) and then fail. The bound is a
+    // limit on that hang, set well under the deadline and well over what a slow machine takes for
+    // a call; it says nothing of how soon the call returns after the worker's end.
     assert!(
         started.elapsed() < Duration::from_secs(60),
         "{:?}",

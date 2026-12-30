@@ -286,6 +286,55 @@ fn a_hold_that_appears_during_the_wait_stops_the_command_before_it_changes_anyth
 }
 
 #[test]
+fn a_hold_only_the_hub_knows_of_stops_the_command_that_waits_for_the_lock() {
+    let h = Harness::new(3);
+    let root = h.library("hub-hold");
+    let held = match acquire_repo_lock(files::as_path(&root), &h.log, || true) {
+        RepoLockWait::Held(lock) => lock,
+        other => panic!("{other:?}"),
+    };
+    let changed = std::sync::atomic::AtomicBool::new(false);
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let (began, has_begun) = std::sync::mpsc::channel();
+    let result = h.run(|lecture| {
+        let command = LibraryCommand::begin(lecture, &root).expect("nothing holds it yet");
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                began.send(()).unwrap();
+                command.run_after(
+                    || {
+                        changed.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                    || {
+                        ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+            });
+            has_begun.recv().unwrap();
+            // The hub hears of a conflict while the command waits, and no session file is
+            // there: the lock is still held, so nothing it holds can be let go of first.
+            h.hub.hold_for_conflict(&root);
+            assert!(
+                !files::as_path(&root)
+                    .join(".arbor/sync-conflict.json")
+                    .exists(),
+                "the hub is the only one that knows"
+            );
+            drop(held);
+            waiting.join().unwrap()
+        })
+    });
+    assert_eq!(result.unwrap(), None, "nothing ran");
+    assert!(
+        !changed.load(std::sync::atomic::Ordering::SeqCst),
+        "and nothing changed"
+    );
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
 fn a_command_runs_what_it_is_given_in_order_and_notes_a_conflict_it_caused() {
     let h = Harness::new(3);
     let root = h.library("runs");

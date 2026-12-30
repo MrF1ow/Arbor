@@ -315,6 +315,8 @@ fn knowledge_settings_enable_watch_by_default() {
     assert!(!settings.auto_update && !settings.auto_embed && !settings.sync_after_commit);
     assert!(!settings.delete_sources_after_digest);
     assert_eq!(settings.auto_generate, AutoGenerate::default());
+    assert!(!settings.auto_generate.flashcards);
+    assert!(!settings.auto_generate.quiz);
 }
 
 #[test]
