@@ -60,9 +60,16 @@ name = "arbor-rune"
 version = "0.6.3"
 dependencies = [
  "arbor-core",
+ "chrono",
  "keyring",
+ "libc",
+ "notify",
  "rune",
+ "rune-core",
  "rune-kit",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
  "toml",
 ]
 

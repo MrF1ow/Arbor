@@ -12,6 +12,9 @@ proof name must match a `fn` under `rune/` or a scene.
   into one part but that acts on two screens gets its own later row (U3.6.8). Every row goes in this one table.
 - U2.32, U4 and U6 have no rows: U2.32 is not ported and U4 and U6 list no items.
 
+- **A known difference from v0.6.3**: when naming a lecture is refused, the message is shown under the usual title
+  for a failed naming, where v0.6.3 used the refusal's own text as the title.
+
 | id | item | phase | proof |
 |---|---|---|---|
 | U1.1 | Today, or First run with no library, and the settings read error | P5 | pending |
@@ -66,11 +69,37 @@ proof name must match a `fn` under `rune/` or a scene.
 | U3.6.7 | Dialogs Esc | P5 | pending |
 | U3.6.8 | Rename chat dialog Enter | P9 | pending |
 | U5.1 | Job events | P7 | pending |
-| U5.2 | Follow-ups after an Update | P3 | pending |
-| U5.3 | Auto-update on file changes and after Add files | P3 | pending |
-| U5.4 | Auto-naming | P3 | pending |
+| U5.2.1 | Flashcards start after an Update that succeeds, when flashcards are on | P3 | flashcards_and_then_the_quiz_follow_an_update_with_no_window |
+| U5.2.2 | The quiz starts once the flashcards job succeeded, or at once when flashcards are off, and not twice | P3 | the_quiz_is_made_at_once_when_flashcards_is_off, flashcards_the_user_queued_are_not_started_again_and_the_quiz_waits_for_them, a_quiz_of_the_class_that_is_waiting_is_not_started_again |
+| U5.2.3 | Nothing starts when both are off, the Update failed or no model is chosen | P3 | neither_is_made_when_neither_is_on_or_the_update_failed_or_no_model_is_chosen |
+| U5.2.4 | A failed or cancelled flashcards job starts no quiz, and the log says so | P3 | a_failed_or_cancelled_flashcards_job_starts_no_quiz_and_says_so_in_the_log_and_to_the_app |
+| U5.2.5 | A handler past its limit is given up with the "took too long" line | P3 | a_follow_up_past_the_limit_is_given_up_once_the_next_event_goes_on_and_the_late_one_starts_nothing |
+| U5.2.6 | A follow-up that fails tells the app its text, and the log file only its kind | P3 | a_follow_up_that_fails_gives_the_app_its_text_and_the_log_file_only_its_kind |
+| U5.2.7 | A viewer gets no follow-up and no sign-in check | P3 | a_viewer_gets_no_follow_up_and_no_sign_in_check_and_the_owner_of_the_same_library_does |
+| U5.3.1 | A report of the active library's files starts an Update for each class with rows, when watching and auto-update are on | P3 | a_watch_report_starts_an_update_for_each_class_with_rows_when_auto_update_is_on, a_report_needs_watch_enabled_and_an_import_does_not |
+| U5.3.2 | With auto-update off the review opens and nothing starts | P3 | with_auto_update_off_each_class_with_rows_gets_a_review_and_nothing_starts |
+| U5.3.3 | Rows that need a choice are held back for the review, the others start | P3 | rows_that_need_a_choice_go_to_the_review_and_the_others_start, only_rows_that_need_a_choice_open_the_review_and_start_nothing |
+| U5.3.4 | After Add files the import asks for a plan and starts the Update as a manual one | P3 | an_import_starts_the_update_with_the_manual_trigger |
+| U5.3.5 | An import with nothing to do says "Nothing to process" | P3 | nothing_pending_starts_nothing_and_only_an_import_says_so |
+| U5.3.6 | Files Core moved itself start no plan inside the window around the move | P3 | a_report_inside_the_window_of_a_move_starts_no_plan_and_still_reaches_the_sink, a_report_after_the_window_has_ended_is_planned |
+| U5.3.7 | With no model chosen the whole plan goes to the review and nothing starts | P3 | no_model_sends_the_whole_plan_to_the_review_and_says_nothing_of_it |
+| U5.3.8 | Work the library owes counts as work to start, while the rows that need a choice go to the review | P3 | work_that_is_owed_counts_as_something_to_start_while_the_rows_go_to_the_review |
+| U5.3.9 | A viewer gets no plan, job or review | P3 | a_viewer_gets_no_plan_no_job_and_no_review_and_the_owner_of_the_same_library_does |
+| U5.3.10 | The activity log says "Folder watch detected N file(s) to process." after a report and "Added files. N file(s) to process." after an import | P3 | a_watch_report_starts_an_update_for_each_class_with_rows_when_auto_update_is_on, an_import_starts_the_update_with_the_manual_trigger |
+| U5.3.11 | A plan that fails says "Watch plan failed:" after a report and "Plan failed:" after an import in the activity log, and the log file only its kind | P3 | a_plan_that_fails_says_so_in_the_activity_log_and_only_its_kind_in_the_log_file, a_plan_that_fails_after_an_import_says_plan_failed_in_the_activity_log |
+| U5.4.1 | The active library is named once when Core starts, and a viewer is not asked | P3 | the_active_library_is_named_once_when_core_starts_and_an_empty_answer_says_nothing, a_viewer_is_not_asked_and_is_told_nothing_when_core_starts_or_a_job_has_run |
+| U5.4.2 | A library is named again when a job ran in it and it is idle | P3 | a_library_is_named_again_when_a_job_ran_in_it_and_it_is_idle_and_not_for_its_own_commands, a_library_is_named_the_first_time_it_is_the_active_one_and_not_again_when_it_is_active_again |
+| U5.4.3 | A busy library gets one more try after the pause | P3 | a_busy_library_is_told_on_the_first_try_and_on_the_one_retry_and_asked_no_more, a_busy_first_try_is_made_again_after_the_pause_and_names_what_it_finds |
+| U5.4.4 | What was named and what failed reach the app in one event | P3 | what_was_named_and_what_failed_are_sent_in_one_event, a_call_that_failed_sends_its_text_as_the_one_failure_and_no_moves |
+| U5.4.5 | A library is asked one naming call at a time, and a job that ends while one is out asks once more when it returns | P3 | a_call_that_is_out_is_not_doubled_and_an_edge_meanwhile_asks_when_it_returns, only_a_job_arms_the_edge_from_busy_to_idle |
+| U5.4.6 | A call that a sync kept out is asked again when the hold ends, and not when a command's own busy period ends | P3 | a_call_that_was_kept_out_by_a_sync_asks_again_when_the_hold_ends_and_not_for_a_command |
+| U5.4.7 | A naming call keeps the watch window only when it moved a file | P3 | an_auto_name_that_moved_nothing_takes_its_own_window_back |
 | U5.5 | Job-finished refresh | P5 | pending |
 | U5.6 | The chat runner | P9 | pending |
 | U5.7 | The grade queue | P8 | pending |
-| U5.8 | Provider choice and the sign-in check | P3 | pending |
+| U5.8.1 | The provider is the library's override, else the shared library's, else the settings', with the model that goes with it | P3 | the_choice_is_the_override_then_the_librarys_provider_then_the_settings_each_missing_empty_or_unreadable, with_no_provider_a_job_runs_with_the_override_then_the_librarys_provider_then_the_settings_after_a_check, the_provider_goes_with_the_model_of_that_provider_and_never_the_settings_model |
+| U5.8.2 | An Update or a study job checks sign-in first, and a signed-out provider fails it with the signed-out text | P3 | a_provider_that_is_signed_out_or_whose_check_failed_starts_nothing_and_fails_as_auth_with_v063s_text |
+| U5.8.3 | A chat checks sign-in first, and a signed-out provider fails it with the signed-out text, which the log also holds | P3 | a_provider_that_is_signed_out_is_auth_with_v063s_text_and_the_place_is_free_after, a_chat_for_a_signed_out_provider_fails_as_auth_and_the_log_says_the_signed_out_text |
+| U5.8.4 | A study plan checks sign-in first, and a signed-out provider fails it with the signed-out text | P3 | a_study_plan_for_a_signed_out_provider_fails_as_auth_and_asks_the_worker_nothing |
+| U5.8.5 | A follow-up or an auto-update checks sign-in first, and says the signed-out text in the log | P3 | a_provider_that_is_signed_out_starts_nothing_and_says_v063s_text_to_the_app_and_the_log, a_provider_that_is_signed_out_sends_the_whole_plan_to_the_review_with_the_waiting_line |
 | U5.9 | Library switching | P5 | pending |

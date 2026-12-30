@@ -586,3 +586,33 @@ fn the_real_files_pass() {
         "{got:?}"
     );
 }
+
+/// Each row of the logic Core owns (U5.2, U5.3, U5.4 and U5.8) has a proof, not `pending`. How many
+/// other rows are filled is not held: a screen's rows are filled when its tests exist.
+#[test]
+fn each_row_of_the_logic_core_owns_has_a_proof() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let parity = std::fs::read_to_string(root.join("PARITY.md")).unwrap();
+    let owned = ["U5.2.", "U5.3.", "U5.4.", "U5.8."];
+    let mut filled = 0;
+    for line in parity.lines().filter(|l| l.starts_with("| U")) {
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let (id, proof) = (cells[0], cells[3]);
+        if owned.iter().any(|prefix| id.starts_with(prefix)) {
+            assert_ne!(
+                proof, "pending",
+                "{id} is the logic Core owns and has no proof"
+            );
+            filled += 1;
+        }
+    }
+    for prefix in owned {
+        assert!(
+            parity
+                .lines()
+                .any(|line| line.starts_with(&format!("| {prefix}"))),
+            "{prefix}: no sub-row"
+        );
+    }
+    assert!(filled > 0, "no row of the logic Core owns was found");
+}
