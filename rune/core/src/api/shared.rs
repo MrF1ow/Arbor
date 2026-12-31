@@ -24,15 +24,19 @@
 //! bridge's rules give it: `Io`, `Auth` when git refuses credentials (a clone of a library that
 //! asks for a password), `Busy` for a library lock that stays held.
 
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind as IoKind;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::api::library::{LibraryProvider, Member};
 use crate::api::providers::PROVIDER_IDS;
-use crate::api::sync::{run, sub};
+use crate::api::sync::{run, run_starting, sub};
 use crate::api::{
     call, paths, typed, worker_files, CREATE_SHARED_LIBRARY, JOIN_LIBRARY, LIBRARY_SET_MEMBERS,
     LIBRARY_SET_PROVIDER,
@@ -134,13 +138,13 @@ pub struct JoinedLibrary {
     pub members: Vec<Member>,
 }
 
-/// What `dest` was before the worker was asked, which is all that says what is the join's to
-/// remove if it ends before it finished.
+/// What `dest` was right before the worker started. It says what a clone that is taken back leaves:
+/// no folder, or the empty one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dest {
-    /// Not there: the join makes it, and everything in it.
+    /// Not there: the worker makes it.
     Missing,
-    /// A folder with nothing in it: everything in it afterwards is the join's.
+    /// A folder with nothing in it.
     Empty,
     /// Anything else (a folder with something in it, a file, a link, a path that can't be looked
     /// at): the worker refuses it with its own text, and nothing there is ever removed.
@@ -158,24 +162,21 @@ fn dest_before(dest: &Path) -> Dest {
     }
 }
 
-/// The start of the bridge's text for a worker that exited by itself. It takes back what it cloned
-/// when it fails in a way it catches. When it does not catch it, its clone is still there; when it
-/// refused `dest`, what is there is somebody else's ([`is_clone_of`] tells the two apart).
-const EXITED_BY_ITSELF: &str = "worker failed to start (exit ";
-
-/// What such a worker says first when it refused `dest` and made nothing.
+/// What the bridge's text for a worker that refused `dest` holds. It made nothing, so what is
+/// there came between the look at `dest` and the worker's own.
 const DEST_REFUSED: &str = "): Destination ";
 
-/// Held by a join from its look at `dest` to its end. Two joins of one folder at once, a double
-/// click, would each find it missing, and the one that fails would remove what the other made.
+/// The mark of a shared library, the one file the worker adds to a clone.
+const SHARED_MARK: &str = ".arbor/sync.json";
+
+/// Held by a join from before its worker is asked for to its end. Two joins of one folder at once,
+/// a double click, would each find it missing, and the one that fails would remove what the other
+/// made.
 static JOINING: Mutex<()> = Mutex::new(());
 
-/// Whether a join that failed with `error` may have left something it made in `dest`.
-fn left_something(error: &ApiError, git: &Git, dest: &Path, url: &str) -> bool {
-    match error.message.strip_prefix(EXITED_BY_ITSELF) {
-        None => true,
-        Some(said) => !said.contains(DEST_REFUSED) && is_clone_of(git, dest, url),
-    }
+/// Whether `path` is a folder and not a link to one.
+fn is_real_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 /// Whether `dest` holds a repository that was cloned from `url`: one of its remotes has that
@@ -191,7 +192,8 @@ fn is_clone_of(git: &Git, dest: &Path, url: &str) -> bool {
         "--get-regexp",
         r"^remote\..*\.url$",
     ];
-    dest.is_dir()
+    is_real_folder(dest)
+        && is_real_folder(&dest.join(".git"))
         && git.run(Some(dest), &args, &[]).is_ok_and(|output| {
             output
                 .stdout_lossy()
@@ -201,31 +203,70 @@ fn is_clone_of(git: &Git, dest: &Path, url: &str) -> bool {
         })
 }
 
-/// Removes what a join that did not finish left in `dest`: the folder itself when the join made
-/// it, what is in it when the folder was there empty. No link is followed: one is removed as the
-/// link it is.
-fn take_back(dest: &Path, before: Dest) {
-    let is_real_folder = |path: &Path| {
-        fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+/// The files the clone in `dest` has in its commit, with the folders they are in, relative to
+/// `dest`. `None` when git can't say, as for a clone that was stopped before it had a commit.
+fn cloned_paths(git: &Git, dest: &Path) -> Option<HashSet<PathBuf>> {
+    let folder = dest.join(".git");
+    let folder = format!("--git-dir={}", folder.to_string_lossy());
+    let args = [&folder, "ls-tree", "-r", "-z", "--name-only", "HEAD"];
+    let output = git.run(Some(dest), &args, &[]).ok()?;
+    if !output.success() {
+        return None;
+    }
+    let files = output.stdout.split(|byte| *byte == 0);
+    let files = files.filter(|name| !name.is_empty()).map(OsStr::from_bytes);
+    let mut paths = HashSet::new();
+    for file in files.chain([OsStr::new(SHARED_MARK)]) {
+        let file = Path::new(file);
+        // The last of the ancestors is the empty path, `dest` itself.
+        paths.extend(file.ancestors().map(Path::to_path_buf));
+    }
+    Some(paths)
+}
+
+/// Removes what is in `folder` and is one of `paths`, and each folder that is empty after that.
+/// Everything else stays, and no link is followed.
+fn remove_paths(dest: &Path, folder: &Path, paths: &HashSet<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dest.join(folder)) else {
+        return;
     };
-    match before {
-        Dest::Missing if is_real_folder(dest) => {
-            let _ = fs::remove_dir_all(dest);
+    for entry in entries.flatten() {
+        let relative = folder.join(entry.file_name());
+        if !paths.contains(&relative) {
+            continue;
         }
-        Dest::Empty if is_real_folder(dest) => {
-            let Ok(entries) = fs::read_dir(dest) else {
-                return;
+        let path = entry.path();
+        if is_real_folder(&path) {
+            remove_paths(dest, &relative, paths);
+            // Fails, as it should, when something that is not the clone's is in it.
+            let _ = fs::remove_dir(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+/// Takes back the clone in `dest`: the files of its commit, its `.git`, and `dest` when the worker
+/// made it. A file somebody else put there stays, and `dest` with it. When git can't say which
+/// files are the clone's, nothing is removed unless `.git` is all there is.
+fn take_back(git: &Git, dest: &Path, before: Dest) {
+    match cloned_paths(git, dest) {
+        Some(paths) => remove_paths(dest, Path::new(""), &paths),
+        None => {
+            // An entry that can't be read counts as somebody else's.
+            let is_git = |entry: std::io::Result<fs::DirEntry>| {
+                entry.is_ok_and(|entry| entry.file_name() == ".git")
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if is_real_folder(&path) {
-                    let _ = fs::remove_dir_all(&path);
-                } else {
-                    let _ = fs::remove_file(&path);
-                }
+            let only_git = fs::read_dir(dest).is_ok_and(|mut entries| entries.all(is_git));
+            if !only_git {
+                return;
             }
         }
-        _ => {}
+    }
+    let _ = fs::remove_dir_all(dest.join(".git"));
+    if before == Dest::Missing {
+        // Fails, as it should, when something is left in it.
+        let _ = fs::remove_dir(dest);
     }
 }
 
@@ -239,31 +280,34 @@ fn take_back(dest: &Path, before: Dest) {
 /// with a password hidden), and for a clone that is no library ("Missing or invalid
 /// library.json"); `Auth` when git is refused credentials.
 ///
-/// A join that fails leaves `dest` as it was. A worker that is stopped before it finished (it
-/// took longer than 30 seconds, or Arbor quit), or that fails in a way it does not expect, has not
-/// taken its clone back: what it made is removed here, but only when `dest` was not there or was
-/// empty when the call began. Folders made on the way to a `dest` that was not there stay. A join
-/// waits for one that is under way.
+/// A worker that fails takes its clone back itself. One that is stopped at its deadline (30
+/// seconds), or that fails in a way it does not expect, does not, and its clone is taken back here.
+/// That is done only when `dest` was not there or was empty right before the worker started, and
+/// what is there now is a repository whose remote is `url`. A file in it that is not the clone's
+/// stays. In every other case nothing is removed: when no worker started, when git can't say what
+/// is there, and when Arbor quits, which leaves a clone that was under way as it is. Folders made
+/// on the way to a `dest` that was not there stay. A join waits for one that is under way.
 pub fn join_library(core: &Core, args: JoinLibraryArgs) -> Result<JoinedLibrary, ApiError> {
     call(core, &JOIN_LIBRARY, args, |core, args| {
         require_allowed(&args.url)?;
         let dest = paths::absolute_root(&args.dest)?;
         let _joining = JOINING.lock().unwrap_or_else(|e| e.into_inner());
-        let before = dest_before(&dest);
+        // Looked at when the worker starts, which may be minutes from now: until then `dest` is
+        // anybody's. It stays `None` when no worker starts.
+        let before = Cell::new(None);
         let sub = vec![
             "library-join".to_string(),
             format!("--url={}", args.url),
             format!("--dest={}", dest.to_string_lossy()),
         ];
-        match run(core, &sub) {
-            Ok(value) => typed(value),
-            Err(error) => {
-                if left_something(&error, core.git(), &dest, &args.url) {
-                    take_back(&dest, before);
-                }
-                Err(error)
+        let result = run_starting(core, &sub, &|| before.set(Some(dest_before(&dest))));
+        if let (Err(error), Some(before @ (Dest::Missing | Dest::Empty))) = (&result, before.get())
+        {
+            if !error.message.contains(DEST_REFUSED) && is_clone_of(core.git(), &dest, &args.url) {
+                take_back(core.git(), &dest, before);
             }
         }
+        typed(result?)
     })
 }
 

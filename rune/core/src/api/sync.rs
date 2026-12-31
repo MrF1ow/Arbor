@@ -41,6 +41,7 @@ use crate::error::{ApiError, ErrorKind};
 use crate::events::SyncStateRow;
 use crate::job_runner::ManualRun;
 use crate::library_paths::resolve_in_root;
+use crate::python::rules::worker_deadline;
 use crate::python_json::read_like_python;
 use crate::remote_address::require_allowed;
 use crate::repo_locks::hold_repo_lock_within;
@@ -93,6 +94,18 @@ fn sync_error(error: ApiError) -> ApiError {
 /// for every command that names a library ([`run_noting_the_hub`]).
 pub(super) fn run(core: &Core, sub: &[String]) -> Result<Value, ApiError> {
     run_noting_the_hub(core, sub).map_err(sync_error)
+}
+
+/// [`run`] for a command that names no library the hub knows yet. `starting` is called right before
+/// the worker starts, and never when none does ([`crate::PythonBridge::run_json_starting`]).
+pub(super) fn run_starting(
+    core: &Core,
+    sub: &[String],
+    starting: &dyn Fn(),
+) -> Result<Value, ApiError> {
+    core.bridge()
+        .run_json_starting(sub, worker_deadline(sub), starting)
+        .map_err(sync_error)
 }
 
 /// The worker's argument list: its command, the library, then `rest`.

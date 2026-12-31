@@ -673,7 +673,20 @@ impl PythonBridge {
 
     /// Like [`PythonBridge::run_json`], and also says which providers' keys the Keychain refused.
     pub fn call_json(&self, sub_args: &[String], deadline: Duration) -> Call {
-        self.call(sub_args, None, deadline)
+        self.call(sub_args, None, deadline, &|| {})
+    }
+
+    /// Like [`PythonBridge::run_json`] for a command that always has a process of its own.
+    /// `starting` is called once, right before that process is started: after the wait for a slot,
+    /// `uv sync` and the look at the remote, however long they took. It is not called when one of
+    /// those ends the call, so then no worker ran.
+    pub fn run_json_starting(
+        &self,
+        sub_args: &[String],
+        deadline: Duration,
+        starting: &dyn Fn(),
+    ) -> Result<Value, ApiError> {
+        self.call(sub_args, None, deadline, starting).result
     }
 
     /// Like [`PythonBridge::run_json`] for a command that reads its request from standard input.
@@ -683,7 +696,8 @@ impl PythonBridge {
         stdin: &str,
         deadline: Duration,
     ) -> Result<Value, ApiError> {
-        self.call(sub_args, Some(stdin.as_bytes()), deadline).result
+        self.call(sub_args, Some(stdin.as_bytes()), deadline, &|| {})
+            .result
     }
 
     /// Runs one worker command that prints a line of JSON per event, calls `on_line` for each as
@@ -834,11 +848,17 @@ impl PythonBridge {
         (env, denied)
     }
 
-    fn call(&self, sub_args: &[String], stdin: Option<&[u8]>, deadline: Duration) -> Call {
+    fn call(
+        &self,
+        sub_args: &[String],
+        stdin: Option<&[u8]>,
+        deadline: Duration,
+        starting: &dyn Fn(),
+    ) -> Call {
         let (env, denied) = self.env_for(sub_args);
         let hider = Hider::of(&env);
         let result = self
-            .json_with_env(sub_args, &env, stdin, deadline)
+            .json_with_env(sub_args, &env, stdin, deadline, starting)
             .map(|value| hider.value(value))
             .map_err(|e| hider.error(e));
         Call { result, denied }
@@ -850,6 +870,7 @@ impl PythonBridge {
         env: &WorkerEnv,
         stdin: Option<&[u8]>,
         deadline: Duration,
+        starting: &dyn Fn(),
     ) -> Result<Value, ApiError> {
         self.check_open()?;
         let deadline = self
@@ -873,7 +894,7 @@ impl PythonBridge {
                 Err(message) => return Err(self.pool_error(message)),
             }
         }
-        self.one_shot(&args, env, stdin, deadline)
+        self.one_shot(&args, env, stdin, deadline, starting)
     }
 
     /// The variables `args` runs with once the library's remote has been looked at, or the error
@@ -950,8 +971,10 @@ impl PythonBridge {
         env: &WorkerEnv,
         stdin: Option<&[u8]>,
         deadline: Duration,
+        starting: &dyn Fn(),
     ) -> Result<Value, ApiError> {
-        let (code, finished) = self.one_shot_ended(args, env, stdin, deadline, DRAIN_GRACE)?;
+        let (code, finished) =
+            self.one_shot_ended(args, env, stdin, deadline, DRAIN_GRACE, starting)?;
         parse_worker_json_output(
             &String::from_utf8_lossy(&finished.stdout),
             &String::from_utf8_lossy(&finished.stderr),
@@ -974,6 +997,7 @@ impl PythonBridge {
         stdin: Option<&[u8]>,
         deadline: Duration,
         drain_grace: Duration,
+        starting: &dyn Fn(),
     ) -> Result<(Option<i32>, Finished), ApiError> {
         let _slot = self.inner.slots.acquire();
         self.check_open()?;
@@ -999,6 +1023,7 @@ impl PythonBridge {
         }
         let finished = {
             let _counted = self.inner.children.count();
+            starting();
             run(command, options).map_err(|e| cfg.spawn_error(e, "failed to launch worker"))?
         };
         match finished.end {
@@ -1061,7 +1086,7 @@ impl PythonBridge {
             .map_or(deadline, |cap| deadline.min(cap));
         let args = with_now(sub_args, self.now());
         let (code, finished) =
-            self.one_shot_ended(&args, env, None, deadline, CAPTURE_DRAIN_GRACE)?;
+            self.one_shot_ended(&args, env, None, deadline, CAPTURE_DRAIN_GRACE, &|| {})?;
         Ok(WorkerOutput {
             stdout: String::from_utf8_lossy(&finished.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&finished.stderr).into_owned(),
