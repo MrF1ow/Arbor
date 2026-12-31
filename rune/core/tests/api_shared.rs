@@ -6,12 +6,11 @@
 //!
 //! The stand-in is told what to do by files in the scratch folder: `say-<command>` is what it
 //! prints, `err-<command>` what it says on standard error, `exit-<command>` its exit code, and
-//! `made-<command>` a file name it makes in the folder given by `--dest` before it answers (with
-//! `clone-<command>` the folder names the address that file holds as its remote). With
+//! `made-<command>` a file name it makes in the folder given by `--dest` before it answers. With
 //! `puts-<command>` it moves the folder that file names there, which a test made before: a real
-//! repository, there at once, as a clone that is done. A
-//! `never` pipe nobody writes to is where it waits when `hang-<command>` is there. A call is
-//! written down in one write, so the sign-in check Core makes beside it can't be mixed into it.
+//! repository, there at once, as a clone that is done. A `never` pipe nobody writes to is where it
+//! waits when `hang-<command>` is there. A call is written down in one write, so the sign-in check
+//! Core makes beside it can't be mixed into it.
 
 mod api_support;
 mod common;
@@ -45,7 +44,6 @@ esac
 dest=""
 for a in "$@"; do case "$a" in --dest=*) dest="${a#--dest=}" ;; esac; done
 if [ -e "$here/made-$key" ] && [ -n "$dest" ]; then mkdir -p "$dest/.git"; printf x > "$dest/$(cat "$here/made-$key")"; fi
-if [ -e "$here/clone-$key" ]; then printf '[remote "origin"]\n\turl = %s\n' "$(cat "$here/clone-$key")" > "$dest/.git/config"; fi
 if [ -e "$here/puts-$key" ]; then
   from="$(cat "$here/puts-$key")"
   if [ -d "$dest" ]; then mv "$from/.git" "$from"/* "$dest/"; else mkdir -p "$(dirname "$dest")"; mv "$from" "$dest"; fi
@@ -719,15 +717,15 @@ fn a_library_whose_lock_stays_held_is_busy_and_nothing_is_written_or_asked() {
 
 /// A repository as `git clone` of `address` leaves it, in a new folder of the scratch folder: two
 /// files, one of them in a folder, and a link to `outside`.
-fn made_clone(run: &Running, address: &str, outside: &Path) -> PathBuf {
+fn made_clone(scratch: &Scratch, address: &str, outside: &Path) -> PathBuf {
     static MADE: AtomicUsize = AtomicUsize::new(0);
     let name = format!("clone-{}", MADE.fetch_add(1, Ordering::Relaxed));
-    let root = run.scratch.dir.path().join("made").join(name);
+    let root = scratch.dir.path().join("made").join(name);
     put(&root, "a.md", "a");
     put(&root, "sub/b.md", "b");
     std::os::unix::fs::symlink(outside, root.join("out")).unwrap();
     let git = |args: &[&str]| {
-        let out = test_git(&run.scratch).run(Some(&root), args, &[]).unwrap();
+        let out = test_git(scratch).run(Some(&root), args, &[]).unwrap();
         assert!(out.success(), "git {args:?}: {}", out.stderr_lossy());
     };
     git(&["init", "-q"]);
@@ -784,15 +782,18 @@ fn a_join_that_never_answers_ends_at_its_deadline_and_its_clone_is_taken_back() 
     };
 
     // A folder that is not there: gone again; the folder it was made in stays.
+    // The mark of a shared library, which the worker adds, is the clone's too.
     let fresh = dir.join("fresh/lib");
-    stopped(&fresh, &made_clone(&run, &remote(), &outside));
+    let clone = made_clone(&run.scratch, &remote(), &outside);
+    put(&clone, ".arbor/sync.json", "{}");
+    stopped(&fresh, &clone);
     assert!(!fresh.exists(), "the clone is left");
     assert!(dir.join("fresh").is_dir());
 
     // An empty folder: stays, empty.
     let empty = dir.join("empty");
     fs::create_dir_all(&empty).unwrap();
-    stopped(&empty, &made_clone(&run, &remote(), &outside));
+    stopped(&empty, &made_clone(&run.scratch, &remote(), &outside));
     assert_eq!(fs::read_dir(&empty).unwrap().count(), 0);
 
     // A clone that has no commit yet is its `.git` and nothing else.
@@ -808,7 +809,7 @@ fn a_join_that_never_answers_ends_at_its_deadline_and_its_clone_is_taken_back() 
         if name == "shared-empty" {
             fs::create_dir_all(&dest).unwrap();
         }
-        let clone = made_clone(&run, &remote(), &outside);
+        let clone = made_clone(&run.scratch, &remote(), &outside);
         put(&clone, "mine.txt", "mine");
         put(&clone, "sub/mine.txt", "mine");
         put(&clone, "other/mine.txt", "mine");
@@ -843,7 +844,7 @@ fn a_join_that_ends_at_its_deadline_leaves_what_is_not_shown_to_be_its_clone() {
     fs::write(run.scratch.root.join("hang-library-join"), "").unwrap();
     let dir = run.scratch.dir.path().join("joins");
 
-    let other = made_clone(&run, "https://example.org/other.git", &dir);
+    let other = made_clone(&run.scratch, "https://example.org/other.git", &dir);
     let plain = run.scratch.dir.path().join("made/plain");
     fs::create_dir_all(plain.join(".git")).unwrap();
     put(&plain, "a.md", "a");
@@ -870,7 +871,7 @@ fn a_join_that_ends_at_its_deadline_leaves_what_is_not_shown_to_be_its_clone() {
     // folder before it makes anything: that is
     // `a_join_that_fails_at_each_step_leaves_the_folder_as_it_was` of the real-worker tests.)
     let full = dir.join("full");
-    fs::rename(made_clone(&run, &remote(), &dir), &full).unwrap();
+    fs::rename(made_clone(&run.scratch, &remote(), &dir), &full).unwrap();
     put(&full, "mine.txt", "mine");
     join(&run, &remote(), &text(&full)).unwrap_err();
     is_still_there(&full);
@@ -900,7 +901,7 @@ fn a_join_a_quit_ends_under_way_leaves_its_clone() {
     fs::write(run.scratch.root.join("hang-library-join"), "").unwrap();
     let dest = run.scratch.dir.path().join("joined");
     let outside = run.scratch.dir.path().to_path_buf();
-    puts(&run, &made_clone(&run, &remote(), &outside));
+    puts(&run, &made_clone(&run.scratch, &remote(), &outside));
     let error = std::thread::scope(|scope| {
         let join = scope.spawn(|| join(&run, &remote(), &text(&dest)));
         assert!(until(WAIT, || times_put(&run) == 1));
@@ -921,12 +922,15 @@ fn my_turn() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a person may put at the folder of a join while the join still waits, and what has to be
-/// there afterwards.
-fn put_meanwhile(dest: &Path) {
-    // It looks like a clone of the link too, so the address alone must not make it the join's.
-    put(dest, ".git/config", &clone_config(&remote()));
-    put(dest, "mine.txt", "mine");
+/// What a person may put at the folder of a join while the join still waits: a clone of the link
+/// they made themselves, with a file of theirs. Nothing in the folder tells it from the join's.
+fn put_meanwhile(scratch: &Scratch, dest: &Path) {
+    let clone = made_clone(scratch, &remote(), scratch.dir.path());
+    put(&clone, "mine.txt", "mine");
+    if dest.is_dir() {
+        fs::remove_dir(dest).unwrap();
+    }
+    fs::rename(clone, dest).unwrap();
 }
 
 fn clone_config(address: &str) -> String {
@@ -935,6 +939,7 @@ fn clone_config(address: &str) -> String {
 
 fn is_still_there(dest: &Path) {
     assert_eq!(fs::read_to_string(dest.join("mine.txt")).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(dest.join("sub/b.md")).unwrap(), "b");
     assert!(dest.join(".git/config").is_file());
 }
 
@@ -991,7 +996,7 @@ fn a_join_whose_set_up_fails_removes_nothing_that_was_put_there_meanwhile() {
         let error = std::thread::scope(|scope| {
             let join = scope.spawn(|| join_library(&core, args));
             started.wait(WAIT);
-            put_meanwhile(&dest);
+            put_meanwhile(&scratch, &dest);
             go_on.signal(WAIT);
             join.join().unwrap().unwrap_err()
         });
@@ -1036,7 +1041,7 @@ fn a_join_that_a_quit_ends_before_its_worker_starts_removes_nothing_that_was_put
             assert!(until(WAIT, || run.calls_to("library-create").len() == 3));
             let join = scope.spawn(|| join(&run, &remote(), &text(&dest)));
             assert!(until(WAIT, || run.bridge.slot_counts().waiting == 1));
-            put_meanwhile(&dest);
+            put_meanwhile(&run.scratch, &dest);
             run.core.shutdown();
             join.join().unwrap().unwrap_err()
         });
@@ -1094,23 +1099,23 @@ fn a_join_the_worker_ends_by_itself_is_not_tidied_and_credentials_refused_are_au
     );
 
     // A clone of the link is somebody else's too when the worker refused the folder.
+    fs::remove_file(run.scratch.root.join("made-library-join")).unwrap();
     let dest = dir.join("refused");
-    fs::write(run.scratch.root.join("clone-library-join"), remote()).unwrap();
+    puts(&run, &made_clone(&run.scratch, &remote(), &dir));
     join(&run, &remote(), &text(&dest)).unwrap_err();
-    assert!(dest.join("theirs").exists());
+    assert_eq!(fs::read_to_string(dest.join("sub/b.md")).unwrap(), "b");
+    assert!(dest.join(".git/config").is_file());
 
     // The worker failed some other way: a clone of another address stays, one of the link's goes.
     fail(&run, "library-join", "OSError: something else\n", 1);
-    fs::remove_file(run.scratch.root.join("clone-library-join")).unwrap();
-    fs::remove_file(run.scratch.root.join("made-library-join")).unwrap();
     for (address, stays) in [("https://example.org/other.git", true), (&remote(), false)] {
         let dest = dir.join(if stays { "another" } else { "same" });
-        puts(&run, &made_clone(&run, address, &dir));
+        puts(&run, &made_clone(&run.scratch, address, &dir));
         join(&run, &remote(), &text(&dest)).unwrap_err();
         assert_eq!(dest.join("a.md").exists(), stays, "{address}");
         assert_eq!(dest.exists(), stays, "{address}");
     }
-    assert_eq!(times_put(&run), 2);
+    assert_eq!(times_put(&run), 3);
     fs::remove_file(run.scratch.root.join("puts-library-join")).unwrap();
 
     fail(
