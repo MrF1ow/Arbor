@@ -1,6 +1,6 @@
-//! The files the Python worker reads or writes by itself for the study commands and class settings. The worker
-//! follows links, so each is checked before a library is handed to it: one that leads out of the
-//! library is "Invalid path" and the worker is not asked. A file that is not there is fine.
+//! The files a worker call reads or writes for the study commands and class settings.
+//! Each is checked before a library is handed to it: one that leads out of the library (through a
+//! link, say) is "Invalid path" and the worker is not asked. A file that is not there is fine.
 //!
 //! What each command touches is read from `python/src/arbor_worker/`:
 //!
@@ -662,7 +662,8 @@ fn flags_and_journal_files(root: &Path, area: &UserArea) -> Result<(), ApiError>
 
 /// The file a path of a journal record is, relative to the library, when the worker takes it for a
 /// file of the class `course` (`_check_record_paths`: under the class folder, not the folder
-/// itself, as `abspath` reads it), in any way it can be written ([`below_root`]). `None` for a path the worker refuses before it touches anything.
+/// itself, as `abspath` reads it), in any way it can be written ([`below_root`]). `None` for a path
+/// that is no file of the class.
 ///
 /// Errors: `Invalid` "Invalid path" for a path with a `..` part that leads out of the library
 /// through a link ([`below_root`]).
@@ -748,10 +749,10 @@ fn journal_courses(root: &Path, area: &UserArea) -> Result<Vec<String>, ApiError
 }
 
 /// What finishing the moves a killed worker left in this class touches. The journal is a file
-/// anyone can edit: each record names a source's old and new path, the paths it commits and a
-/// digest, and a recovery moves, rewrites and commits them. The worker refuses the names that are
-/// not in the class; each of the others is checked here: a source as the entry that is moved, and the
-/// digest, which is read and written in place, as what a link at it leads to. A recovery also rewrites the
+/// of records: each record names a source's old and new path, the paths it commits and a
+/// digest, and a recovery moves, rewrites and commits them. Each path of a record that is in the
+/// class is checked here: a source as the entry that is moved, and the digest, which is read and
+/// written in place, as what a link at it leads to. A recovery also rewrites the
 /// class manifest and the titles in `.arbor/courses.json`.
 fn journal(root: &Path, area: &UserArea, course: &str) -> Result<(), ApiError> {
     let mut records = journal_records(root, area)?;
@@ -857,8 +858,8 @@ pub(crate) fn replace_lecture(root: &Path, area: &UserArea, course: &str) -> Res
     reindexes(root, course)
 }
 
-/// What `split-source` reads and writes for the source `path` (`<class>/.../<file>`, which the
-/// worker refuses unless it is written plainly: nothing is touched then).
+/// What `split-source` reads and writes for the source `path` (`<class>/.../<file>`, written
+/// plainly: a path written any other way touches nothing).
 ///
 /// It lists the folder of the source for names, reads the manifest of the class and of each folder
 /// above the source (to tell whether a name is a source's), moves the source to a new name beside

@@ -630,7 +630,6 @@ fn the_known_differences_from_v063_are_each_written_down() {
     for said in [
         "when naming a lecture is refused",
         "\"open folder\" waits for the system's program",
-        "refuses a path that is not absolute",
         "\"Library folder not found: <path>\"",
         "a study file whose fields are not of the types the app reads is an error",
     ] {

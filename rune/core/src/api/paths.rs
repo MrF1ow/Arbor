@@ -75,9 +75,9 @@ pub(crate) fn below(parts: &[&str]) -> PathBuf {
     parts.iter().collect()
 }
 
-/// Fails as "Invalid path" when `relative` leads out of the library: asked for each file the Python
-/// worker reads by itself, since it follows links. What is not there, a link to nothing included,
-/// gives it nothing to read.
+/// Fails as "Invalid path" when `relative` leads out of the library: asked for each file a
+/// worker call reads. What is not there, a link to nothing included, passes: there is nothing to
+/// read.
 pub(crate) fn worker_may_read(root: &Path, relative: impl AsRef<Path>) -> Result<(), ApiError> {
     if root.join(&relative).exists() {
         resolve_in_root(root, relative)?;

@@ -617,7 +617,7 @@ fn a_dot_git_that_is_a_link_to_nothing_is_refused_and_no_repository_is_made_wher
     let root = lib(&run, "lib");
     let elsewhere = run.scratch.dir.path().join("elsewhere");
     symlink(&elsewhere, root.join(".git")).unwrap();
-    // `git init` follows the link and makes the repository, commit included, at its other end.
+    // The link leads out of the library, so nothing is made at its other end.
     let error = init_repo(&run, &root).unwrap_err();
     assert_eq!(
         (error.kind, error.message.as_str()),

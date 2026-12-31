@@ -1851,7 +1851,7 @@ fn a_library_that_syncs_after_a_commit_has_the_files_of_the_sync_checked_too() {
                     );
                     assert!(argv(&run).is_empty(), "{which}");
                 } else {
-                    // The worker doesn't look there, so the library is not refused.
+                    // That place is not looked at, so the library is not refused.
                     assert!(answer.is_ok(), "{which}: {answer:?}");
                 }
             }

@@ -1021,7 +1021,7 @@ fn what_a_json_file_a_person_edits_holds_is_read_as_python_reads_it_when_core_lo
     );
     link_to(&root, "Bio/b.pdf", &outside.join("folder"));
     plan_update(&rig.run.core, PlanUpdateArgs { root: text(&root) }).unwrap();
-    // The record's digest is a link out: the worker's recovery would write through it.
+    // The record's digest is a link out, so it is refused.
     put(
         &root,
         ".arbor/users/me@x.org/local/source-moves.json",

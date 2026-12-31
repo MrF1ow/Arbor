@@ -259,7 +259,7 @@ fn reindex_goes_on_with_links_that_stay_in_the_library_or_lead_to_nothing() {
     let root = run.library("lib");
     put(&root, "Chem/digests/a.md", "# A");
     link(&root, "Bio/digests", &root.join("Chem/digests"));
-    // The worker does not look into these.
+    // These folders are not looked into.
     let outside = outside(&run);
     for skipped in [".git", "_arbor_cache"] {
         link(&root, skipped, &outside);

@@ -203,9 +203,8 @@ fn a_link_out_of_the_library_is_invalid_path_where_each_command_looks_and_nothin
     }
 }
 
-/// A member file that is a link to nothing is not there to read, but the worker writes through
-/// the link: the file it would make is out of the library, so it is refused as well, and nothing is
-/// made out there.
+/// A member file that is a link to nothing is judged by where it leads: out of the library it is
+/// refused as well, and nothing is made out there.
 #[test]
 fn a_member_file_that_is_a_link_to_nothing_is_refused_for_each_command_and_nothing_is_made_outside()
 {

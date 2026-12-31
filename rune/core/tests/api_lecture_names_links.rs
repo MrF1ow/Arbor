@@ -390,8 +390,7 @@ fn a_journal_record_that_names_a_file_behind_a_link_out_is_invalid_path_in_all_f
 }
 
 /// A name with a `..` part that stays in the class by its text can still lead out of it: the
-/// folder before the `..` may be a link. The worker reads the text only, so it takes the name for
-/// its class's, and the file system resolves it through the link.
+/// folder before the `..` may be a link. The name is judged by where it leads, not by its text.
 #[test]
 fn a_journal_name_with_a_dotted_part_over_a_link_out_is_invalid_path_in_all_four() {
     // Written so that no string of this file is a way up out of a folder.
@@ -968,8 +967,8 @@ fn a_digest_the_index_does_not_list_is_looked_at_by_the_auto_names() {
 }
 
 /// A rename writes the digest it was asked for. One that is not there yet is the worker's to
-/// report; a link at its name that leads nowhere is a file the worker would make outside the
-/// library, which the look at what exists can't see.
+/// report; a link at its name that leads nowhere is judged by where it leads, and refused when that
+/// is outside the library.
 #[test]
 fn a_rename_looks_at_the_digest_it_names_also_when_the_link_at_it_leads_nowhere() {
     let run = Setup::new().with_worker(WORKER).start();
@@ -1091,9 +1090,9 @@ fn a_link_out_is_invalid_path_before_a_busy_library_is_asked_about() {
         .wait_until("the job to end", |events| job_ended(events, &job));
 }
 
-/// Where the worker writes, as `LEVELS` for a link that leads nowhere: the worker would make the
-/// file it leads to, outside the library, which a look at what exists does not see. The letters are
-/// the commands that write the place.
+/// Where the worker writes, as `LEVELS` for a link that leads nowhere: it is judged by where
+/// it leads, and refused when that is outside the library. The letters are the commands that write
+/// the place.
 const WRITTEN: [(&str, &str); 24] = [
     (".arbor/courses.json", "ER"),
     (".arbor/.courses.json.tmp", "ER"),

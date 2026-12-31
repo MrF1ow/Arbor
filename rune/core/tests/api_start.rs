@@ -1390,7 +1390,7 @@ fn a_job_whose_worker_would_read_the_class_through_a_link_out_of_the_library_is_
 
 #[test]
 fn a_link_to_a_file_outside_the_library_that_is_not_there_yet_holds_a_job_back_too() {
-    // The worker would make the file there when it writes through the link.
+    // Each is judged by where the link leads, though nothing is there yet.
     for at in [
         "Bio/course.md",
         "Bio/study/citations.json",

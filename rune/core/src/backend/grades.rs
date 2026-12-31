@@ -76,8 +76,8 @@
 //! # The hold of a Replace
 //!
 //! A Replace resets a lecture, so a grade of that lecture sent after the reset would land on the
-//! rebuilt one. The worker does not refuse a grade of a card that is gone (it records it under the
-//! id it was given), so nothing but the hold keeps such a grade from being saved.
+//! rebuilt one. A grade of a card that is gone is recorded under the id it was given, so nothing
+//! but the hold keeps such a grade from being saved.
 //! [`Core::hold_grades`] takes the lecture's grades out of its lane, into an entry of the queue's
 //! file with the hash of the digest at that moment, in one change of the file, before the Replace
 //! asks for anything. Of the lecture are the writes whose digest the worker reads as

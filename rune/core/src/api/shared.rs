@@ -93,7 +93,7 @@ pub struct CreateSharedLibraryArgs {
 /// Errors: `Invalid` for a NUL byte in the name; the worker's text (`Io`) when the library has no
 /// remote ("Configure an Arbor remote for this folder before creating a shared library."), the
 /// name is empty ("Library name must not be empty.") or longer than 80 characters; `Invalid`
-/// "Invalid path" for a file the worker would write that leads out of the library; `Busy` when the
+/// "Invalid path" for a file of the command that leads out of the library; `Busy` when the
 /// library's lock stays held.
 pub fn create_shared_library(
     core: &Core,
@@ -277,14 +277,14 @@ pub struct LibrarySetMembersArgs {
 }
 
 /// Replaces the library's members with `members` and commits the file. Only an owner of the
-/// library may: the worker's own check, which this does not ask first.
+/// library may.
 ///
 /// Errors: `Invalid` for a NUL byte in an email; the worker's text (`Io`) for a user who is not an
 /// owner ("Only an owner can edit library members and roles. …"), a folder that is no shared
 /// library ("No shared library at this folder."), a list that is empty, has no owner, has a
 /// repeated email (compared case-folded) or a role that isn't one of the three ("Invalid
 /// library.json"), and for a member file the worker can't read; `Invalid` "Invalid path" for a
-/// file the worker would write that leads out of the library; `Busy` when the library's lock stays
+/// file of the command that leads out of the library; `Busy` when the library's lock stays
 /// held.
 pub fn library_set_members(
     core: &Core,
@@ -330,7 +330,7 @@ pub struct LibrarySetProviderArgs {
 /// starts with `-` or holds a control character, and, for a viewer of the library, v0.6.3's
 /// refusal; the worker's text (`Io`) for a folder that is no shared library ("No shared library at
 /// this folder.") and for a model it refuses (longer than 128 characters); `Invalid` "Invalid
-/// path" for a file the worker would write that leads out of the library; `Busy` when the
+/// path" for a file of the command that leads out of the library; `Busy` when the
 /// library's lock stays held. The sign-in refresh looks at once after a change.
 pub fn library_set_provider(
     core: &Core,

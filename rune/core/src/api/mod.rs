@@ -1,7 +1,8 @@
 //! `arbor_core::api`: one typed function for each command the screens call, grouped as the
 //! commands are. Each is `fn(&Core, <Function>Args) -> Result<T, ApiError>`, with the command's
 //! argument names in snake_case; a command that takes nothing takes no `Args` at all
-//! ([`settings::get_settings`] and three of [`dictation`]'s). `T` keeps the field names of the JSON
+//! ([`settings::get_settings`], [`sync::sync_states`], [`jobs::cancel_all_jobs`] and three of
+//! [`dictation`]'s). `T` keeps the field names of the JSON
 //! the command gave, and a result that is JSON the screens only show (a study file) keeps the
 //! fields this code does not know in `extra`, so a later write puts them back.
 //!
@@ -62,7 +63,7 @@ pub(crate) mod worker_output;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Function {
     pub name: &'static str,
-    /// The group of Appendix B the function is in.
+    /// The group the function is in (`library`, `digests`, `courses` and so on).
     pub group: &'static str,
     pub thread: Thread,
     pub answers_while_quitting: bool,
@@ -127,8 +128,8 @@ pub(crate) const READ_MARKDOWN: Function = Function::new("read_markdown", "diges
 pub(crate) const READ_STUDY_JSON: Function = Function::new("read_study_json", "digests").answers();
 pub(crate) const STUDY_ARTIFACT_STALE: Function =
     Function::new("study_artifact_stale", "digests").answers();
-// The three that can start `git config` (the library's user: up to 120 s) are on threads of their
-// own, as the pool of four must stay free for the short calls.
+// The two reading-state functions can start `git config` (the library's user: up to 120 s), so they
+// are on threads of their own: the pool of four must stay free for the short calls.
 pub(crate) const READ_READING_STATE: Function = Function::new("read_reading_state", "digests")
     .own()
     .answers();
@@ -263,7 +264,7 @@ pub(crate) const LIBRARY_SET_MEMBERS: Function = Function::new("library_set_memb
 pub(crate) const LIBRARY_SET_PROVIDER: Function =
     Function::new("library_set_provider", "sync").own();
 
-/// Every api function built so far. A later group adds its rows here.
+/// Every api function, with the thread it runs on.
 pub const FUNCTIONS: &[Function] = &[
     OPEN_FOLDER,
     INIT_KNOWLEDGE_REPO,

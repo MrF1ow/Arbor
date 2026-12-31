@@ -94,10 +94,10 @@
 //! skips what comes after the first line it could not print: for `commit-written` the search
 //! index of what it committed and the sync it would have started.
 //!
-//! # Where the later saves hook in
+//! # Where the saves hook in
 //!
 //! The grade queue (its lanes, retries and holds) changes the store through
-//! [`Core::pending_writes`], so `save_first` already writes what it holds. The chat runner saves
+//! [`Core::pending_writes`], so `save_first` writes what it holds. The chat runner saves
 //! each answering chat's text so far, with the cut-short note, in `save_first` too (the user's
 //! folder name is found when an answer begins, so the save starts no `git`), and its save of an
 //! answer that goes on is the end of step 2, while the fleet is still open and the worker is not

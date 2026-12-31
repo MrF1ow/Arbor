@@ -15,8 +15,7 @@ proof name must match a `fn` under `rune/` or a scene.
 - **A known difference from v0.6.3**: when naming a lecture is refused, the message is shown under the usual title
   for a failed naming, where v0.6.3 used the refusal's own text as the title.
 - **A known difference from v0.6.3**: "open folder" waits for the system's program to end and shows its error
-  (the program's own text, or that it took too long), and it refuses a path that is not absolute; v0.6.3 only
-  started the program and answered at once, whatever the path.
+  (the program's own text, or that it took too long); v0.6.3 only started the program and answered at once.
 - **A known difference from v0.6.3**: making a class in a library whose folder is gone says
   "Library folder not found: <path>", where v0.6.3 showed the system's own text for the missing folder.
 - **A known difference from v0.6.3**: reading a study file gives it as typed data, so a study file whose fields are

@@ -13,8 +13,8 @@
 //!
 //! 1. the arguments (`Invalid`), the library (`NotFound`) and, for a viewer of a shared library,
 //!    v0.6.3's refusal: nothing is asked, registered, locked or changed;
-//! 2. the files the worker would read or write, which must not lead out of the library
-//!    ("Invalid path"): see `worker_files`;
+//! 2. the files of the command, which must not lead out of the library ("Invalid path"): see
+//!    `worker_files`;
 //! 3. the registration (`Busy` when a job runs or waits or the library is held);
 //! 4. the wait for the repository lock, and a look at the hold again once it is won;
 //! 5. what the command changes itself (a Replace clears the lecture's reading state, the
@@ -478,7 +478,7 @@ fn skip_refused_names(core: &Core, root: &Path, flags: &FlagsFile) -> Result<(),
 /// one plan, which finds nothing pending (see [`answered_moving_nothing`]).
 ///
 /// Errors: `Invalid` for a viewer of a shared library (v0.6.3's refusal, before anything is asked)
-/// and "Invalid path" for a file the worker would read or write that leads out of the library;
+/// and "Invalid path" for a file of the command that leads out of the library;
 /// `NotFound` for a library that is not there; `Busy` "The library is busy. Try again in a moment."
 /// when a sync keeps the repository lock past the wait (nothing is changed); `Io` "Couldn't update
 /// the library's flags. Try again." when the flags lock stays held, and the worker's failure lines
@@ -594,8 +594,8 @@ pub struct RenameLectureArgs {
 ///
 /// Errors: `Invalid` for a class or digest that is not what it should be, for a title the worker
 /// would refuse (empty, over 120 characters, a control character: its own words, before anything
-/// is asked), for a viewer of a shared library, and "Invalid path" for a file the worker would read
-/// or write that leads out of the library; `NotFound` for a library that is not there; `Busy`
+/// is asked), for a viewer of a shared library, and "Invalid path" for a file of the
+/// command that leads out of the library; `NotFound` for a library that is not there; `Busy`
 /// [`RENAME_BUSY`] while a job runs or waits, a sync runs or a conflict holds the library, and "The
 /// library is busy. Try again in a moment." when a sync keeps the repository lock past the wait;
 /// `Io` with the worker's one-line refusal (the lecture is not there, a file of that name is

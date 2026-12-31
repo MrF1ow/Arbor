@@ -3,8 +3,8 @@
 //! Python's `json.loads` takes what `serde_json` refuses: `NaN`, `Infinity` and `-Infinity`; a number
 //! past the range of a double (`1e400`, which it reads as infinity); half of a surrogate pair
 //! written as an escape (`"\ud800"`); and lists and objects nested more than 127 deep (it reads
-//! 50,000 levels). Where Core looks at a file to tell what the worker will touch, a file only the
-//! worker can read would pass unseen.
+//! 50,000 levels). Where Core looks at a file to tell what the worker will touch, it reads the
+//! file as the worker does.
 
 use serde_json::Value;
 

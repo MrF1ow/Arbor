@@ -21,12 +21,13 @@
 //! for the whole limit, and every library's follow-ups wait behind it: once for each finished job
 //! of the library that hangs (an Update that succeeded, a flashcards job a quiz waits for). It
 //! does write log lines itself (the limit's line, a refused name), and the log file is written on
-//! the calling thread under the log's lock, so a log disk that hangs holds the thread too. The
-//! cost: one folder under two names
-//! (itself and a link to it) is two libraries in the state here, each with its own naming claim, its
-//! own waits and its own plan. A second naming call that finds nothing is all that costs; a call is
-//! never doubled within one name, and what the api's own start refuses (a library that is held by a
-//! job, a sync or a conflict) it refuses for both.
+//! the calling thread under the log's lock, so a log disk that hangs holds the thread too.
+//!
+//! Because it knows libraries by name only, one folder under two names (itself and a link to it) is
+//! two libraries in the state here, each with its own naming claim, its own waits and its own plan.
+//! A second naming call that finds nothing is all that costs; a call is never doubled within one
+//! name, and what the api's own start refuses (a library that is held by a job, a sync or a
+//! conflict) it refuses for both.
 //!
 //! The thread does no slow work itself. A sign-in check, a read of a library file and a worker call
 //! all run on a helper thread, and the thread goes on once the helper has answered, or, for the

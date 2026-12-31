@@ -3,7 +3,7 @@
 //! the files that keep the local state out of git, the locks, the class folders and the index
 //! database with its side files, and the files a conflict's choices are written to. Each is
 //! refused as "Invalid path" before the worker is asked, and nothing outside the library is
-//! touched, read into an answer or made. A place the worker does not look at is no refusal.
+//! touched, read into an answer or made. A place that is not one of these is no refusal.
 //!
 //! The worker is a stand-in that only records that it was asked.
 

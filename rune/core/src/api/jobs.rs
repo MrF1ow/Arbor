@@ -7,7 +7,7 @@
 //!
 //! # The order of a start
 //!
-//! The arguments, the library, the role, the files the worker would read, the provider, the
+//! The arguments, the library, the role, the files the job reads, the provider, the
 //! sign-in check, and only then the row of the job, its files and its place in the queue. A start
 //! that fails before the row leaves nothing behind: no row, no file, no job. A job is always
 //! made for the class as its folder is spelled on disk, whichever way the caller spelled it, so

@@ -209,7 +209,7 @@ fn a_call_that_left_no_conflict_holds_nothing_and_says_nothing() {
 }
 
 #[test]
-fn a_plan_and_the_class_settings_that_left_a_conflict_hold_the_library_too() {
+fn a_plan_that_left_a_conflict_holds_the_library_too() {
     let (run, root) = start();
     leaves_a_conflict(&run, "plan-update");
     plan_update(
