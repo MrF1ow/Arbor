@@ -1139,7 +1139,8 @@ fn linked_to_nothing(run: &Running, root: &Path, relative: &str) -> PathBuf {
 }
 
 #[test]
-fn a_link_to_nothing_where_the_worker_writes_is_invalid_path_and_nothing_is_made_outside() {
+fn a_link_to_nothing_outside_the_library_is_invalid_path_for_each_command_and_nothing_is_made_there(
+) {
     for (place, writing) in WRITTEN {
         for (which, name, letter) in COMMANDS {
             if !writing.contains(letter) {

@@ -1296,8 +1296,7 @@ fn link_out(root: &Path, at: &str, target: &Path) {
 }
 
 #[test]
-fn an_update_whose_worker_would_plan_the_library_through_a_link_out_of_it_is_invalid_path_before_anything_is_asked(
-) {
+fn an_update_of_a_library_with_a_link_out_of_it_is_invalid_path_before_anything_is_asked() {
     for (at, folder) in PLAN_PLACES {
         let rig = start();
         let root = library(&rig.run, None);
@@ -1355,7 +1354,7 @@ const JOB_PLACES: [(&str, bool); 18] = [
 ];
 
 #[test]
-fn a_job_whose_worker_would_read_the_class_through_a_link_out_of_the_library_is_not_started() {
+fn a_job_of_a_class_with_a_link_out_of_the_library_is_invalid_path_and_not_started() {
     for (at, folder) in JOB_PLACES {
         let rig = start();
         let root = library(&rig.run, None);

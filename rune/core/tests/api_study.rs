@@ -1927,7 +1927,7 @@ fn a_library_path_too_long_for_the_system_only_by_its_slashes_hides_no_link() {
 }
 
 #[test]
-fn a_link_to_nothing_where_the_worker_writes_is_invalid_path_too() {
+fn a_link_to_nothing_outside_the_library_is_invalid_path_too() {
     for call in [Call::Append, Call::Toggle, Call::Today, Call::Meta] {
         for git_folder in [true, false] {
             for path in written(call, git_folder)

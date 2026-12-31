@@ -990,7 +990,7 @@ fn a_link_out_of_the_library_at_a_place_study_plan_reads_or_writes_is_invalid_pa
 }
 
 #[test]
-fn a_link_the_worker_does_not_follow_is_not_refused_and_a_library_with_no_link_is_never_refused() {
+fn a_link_that_is_no_source_is_not_refused_and_a_library_with_no_link_is_never_refused() {
     let rig = start();
     let root = library(&rig.run, None);
     let outside = outside(&rig.run);
