@@ -21,6 +21,8 @@ proof name must match a `fn` under `rune/` or a scene.
 - **A known difference from v0.6.3**: reading a study file gives it as typed data, so a study file whose fields are
   not of the types the app reads is an error with the parser's text (for example an `id` that is a number, or `cards`
   that is not a list), where v0.6.3 gave whatever JSON the file held.
+- **A known difference from v0.6.3**: a provider the app does not know is refused as "Unknown provider: x", where
+  v0.6.3 showed "unknown provider: 'x'".
 
 | id | item | phase | proof |
 |---|---|---|---|

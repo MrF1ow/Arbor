@@ -13,8 +13,9 @@
 //!   (with a headless flag); a shell by its literal path only in the files of
 //!   [`MAY_START_A_SHELL`], and a program that is not a literal only in the files of
 //!   [`MAY_START_A_COMPUTED_PROGRAM`]. It names no command line that starts a provider's program or
-//!   the Keychain's tool, and no other way to start a program; in the files that may start a shell,
-//!   no literal handed to it after `-c` names one of them (or `open`) as any word.
+//!   the Keychain's tool, and no other way to start a program. A file that may start a shell by its
+//!   path hands it no script of its own (`-c`), and in a file that may start a computed program no
+//!   literal handed on after `-c` names one of them (or `open`) as any word, or a `~`.
 //! * A test builds no `KeychainStore` (outside an `#[ignore]`d test and `tests/keychain.rs`), names
 //!   no `keyring` entry, and asks no login shell.
 //! * A test names no way to a home folder: `home_dir`, `getpwuid`, `NSHomeDirectory`, the crates and
@@ -80,16 +81,17 @@ const MAY_START: [&str; 6] = [
 const SHELL: &str = "/bin/bash";
 
 /// The test files that start [`SHELL`] by a literal, and why. A shell runs whatever line it is
-/// given, so the scan cannot tell from the program what a test starts with it: in these files and
-/// in those of [`MAY_START_A_COMPUTED_PROGRAM`] every literal handed to a shell as the script after
-/// `-c` is read word by word (see [`SHELL_SCRIPT_WORDS`]).
+/// given, so the scan cannot tell from the program what a test starts with it: these files run a
+/// script of the repository and hand the shell none of their own, so `-c` stands in none of them.
+/// In those of [`MAY_START_A_COMPUTED_PROGRAM`] every literal handed on as the script after `-c` is
+/// read word by word (see [`SHELL_SCRIPT_WORDS`]), and names no home by `~`.
 const MAY_START_A_SHELL: [(&str, &str); 1] = [(
     "app/tests/ci_checks.rs",
     "runs `scripts/ci-test.sh`, the CI test step, with an empty environment, a scratch `TMPDIR` \
      and a stand-in for `cargo` first on `PATH`",
 )];
 
-/// The names that no literal handed to a shell as its script may hold as a word: the programs
+/// The names that no literal handed to a program as a script may hold as a word: the programs
 /// whose names, at the start of a command line, are refused, and `open`, which starts an app.
 const SHELL_SCRIPT_WORDS: [&str; 7] = [
     "claude",
@@ -529,12 +531,12 @@ fn program_of(code: &str, text: &str) -> Program {
 }
 
 /// Whether `literal` is the flag that tells a shell to run the next argument as a script: `-c`, or
-/// that letter after others (`-lc`).
+/// that letter among others (`-lc`, `-ce`).
 fn is_a_script_flag(literal: &str) -> bool {
     literal.starts_with('-')
         && !literal.starts_with("--")
         && literal.len() <= 4
-        && literal.ends_with('c')
+        && literal.contains('c')
         && literal[1..]
             .chars()
             .all(|letter| letter.is_ascii_alphabetic())
@@ -650,8 +652,14 @@ fn program_problems(path: &str, chunk: &Chunk, literals: &[String]) -> Vec<Strin
             }
         }
     }
-    if may_start_a_shell || may_compute {
+    if may_start_a_shell && literals.iter().any(|literal| is_a_script_flag(literal)) {
+        found.push("hands a shell a script of its own".to_string());
+    }
+    if may_compute {
         for script in shell_scripts(code, text) {
+            if script.contains('~') {
+                found.push("has a shell script that names a home by ~".to_string());
+            }
             for word in script_words(&script) {
                 if SHELL_SCRIPT_WORDS.contains(&word) {
                     found.push(format!("has a shell script that names {word}"));
@@ -1824,9 +1832,13 @@ fn the_programs_and_forms_the_apps_tests_use_today_are_not_found() {
     .is_empty());
 }
 
-/// The file the planted shell scripts stand in where a shell is allowed: the one of
+/// The file the planted sources stand in where a shell is allowed by its path: the one of
 /// [`MAY_START_A_SHELL`].
 const IN_THE_SHELL_FILE: &str = "app/tests/ci_checks.rs";
+
+/// A file the planted shell scripts stand in where a computed program is allowed: one of
+/// [`MAY_START_A_COMPUTED_PROGRAM`].
+const IN_A_COMPUTED_FILE: &str = "app/tests/live_run_doc.rs";
 
 /// Command lines handed to a shell that start a program the first word of the line does not name:
 /// the case, its code, and the word the scan must name.
@@ -1887,41 +1899,112 @@ fn a_shell_is_started_by_no_file_but_the_one_that_needs_it() {
 }
 
 #[test]
-fn what_a_shell_is_handed_to_run_is_read_for_a_provider_the_keychain_tool_and_open_in_every_word() {
-    let mut wrong = Vec::new();
-    for (case, source, word) in shell_lines() {
-        let wanted = format!("has a shell script that names {word}");
-        let got = problems(IN_THE_SHELL_FILE, &source);
-        if !got.iter().any(|problem| problem.contains(&wanted)) {
-            wrong.push(format!("{case}: wanted {wanted:?}, got {got:?}"));
-        }
+fn the_file_that_may_start_a_shell_by_its_path_hands_it_no_script_of_its_own() {
+    let script = |flags: &str| {
+        in_a_test(&format!(
+            r#"Command::new("/bin/bash"){flags}.env_clear().status().unwrap();"#
+        ))
+    };
+    let wanted = "hands a shell a script of its own";
+    let mut cases: Vec<Planted> = vec![
+        (
+            "a script that names only system tools",
+            IN_THE_SHELL_FILE,
+            script(r#".args(["-c", "ls -l | wc -l"])"#),
+            wanted,
+        ),
+        (
+            "the flag after another letter",
+            IN_THE_SHELL_FILE,
+            script(r#".arg("-lc").arg("ls")"#),
+            wanted,
+        ),
+        (
+            "the flag before another letter",
+            IN_THE_SHELL_FILE,
+            script(r#".arg("-ce").arg("ls")"#),
+            wanted,
+        ),
+        (
+            "a script that is not written out",
+            IN_THE_SHELL_FILE,
+            script(r#".arg("-c").arg(line)"#),
+            wanted,
+        ),
+    ];
+    for (case, source, _) in shell_lines() {
+        cases.push((case, IN_THE_SHELL_FILE, source, wanted));
     }
+    let wrong = missed(&cases);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    // what a script says that is none of them is not found, nor is a program run with no script
     let fine: Vec<(&str, &str, String)> = vec![
         (
             "a script of the repository, run with an empty environment",
             IN_THE_SHELL_FILE,
-            in_a_test(r#"Command::new("/bin/bash").arg(SCRIPT).env_clear().output().unwrap();"#),
+            script(".arg(SCRIPT)"),
         ),
         (
-            "a script that names only system tools",
+            "a word that no script flag hands on",
             IN_THE_SHELL_FILE,
-            in_a_test(
-                r#"Command::new("/bin/bash").args(["-c", "cd /tmp && ls -l | wc -l"]).status().unwrap();"#,
-            ),
+            script(r#".arg(SCRIPT).arg("claude")"#),
+        ),
+    ];
+    let wrong = wrongly_found(&fine);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_script_handed_to_a_computed_shell_is_read_for_a_provider_the_keychain_tool_open_and_a_home() {
+    let computed =
+        |source: &str| source.replace(r#"Command::new("/bin/bash")"#, "Command::new(shell)");
+    let mut wrong = Vec::new();
+    for (case, source, word) in shell_lines() {
+        let wanted = format!("{IN_A_COMPUTED_FILE}: has a shell script that names {word}");
+        let got = problems(IN_A_COMPUTED_FILE, &computed(&source));
+        if got != [wanted.as_str()] {
+            wrong.push(format!("{case}: wanted only {wanted:?}, got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let script = |line: &str| {
+        in_a_test(&format!(
+            r#"Command::new(shell).args(["-c", "{line}"]).status().unwrap();"#
+        ))
+    };
+    let home = "has a shell script that names a home by ~";
+    let cases: Vec<Planted> = vec![
+        (
+            "a file under the home, inside a line",
+            IN_A_COMPUTED_FILE,
+            script("cat ~/.zshrc"),
+            home,
+        ),
+        (
+            "the home alone",
+            IN_A_COMPUTED_FILE,
+            script("cd ~ && ls"),
+            home,
+        ),
+        (
+            "the home of a named user",
+            IN_A_COMPUTED_FILE,
+            script("ls ~someone/x"),
+            home,
+        ),
+    ];
+    let missing = missed(&cases);
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+    // what a script says that is none of them is not found
+    let fine: Vec<(&str, &str, String)> = vec![
+        (
+            "a script that names only system tools",
+            IN_A_COMPUTED_FILE,
+            script("cd /tmp && ls -l | wc -l"),
         ),
         (
             "a word that only starts like a provider",
-            IN_THE_SHELL_FILE,
-            in_a_test(
-                r#"Command::new("/bin/bash").args(["-c", "echo claudette opened"]).status().unwrap();"#,
-            ),
-        ),
-        (
-            "a literal that no shell flag hands on",
-            IN_THE_SHELL_FILE,
-            in_a_test(r#"Command::new("/bin/bash").arg(SCRIPT).arg("claude").status().unwrap();"#),
+            IN_A_COMPUTED_FILE,
+            script("echo claudette opened"),
         ),
     ];
     let wrong = wrongly_found(&fine);
@@ -2587,7 +2670,13 @@ fn the_files_that_may_start_a_program_walk_the_environment_or_name_a_path_still_
         MAY_START_A_SHELL
             .iter()
             .any(|(file, _)| *file == IN_THE_SHELL_FILE),
-        "the planted shell scripts stand in {IN_THE_SHELL_FILE}, which is not on the list"
+        "the planted shells stand in {IN_THE_SHELL_FILE}, which is not on the list"
+    );
+    assert!(
+        MAY_START_A_COMPUTED_PROGRAM
+            .iter()
+            .any(|(file, _)| *file == IN_A_COMPUTED_FILE),
+        "the planted scripts stand in {IN_A_COMPUTED_FILE}, which is not on the list"
     );
     for (file, reason) in MAY_START_A_SHELL {
         let chunk = Chunk {
