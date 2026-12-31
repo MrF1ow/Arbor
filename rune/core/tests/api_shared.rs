@@ -25,7 +25,7 @@ use std::time::Duration;
 use api_support::{put, text};
 use arbor_core::api::sync::*;
 use arbor_core::role::VIEWER_WRITE_DENIED;
-use arbor_core::{ApiError, Core, ErrorKind, PythonBridge};
+use arbor_core::{ApiError, Core, ErrorKind, MemorySecretStore, PythonBridge};
 use common::files::test_git;
 use common::real::CLIS;
 use common::standin::{sh, Fifo};
@@ -976,6 +976,7 @@ fn a_join_whose_set_up_fails_removes_nothing_that_was_put_there_meanwhile() {
         .with_repo_dir(&repo)
         .with_sync_deadline(Duration::from_secs(20))
         .without_serve();
+    config.secrets = Arc::new(MemorySecretStore::new());
     config.timings.auth_refresh = Duration::from_secs(3600);
     let bridge = config.python.clone();
     let core = Core::start_with_watch(config, FakeWatch::new().setup(), WAIT).unwrap();
