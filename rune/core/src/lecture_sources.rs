@@ -2,8 +2,8 @@
 //! worker reads it (`lecture_rename.py`), so that Core can tell before it asks which sources the
 //! worker will rename and to what.
 //!
-//! The class manifest is a file anyone can edit, and so is the flags file that names the sources
-//! to rename: what the worker takes from them is taken here the same way, and a source the worker
+//! What the worker takes from the class manifest and from the flags file that names the sources to
+//! rename is taken here the same way, and a source the worker
 //! leaves alone or reports as failed is left alone here too. A manifest that this code can't read
 //! gives no lecture; the worker then says why in its own words.
 

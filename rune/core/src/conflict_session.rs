@@ -1,7 +1,6 @@
 //! Whether the conflict session of a library is one a sync can go on with.
 //!
-//! The session (`.arbor/sync-conflict.json`) is a file in the library that anyone can edit, and
-//! the worker takes what it says as it is. So before a sync goes on, the file must be what a sync
+//! The session is `.arbor/sync-conflict.json`. Before a sync goes on, the file must be what a sync
 //! writes: `strategy` is `merge` or `rebase`, `branch` is the one that is checked
 //! out, `upstream` is `<sync remote>/<branch>` for the remote the library syncs with now, git has
 //! that remote-tracking branch, and each file is named by a path in the library outside `.git`.

@@ -2,7 +2,7 @@
 //! place a sync could send the library's files to is one [`crate::remote_address`] allows.
 //!
 //! Which remote a sync uses is v0.6.3's `sync_remote_name`: `arbor`, or `origin` when the two have
-//! the same address (compared with the same trailing `/` and `.git` taken off). The worker pushes
+//! the same address (compared with the same trailing `/` and `.git` taken off). A push goes
 //! to every address git has for that remote, not only the first one `git remote get-url` prints:
 //! a `pushurl` takes the place of the `url`s for a push, and a second `url` is pushed to as well.
 //! So the check reads each line of `git remote get-url --all <name>` and of

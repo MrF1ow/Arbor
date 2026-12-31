@@ -161,8 +161,8 @@ pub struct ReplaceLectureArgs {
 /// as they were.
 ///
 /// Errors: `Invalid` for a class or digest that is not what it should be, for a viewer of a shared
-/// library (v0.6.3's refusal, before anything is asked) and "Invalid path" for a file the worker
-/// would read or write that leads out of the library; `NotFound` for a library that is not there;
+/// library (v0.6.3's refusal, before anything is asked) and "Invalid path" for a file of the
+/// command that leads out of the library; `NotFound` for a library that is not there;
 /// `Busy` "A job is running in this library. Replace the lecture when it finishes." while a job
 /// runs or waits in the library, a sync runs in it or a sync conflict holds it (nothing is
 /// changed), and "The library is busy. Try again in a moment." when a sync keeps the repository
@@ -418,9 +418,8 @@ fn check_auto_name_files(root: &Path, area: &UserArea, flags: &FlagsFile) -> Res
     worker_files::apply_auto_names(root, area, &flagged)
 }
 
-/// Clears the `auto_name` flag of each flagged source whose new name fails the path check, which
-/// the worker would give it and would not look at. The worker can't be changed and names every
-/// flagged source in one run, so the check is made here, before it runs; a refused name is
+/// Clears the `auto_name` flag of each flagged source whose new name fails the path check. One run
+/// names every flagged source, so the check is made here, before the run; a refused name is
 /// skipped with one log line that names neither the title nor the file. A source the worker
 /// leaves to itself (no lecture yet, its file gone, no title, a name of its own) is not looked
 /// at: clearing its flag is the worker's to decide. A source a job would hold back is one the
@@ -459,7 +458,7 @@ fn skip_refused_names(core: &Core, root: &Path, flags: &FlagsFile) -> Result<(),
 /// are returned with one line per failure, which is a partial success; nothing named and something
 /// failed is an error carrying those lines.
 ///
-/// A name the worker would give that fails the path check is skipped before any file moves: see
+/// A new name that fails the path check is skipped before any file moves: see
 /// [`skip_refused_names`]. Core asks at start and each time a library goes from busy to idle
 /// after a job ran in it (see the follow-up module of the backend).
 ///

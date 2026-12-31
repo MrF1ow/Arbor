@@ -11,11 +11,9 @@
 //!
 //! Any white space or control character anywhere refuses an address, and so does a host or user
 //! that starts with `-`, which a program would take for an option, in brackets or written `%2D`
-//! too. A port is a number up to 65535 or empty: in `https://me:pass/word@host/…` git and the worker
-//! read `me` as the host and `pass` as its port, so the password would be kept and shown as part of
-//! a good address. A relative path, `ext::…`, `fd::…`, `http://`, `git://` and every other scheme
-//! are refused. The judge reads the text and
-//! nothing else: it makes no lookup and runs no program.
+//! too. A port is a number up to 65535 or empty, so a part of a password is never read as one. A
+//! relative path, `ext::…`, `fd::…`, `http://`, `git://` and every other scheme are refused. The
+//! judge reads the text and nothing else: it makes no lookup and runs no program.
 
 use crate::error::ApiError;
 

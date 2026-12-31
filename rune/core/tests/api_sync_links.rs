@@ -333,9 +333,9 @@ fn a_link_out_to_a_pipe_is_refused_without_being_opened() {
     }
 }
 
-/// The conflict session is a file anyone can edit: `sync_continue` writes each file it names, so
-/// a name that leads out of the library, by a link, a way up or an absolute path, is refused
-/// before the worker is asked. A binary file is not written, and so is not looked at.
+/// `sync_continue` writes each file the conflict session names: a name that leads out of the
+/// library, by a link, a way up or an absolute path, is refused before the worker is asked. A
+/// binary file is not written, and so is not looked at.
 #[test]
 fn a_session_path_that_leads_out_of_the_library_is_invalid_path_for_sync_continue() {
     // Written so that no string of this file is a way up out of a folder.

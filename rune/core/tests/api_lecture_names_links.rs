@@ -354,8 +354,8 @@ fn record_with(key: &str, value: serde_json::Value) -> serde_json::Value {
     record
 }
 
-/// The journal of the moves in flight is a file anyone can edit: a record that names a file in a
-/// folder that is a link out leads a recovery out of the library.
+/// A record of the journal of the moves in flight that names a file in a folder that is a link out
+/// of the library is refused.
 #[test]
 fn a_journal_record_that_names_a_file_behind_a_link_out_is_invalid_path_in_all_four() {
     for (which, name, _) in COMMANDS {
@@ -793,7 +793,7 @@ fn a_link_out_named_by_a_file_only_python_reads_is_invalid_path() {
     }
 }
 
-/// The worker would name the source after a title whose name fails the path check. Core can't clear
+/// The source's title gives a name that fails the path check. Core can't clear
 /// the flag in a file it can't write back whole, so it says so and asks nothing.
 #[test]
 fn a_refused_name_flagged_in_a_file_only_python_reads_stops_the_auto_names() {

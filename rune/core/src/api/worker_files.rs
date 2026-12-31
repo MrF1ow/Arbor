@@ -55,7 +55,7 @@ use crate::lecture_sources::{
 use crate::library_paths::{resolve_entry, resolve_for_write, UserArea};
 use crate::python_json::read_like_python;
 
-/// Fails as "Invalid path" when `relative`, which the worker writes, leads out of the library. A
+/// Fails as "Invalid path" when `relative`, a file of the command, leads out of the library. A
 /// name longer than the system takes can't be a link: the worker fails on it with its own words.
 fn may_write(root: &Path, relative: impl AsRef<Path>) -> Result<(), ApiError> {
     let relative = relative.as_ref();
@@ -235,8 +235,7 @@ pub(crate) fn sync_set_shared(root: &Path) -> Result<(), ApiError> {
 /// What `sync` and `sync-continue` touch: the lock and the member list a commit takes
 /// ([`commits`], for the role), and what a sync touches ([`sync_touches`]). `sync-continue` also
 /// writes each file of the conflict session that has a choice (`_apply_file_choice`,
-/// `sync.py:727`): the session is a file anyone can edit, so each path in it is looked at as the
-/// worker writes it, `root / path`.
+/// `sync.py:727`), and each path in it is looked at as `root / path`.
 pub(crate) fn sync_run(root: &Path, area: &UserArea, continues: bool) -> Result<(), ApiError> {
     commits(root)?;
     sync_touches(root, area)?;
@@ -646,8 +645,8 @@ const FLAGS_FILES: [&str; 3] = [
     "source-flags.lock",
 ];
 
-/// The flags and the journal: read, and written under their lock. A link at any of them or at
-/// a folder on the way leads the worker's write out of the library.
+/// The flags and the journal: read, and written under their lock. A link out of the
+/// library is refused at each of them and at a folder on the way.
 fn flags_and_journal_files(root: &Path, area: &UserArea) -> Result<(), ApiError> {
     let local = area.relative("local");
     for name in FLAGS_FILES {

@@ -1,7 +1,7 @@
 //! Keeps a library's files from leaving for an address that isn't allowed, whoever asked the
 //! worker to run: a sync the user started, one that goes on after a conflict, the owed sync, a job,
-//! a grade. The worker syncs by itself after most of the commits it makes, so the guard can't sit
-//! only in front of the calls that are a sync.
+//! a grade. Most commits are followed by a sync, so the guard stands in front of every call that
+//! names a library.
 //!
 //! For every call that names a library (`--root`, or the request of `chat`) the bridge reads the
 //! library's sync remote with git ([`crate::library_remote`]) and, when an address it can reach is

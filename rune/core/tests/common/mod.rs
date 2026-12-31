@@ -109,9 +109,8 @@ pub fn library_in(scratch: &Scratch, name: &str) -> PathBuf {
 }
 
 /// A folder outside the library, with an empty file in it (the one a database would be made in),
-/// and a link to what is in it
-/// where the library keeps `at` (`.arbor` itself, or a file in it): what a library someone else
-/// shaped can do to steer Core's work out of it. Returns the folder outside, for [`tree_of`].
+/// and a link to what is in it where the library keeps `at` (`.arbor` itself, or a file in it).
+/// Returns the folder outside, for [`tree_of`].
 pub fn link_out(scratch: &Scratch, root: &Path, at: &str) -> PathBuf {
     let outside = scratch
         .dir

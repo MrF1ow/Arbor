@@ -169,8 +169,8 @@ pub fn init_knowledge_repo(core: &Core, args: InitKnowledgeRepoArgs) -> Result<b
         if root.join(".git").exists() {
             return Ok(false);
         }
-        // A `.git` that is a link to nothing does not exist by the look above, but `git init`
-        // would follow it and make the repository where it leads.
+        // A `.git` that is a link to nothing does not exist by the look above, so it is
+        // judged here by where it leads.
         resolve_for_write(&root, ".git")?;
         // Held from before `git init` to after the commit: a quit lets both run.
         let sequence = core
