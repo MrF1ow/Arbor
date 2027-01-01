@@ -1220,6 +1220,28 @@ def test_abort_says_when_the_session_is_behind_a_link(tmp_path: Path):
     assert (outside / "sync-conflict.json").read_text() == "keep\n"
 
 
+def test_a_staged_session_does_not_stop_a_sync(tmp_path: Path):
+    _, a, _ = _bare_and_clones(tmp_path)
+    sync_root(a)
+    (a / SESSION).write_text("{}")
+    _run_git(a, "add", "-f", SESSION)
+    assert sync_root(a).action == "up_to_date"
+    assert not (a / SESSION).exists()
+    assert _run_git(a, "status", "--porcelain").stdout == ""
+
+
+def test_a_sync_that_integrates_closes_the_open_conflict(tmp_path: Path):
+    _, a, b = _bare_and_clones(tmp_path)
+    _diverge(a, b, "leaf.md")
+    assert sync_root(b).action == "conflict"
+    (a / "leaf.md").write_text("base\n")
+    _commit_all(a, "back to base")
+    sync_root(a)
+    assert sync_root(b).action == "integrated"
+    assert (b / "leaf.md").read_text() == "mine\n"
+    assert not (b / SESSION).exists()
+
+
 def test_a_pulled_session_does_not_open_a_conflict(tmp_path: Path):
     bare, a, b = _bare_and_clones(tmp_path)
     sync_root(b)

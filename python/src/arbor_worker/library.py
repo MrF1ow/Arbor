@@ -384,8 +384,8 @@ def create_shared_library(
         "created_by": email,
         "members": [{"email": email, "role": "owner"}],
     }
-    _write_library_doc(root, doc)
     set_shared(root, True)
+    _write_library_doc(root, doc)
     commit_batch(root, [Path(LIBRARY_REL)], f"library: share {name}", runner=runner)
     return _public_doc(doc)
 

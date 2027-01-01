@@ -618,6 +618,14 @@ def _drop_tracked_session(root: Path, runner=subprocess.run) -> None:
     too. A viewer can't push a commit, so there git is only told to overlook the missing file.
     """
     paths = _tracked_sessions(root, runner)
+    if paths:
+        committed = _git_paths(
+            root, ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *paths], runner
+        )
+        for path in set(paths) - set(committed):  # only staged: nothing to commit
+            _git(root, ["update-index", "--force-remove", "--", path], runner=runner, check=True)
+            _unlink_in_library(root, path)
+        paths = committed
     if not paths:
         return
     viewer = _sync_user_is_viewer(root, runner)
@@ -720,6 +728,7 @@ def _record_sync_success(root: Path, report: SyncReport, runner=subprocess.run) 
     if not report.ok:
         return
     clear_sync_owed(root)
+    _clear_conflict_session(root)  # all commits are integrated, so no conflict is left
     try:
         write_last_synced_at(root, runner=runner)
     except (OSError, GitSyncError):

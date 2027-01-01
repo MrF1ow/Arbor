@@ -262,6 +262,19 @@ def test_join_missing_library_json_cleanup(tmp_path: Path, monkeypatch: pytest.M
     assert not dest.exists()
 
 
+def test_create_that_cannot_save_its_settings_leaves_no_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _isolated_git_env(monkeypatch, tmp_path)
+    root = _init_work_repo(tmp_path, email="ada@example.com")
+    set_remote(root, str(tmp_path / "remote.git"))
+    (root / ".arbor").mkdir()
+    (root / ".arbor/sync.json").symlink_to(tmp_path / "outside.json")
+    assert cli.main(["library-create", "--root", str(root), "--name", "Botany"]) == 1
+    assert not (root / LIBRARY_REL).exists()
+    assert not (tmp_path / "outside.json").exists()
+
+
 @pytest.mark.parametrize("dest_exists", [False, True])
 @pytest.mark.parametrize("kind", ["folder", "link"])
 def test_join_that_cannot_save_its_settings_leaves_nothing(
