@@ -10,7 +10,7 @@ import pytest
 from arbor_worker import cli
 from arbor_worker.chat import _fts_match_expr, _fts_search
 from arbor_worker.events import parse_lines
-from arbor_worker.indexer import index_course, open_db, reindex_root
+from arbor_worker.indexer import index_course, open_db, reindex_root, remove_index_files
 from tests.ui_overhaul_fixtures import FAKE_FLASHCARDS_INTRO_JSON, build_ui_overhaul_root
 
 
@@ -482,3 +482,39 @@ def test_card_row_carries_source_path_and_page_range(tmp_path: Path):
     finally:
         conn.close()
     assert row == ("3-5", "Bio/intro.pdf")
+
+
+@pytest.mark.parametrize("name", ["arbor.db", "arbor.db-wal", "arbor.db-shm", "arbor.db-journal"])
+def test_the_index_is_never_opened_through_a_link(tmp_path: Path, name: str):
+    root = tmp_path / "library"
+    (root / ".arbor").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    (root / ".arbor" / name).symlink_to(outside)
+    assert _fts_search(root, None, "leaf", 5) == []
+    assert (root / ".arbor" / name).is_symlink()
+    conn = open_db(root)
+    conn.execute("INSERT INTO search_index (course, body) VALUES ('c', 'leaf')")
+    conn.commit()
+    conn.close()
+    assert not outside.exists()
+    assert not (root / ".arbor" / name).is_symlink()
+
+
+def test_replacing_an_index_link_drops_the_old_side_files(tmp_path: Path):
+    (tmp_path / ".arbor").mkdir()
+    (tmp_path / ".arbor/arbor.db").symlink_to(tmp_path / "outside")
+    (tmp_path / ".arbor/arbor.db-wal").write_bytes(b"old")
+    remove_index_files(tmp_path)
+    assert list((tmp_path / ".arbor").iterdir()) == []
+
+
+def test_reindex_says_when_the_library_folder_is_a_link(tmp_path: Path, capsys):
+    root = tmp_path / "library"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / ".arbor").symlink_to(outside)
+    assert cli.main(["reindex", "--root", str(root)]) == 1
+    assert ".arbor is a link" in capsys.readouterr().err
+    assert _fts_search(root, None, "leaf", 5) == []
+    assert list(outside.iterdir()) == []

@@ -1152,8 +1152,13 @@ def cmd_generate(args) -> int:
 
 def cmd_reindex(args) -> int:
     from arbor_worker.indexer import reindex_root
+    from arbor_worker.sync import GitSyncError
 
-    totals = reindex_root(Path(args.root))
+    try:
+        totals = reindex_root(Path(args.root))
+    except GitSyncError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     print(json.dumps({"indexed_courses": totals, "documents": sum(totals.values())}))
     return 0
 

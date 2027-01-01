@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import errno
+import os
 import re
 import sqlite3
+import stat
 from pathlib import Path
 
 from arbor_worker.course_manifest import CourseManifest
@@ -9,9 +12,12 @@ from arbor_worker.schemas.study.concepts import ConceptGraph
 from arbor_worker.schemas.study.flashcards import FlashcardDeck
 from arbor_worker.schemas.study.quiz import QuizPack
 from arbor_worker.settings import WorkerSettings, default_settings
+from arbor_worker.sync import GitSyncError, _open_parent
 
 DB_NAME = "arbor.db"
 BUSY_TIMEOUT_MS = 5000
+# The database and the files SQLite keeps beside it.
+INDEX_FILES = tuple(f".arbor/{DB_NAME}{end}" for end in ("", "-wal", "-shm", "-journal"))
 TITLE_RE = re.compile(r"^#\s+(.+)", re.MULTILINE)
 PAGE_MARKER_RE = re.compile(r"<!--\s*arbor-pages:(\d+)-(\d+)\s*-->")
 
@@ -23,9 +29,40 @@ def db_path(root: Path) -> Path:
     return Path(root) / ".arbor" / DB_NAME
 
 
+def index_has_link(root: Path) -> bool:
+    return any((Path(root) / rel).is_symlink() for rel in (".arbor", *INDEX_FILES))
+
+
+def remove_index_files(root: Path, *, links_only: bool = True) -> None:
+    """Remove the index files that are links (never what they point to), or all of them.
+
+    The index is rebuilt from the notes, so a link in its place is replaced, not followed. Side
+    files belong to one database: when the database goes, they go too.
+    """
+    try:
+        with _open_parent(Path(root), INDEX_FILES[0], create=True) as (folder, database):
+            present = {}
+            for rel in INDEX_FILES:
+                name = Path(rel).name
+                try:
+                    present[name] = stat.S_ISLNK(os.lstat(name, dir_fd=folder).st_mode)
+                except FileNotFoundError:
+                    pass
+            everything = not links_only or present.get(database, False)
+            for name, is_link in present.items():
+                if is_link or everything:
+                    os.unlink(name, dir_fd=folder)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            reason = ".arbor is a link or not a folder. Put a real folder there, then reindex"
+        else:
+            reason = error.strerror
+        raise GitSyncError(f"Arbor can't open the search index: {reason}.") from error
+
+
 def open_db(root: Path) -> sqlite3.Connection:
     path = db_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    remove_index_files(root)
     # Several worker processes (and the desktop's jobs table) share this file:
     # WAL lets readers and one writer overlap, and a busy writer waits instead of
     # failing with "database is locked".
