@@ -432,10 +432,11 @@ fn a_remote_that_is_not_there_is_an_io_error_and_leaves_the_library_free() {
     world.no_provider_was_started();
 }
 
-/// A conflict file that no sync of this library wrote, which came in with a pull: a sync does not go
-/// on with it, and an abort drops it and lets the library go.
+/// A conflict file that no sync of this library wrote. One that comes in with a pull is taken out
+/// again by the worker, and the library is not held. With one that is there all the same, a sync
+/// does not go on, and an abort drops it and lets the library go.
 #[test]
-fn a_conflict_file_that_came_in_with_a_pull_is_refused_and_an_abort_drops_it() {
+fn a_conflict_file_no_sync_wrote_is_dropped_when_pulled_and_refused_when_it_is_there() {
     let world = world(owner());
     world.set_remote();
     assert_eq!(world.report().action, "pushed");
@@ -448,9 +449,18 @@ fn a_conflict_file_that_came_in_with_a_pull_is_refused_and_an_abort_drops_it() {
     git(&world.home, &other, &["commit", "-q", "-m", "a file"]);
     git(&world.home, &other, &["push", "-q", "origin", "HEAD"]);
     assert!(world.report().ok);
-    assert_eq!(world.state(), SyncState::Conflict);
-    let head = git(&world.home, &world.root, &["rev-parse", "HEAD"]);
+    let pulled = git(&world.home, &other, &["rev-parse", "HEAD"]);
+    git(
+        &world.home,
+        &world.root,
+        &["merge-base", "--is-ancestor", pulled.trim(), "HEAD"],
+    );
+    assert!(!world.root.join(file).exists());
+    assert_eq!(git(&world.home, &world.root, &["ls-files", file]), "");
+    assert_eq!(world.state(), SyncState::Idle);
 
+    put(&world.root, file, &session.to_string());
+    let head = git(&world.home, &world.root, &["rev-parse", "HEAD"]);
     let error = world.cont().unwrap_err();
     assert_eq!(error.kind, ErrorKind::Invalid, "{error}");
     assert_eq!(git(&world.home, &world.root, &["rev-parse", "HEAD"]), head);
