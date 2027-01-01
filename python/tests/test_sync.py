@@ -1595,14 +1595,50 @@ def test_a_pulled_link_in_place_of_the_arbor_folder_is_replaced(
     _run_git(a, "push", "origin", "HEAD")
     shutil.rmtree(b / ".arbor")
     if real_folder_again:  # pulled before, then put right by hand
-        _run_git(b, "pull", "-q", "--rebase", "origin", "main")
+        _run_git(b, "fetch", "-q", "origin")
+        _run_git(b, "reset", "-q", "--hard", "@{upstream}")
         (b / ".arbor").unlink()
         (b / ".arbor").mkdir()
         (b / ".arbor/mine.json").write_text("{}")
+        (b / "draft.md").write_text("draft\n")
+        _run_git(b, "add", "draft.md")
     sync_root(b)
+    assert "draft.md" not in _run_git(bare, "ls-tree", "--name-only", "HEAD").stdout.split()
+    assert (b / "draft.md").is_file() == real_folder_again
     assert list(outside.iterdir()) == []
     assert not (b / ".arbor").is_symlink()
     assert open_db(b).execute("SELECT count(*) FROM search_index").fetchone() is not None
     assert ".arbor" not in _run_git(bare, "ls-tree", "--name-only", "HEAD").stdout.split()
     assert (b / ".arbor/mine.json").is_file() == real_folder_again
     assert sync_root(b).action == "up_to_date"
+
+
+def test_an_index_rebuilt_over_a_tracked_link_stays_out_of_the_history(tmp_path: Path):
+    bare, a, b = _bare_and_clones(tmp_path)
+    (a / ".arbor").mkdir()
+
+    def save_role(role: str) -> None:
+        members = [
+            {"email": "a@test.local", "role": "owner"},
+            {"email": "sync@test.local", "role": role},
+        ]
+        (a / ".arbor/library.json").write_text(
+            json.dumps({"name": "L", "created_by": "a@test.local", "members": members})
+        )
+
+    save_role("viewer")
+    _commit_all(a, "library")
+    sync_root(a)
+    sync_root(b)
+    _push_index_link(a, tmp_path / "outside.db")
+    sync_root(b)
+    save_role("editor")
+    _run_git(a, "add", ".arbor/library.json")
+    _run_git(a, "commit", "-m", "role")
+    _run_git(a, "push", "origin", "HEAD")
+    sync_root(b)
+    sync_root(b)
+    added = _run_git(bare, "log", "--format=", "--raw", "--no-renames", "HEAD", "--", INDEX)
+    assert [line.split()[1] for line in added.stdout.splitlines()] == ["000000", "120000"]
+    assert _indexed_bodies(b, "quuxword") == ["# Leaf\n\nquuxword"]
+    assert _run_git(b, "status", "--porcelain").stdout == ""

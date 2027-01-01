@@ -9,10 +9,12 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -640,8 +642,7 @@ def _drop_tracked_state(root: Path, runner=subprocess.run) -> None:
 
     paths = _tracked_sessions(root, runner)
     links = _tracked_index_links(root, runner)
-    folder_link = [link for link in links if "/" not in link]
-    unwanted = [*paths, *folder_link]
+    unwanted = [*paths, *(link for link in links if "/" not in link)]
     paths += links
     if paths:
         committed = _git_paths(
@@ -655,21 +656,24 @@ def _drop_tracked_state(root: Path, runner=subprocess.run) -> None:
         remove_index_files(root)
     if not paths:
         return
-    viewer = _sync_user_is_viewer(root, runner)
-    flag = "--skip-worktree" if viewer else "--no-skip-worktree"
-    _git(root, ["update-index", flag, "--", *paths], runner=runner, check=True)
-    if not viewer:
-        only = ["--", *paths]
-        if folder_link:  # git can't commit by name a file that is a folder on disk
-            _git(root, ["update-index", "--force-remove", *only], runner=runner, check=True)
-            only = []
+    if _sync_user_is_viewer(root, runner):
+        _git(root, ["update-index", "--skip-worktree", "--", *paths], runner=runner, check=True)
+        return
+    remove = ["update-index", "--force-remove", "--", *paths]
+    # An index of its own keeps the commit to the removal: no staged work, no file from disk.
+    with tempfile.TemporaryDirectory() as folder:
+        env = {**os.environ, "GIT_INDEX_FILE": str(Path(folder) / "index")}
+        apart = partial(runner, env=env)
+        _git(root, ["read-tree", "HEAD"], runner=apart, check=True)
+        _git(root, remove, runner=apart, check=True)
         _git(
             root,
-            ["commit", "-m", "chore: ignore derived Arbor files", *only],
-            runner=runner,
+            ["commit", "-m", "chore: ignore derived Arbor files"],
+            runner=apart,
             identity=True,
             check=True,
         )
+    _git(root, remove, runner=runner, check=True)
 
 
 def _make_way_for_index_links(root: Path, upstream: str, runner=subprocess.run) -> None:

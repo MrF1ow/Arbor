@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import stat
+from contextlib import suppress
 from pathlib import Path
 
 from arbor_worker.course_manifest import CourseManifest
@@ -51,7 +52,8 @@ def remove_index_files(root: Path, *, links_only: bool = True) -> None:
             everything = not links_only or present.get(database, False)
             for name, is_link in present.items():
                 if is_link or everything:
-                    os.unlink(name, dir_fd=folder)
+                    with suppress(FileNotFoundError):  # another process was first
+                        os.unlink(name, dir_fd=folder)
     except OSError as error:
         if error.errno in (errno.ELOOP, errno.ENOTDIR):
             reason = ".arbor is a link or not a folder. Put a real folder there, then reindex"

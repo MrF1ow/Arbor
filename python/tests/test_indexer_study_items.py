@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -518,3 +519,17 @@ def test_reindex_says_when_the_library_folder_is_a_link(tmp_path: Path, capsys):
     assert ".arbor is a link" in capsys.readouterr().err
     assert _fts_search(root, None, "leaf", 5) == []
     assert list(outside.iterdir()) == []
+
+
+def test_an_index_link_another_process_just_removed_is_fine(tmp_path: Path, monkeypatch):
+    (tmp_path / ".arbor").mkdir()
+    (tmp_path / ".arbor/arbor.db").symlink_to(tmp_path / "outside")
+    unlink = os.unlink
+
+    def unlink_twice(name, **kwargs):
+        unlink(name, **kwargs)
+        unlink(name, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", unlink_twice)
+    remove_index_files(tmp_path)
+    assert list((tmp_path / ".arbor").iterdir()) == []
