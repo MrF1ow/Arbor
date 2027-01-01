@@ -15,8 +15,10 @@ from arbor_worker.sync import (
     _CREDENTIAL_URL_MSG,
     GitSyncError,
     _drop_tracked_session,
+    _read_shared,
     _remote_has_embedded_password,
     _write_in_library,
+    keep_links_as_files,
     redact_git_text,
     set_remote,
     set_shared,
@@ -370,6 +372,7 @@ def create_shared_library(
     if existing.is_file():
         doc = load_library(root)
         set_shared(root, True)
+        keep_links_as_files(root, runner)
         return _public_doc(doc)
 
     if name is None:
@@ -387,9 +390,15 @@ def create_shared_library(
         "created_by": email,
         "members": [{"email": email, "role": "owner"}],
     }
+    was_shared = _read_shared(root)
     set_shared(root, True)
-    _write_library_doc(root, doc)
+    try:
+        _write_library_doc(root, doc)
+    except LibraryError:
+        set_shared(root, was_shared)
+        raise
     commit_batch(root, [Path(LIBRARY_REL)], f"library: share {name}", runner=runner)
+    keep_links_as_files(root, runner)
     return _public_doc(doc)
 
 

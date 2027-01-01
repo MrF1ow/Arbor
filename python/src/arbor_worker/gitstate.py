@@ -255,8 +255,21 @@ def _is_viewer_own_progress_path(user_dir: str, rel_path: Path) -> bool:
 
 
 # A shared library keeps links as plain files (core.symlinks=false), and git would then record a
-# file written over one as a link still. The worker writes only files, so say so on its commits.
+# file written over one as a link still. With this it records what is on disk: a file.
 REAL_FILES = ("-c", "core.symlinks=true")
+
+
+def _commit_scope(root: Path, paths: list[str], runner) -> tuple[tuple[str, ...], list[str]]:
+    """Git options and paths for a commit in which only links that were written over change type."""
+    tree = _git(root, ["ls-tree", "-r", "-z", "HEAD", "--", *paths], runner)
+    entries = [entry for entry in (tree.stdout or "").split("\0") if entry.startswith("120000 ")]
+    links = [entry.split("\t", 1)[1] for entry in entries]
+    if not links:
+        return (), paths
+    diff = _git(root, ["diff", "--name-only", "-z", "HEAD", "--", *links], runner)
+    written = (diff.stdout or "").split("\0")
+    same = [f":(exclude,literal){link}" for link in links if link not in written]
+    return (REAL_FILES, [*paths, *same]) if len(same) < len(links) else ((), paths)
 
 
 def commit_batch(
@@ -276,21 +289,21 @@ def commit_batch(
             if not _is_viewer_own_progress_path(user_dir, rel):
                 raise LibraryError(VIEWER_WRITE_DENIED)
     with repo_lock(root):
-        add = _git(root, [*REAL_FILES, "add", "--", *[str(p) for p in rel_paths]], runner)
+        options, path_args = _commit_scope(root, [str(p) for p in rel_paths], runner)
+        add = _git(root, [*options, "add", "--", *path_args], runner)
         if add.returncode != 0:
             raise GitStateError(f"git add failed: {(add.stderr or '').strip()}")
         notice: str | None = None
         identity = git_identity_args(root, runner)
         if identity:
             notice = FALLBACK_IDENTITY_NOTICE
-        path_args = [str(p) for p in rel_paths]
         commit = runner(
             [
                 "git",
                 "-C",
                 str(root),
                 *identity,
-                *REAL_FILES,
+                *options,
                 "commit",
                 "-m",
                 message,

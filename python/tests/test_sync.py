@@ -1365,16 +1365,6 @@ def test_library_state_is_not_written_through_a_link(tmp_path: Path, linked: str
     assert (outside / "sync-conflict.json").read_text() == "keep\n"
 
 
-def test_gitignore_is_not_written_through_a_link(tmp_path: Path):
-    _, _, b = _bare_and_clones(tmp_path)
-    outside = tmp_path / "outside.txt"
-    outside.write_text("keep\n")
-    (b / ".gitignore").symlink_to(outside)
-    with pytest.raises(GitSyncError, match=r"\.gitignore"):
-        migrate_derived_files(b)
-    assert outside.read_text() == "keep\n"
-
-
 def test_a_sync_after_a_pulled_link_succeeds_without_writing_through_it(tmp_path: Path):
     _, a, b = _bare_and_clones(tmp_path)
     sync_root(b)
@@ -1667,7 +1657,7 @@ def test_a_library_that_is_not_shared_keeps_its_links(tmp_path: Path):
     sync_root(b)
     assert (a / "link.md").is_symlink() and (b / "link.md").is_symlink()
     assert _run_git(b, "config", "--local", "--get-regexp", "core").stdout.count("symlinks") == 0
-    set_shared(b, True)
+    assert cli.main(["sync", "--root", str(b), "--shared"]) == 0
     assert (b / "link.md").read_text() == "leaf.md" and not (b / "link.md").is_symlink()
 
 
@@ -1683,6 +1673,31 @@ def test_a_file_written_over_a_kept_link_is_committed_as_a_file(tmp_path: Path):
     # A member without the setting gets the text, not a link made of it.
     _run_git(owner, "pull", "--no-rebase", "origin", "main")
     assert (owner / DIGEST).read_text() == text and not (owner / DIGEST).is_symlink()
+
+
+@pytest.mark.parametrize("paths", [[DIGEST, "link.md"], ["link.md", "note.md"], ["."]])
+def test_a_kept_link_that_did_not_change_is_committed_as_a_link(tmp_path: Path, paths: list[str]):
+    bare, owner = _shared_library(tmp_path)
+    _push_link(owner, "link.md", tmp_path / "one")
+    _push_link(owner, DIGEST, tmp_path / "two")
+    member = _join(bare, tmp_path / "member")
+    (member / DIGEST).write_text("# Leaf\n")
+    (member / "note.md").write_text("note\n")
+    commit_batch(member, [Path(path) for path in paths], "digest: leaf")
+    assert _tree_mode(member, "link.md") == "120000"
+    assert _tree_mode(member, DIGEST) == ("100644" if paths[0] != "link.md" else "120000")
+    assert _tree_mode(member, "note.md") == ("" if paths[0] == DIGEST else "100644")
+
+
+def test_a_linked_gitignore_does_not_stop_a_sync(tmp_path: Path):
+    _, a, _ = _bare_and_clones(tmp_path)
+    (a / "ignore.txt").write_text("mine\n")
+    (a / ".gitignore").unlink(missing_ok=True)
+    (a / ".gitignore").symlink_to("ignore.txt")
+    _commit_all(a, "ignore")
+    assert sync_root(a).ok
+    assert (a / ".gitignore").is_symlink()
+    assert (a / "ignore.txt").read_text() == "mine\n"
 
 
 def test_a_choice_for_a_kept_link_is_committed_as_a_file(tmp_path: Path):

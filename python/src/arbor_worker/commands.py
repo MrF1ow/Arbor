@@ -1677,6 +1677,7 @@ def _sync_report_json(report) -> dict:
 def cmd_sync(args) -> int:
     from arbor_worker.sync import (
         GitSyncError,
+        keep_links_as_files,
         remote_url,
         set_remote,
         set_shared,
@@ -1695,6 +1696,7 @@ def cmd_sync(args) -> int:
     if args.shared is not None:
         try:
             set_shared(root, args.shared)
+            keep_links_as_files(root)
         except GitSyncError as error:
             print(str(error), file=sys.stderr)
             return 1

@@ -291,8 +291,6 @@ def _link_to_file(root: Path, rel: str) -> None:
 
 def set_shared(root: Path, shared: bool) -> None:
     _write_in_library(root, SYNC_CONFIG, json.dumps({"shared": shared}, indent=2) + "\n")
-    if shared:
-        keep_links_as_files(root)
 
 
 def _is_derived_tracked(rel: str) -> bool:
@@ -329,7 +327,7 @@ def _append_gitignore_entries(root: Path) -> bool:
     gi = root / ".gitignore"
     existing = gi.read_text().splitlines() if gi.is_file() else []
     missing = [e for e in DERIVED_GITIGNORE_ENTRIES if e not in existing]
-    if not missing:
+    if not missing or gi.is_symlink():  # a link here is the user's own: leave it alone
         return False
     gap = "\n" if existing and existing[-1].strip() != "" else ""
     _write_in_library(root, ".gitignore", gap + "\n".join(missing) + "\n", append=True)

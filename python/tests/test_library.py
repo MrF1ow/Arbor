@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from arbor_worker import cli
-from arbor_worker.gitstate import effective_git_email
+from arbor_worker.gitstate import GitStateError, effective_git_email
 from arbor_worker.library import (
     LIBRARY_REL,
     LibraryError,
@@ -297,6 +297,35 @@ def test_create_that_cannot_save_its_settings_leaves_no_library(
     assert cli.main(["library-create", "--root", str(root), "--name", "Botany"]) == 1
     assert not (root / LIBRARY_REL).exists()
     assert not (tmp_path / "outside.json").exists()
+
+
+@pytest.mark.parametrize("fails", ["write", "commit"])
+def test_create_that_fails_does_not_change_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: str
+):
+    _isolated_git_env(monkeypatch, tmp_path)
+    root = _init_work_repo(tmp_path, email="ada@example.com")
+    set_remote(root, str(tmp_path / "remote.git"))
+    (root / "link.md").symlink_to("leaf.md")
+    _run_git(root, "add", "link.md")
+    _run_git(root, "commit", "-m", "link")
+    if fails == "write":
+        (root / LIBRARY_REL).parent.mkdir(exist_ok=True)
+        (root / LIBRARY_REL).symlink_to(tmp_path / "outside.json")
+    else:
+        _run_git(root, "config", "commit.gpgsign", "true")
+        _run_git(root, "config", "gpg.program", "false")
+    with pytest.raises((LibraryError, GitStateError)):
+        create_shared_library(root, name="Botany")
+    assert (root / "link.md").is_symlink()
+    if fails == "write":
+        assert sync_pull_strategy(root) == "rebase"
+        (root / LIBRARY_REL).unlink()
+    else:
+        _run_git(root, "config", "commit.gpgsign", "false")
+        _run_git(root, "rm", "-q", "-f", LIBRARY_REL)
+    create_shared_library(root, name="Botany")
+    assert (root / "link.md").read_text() == "leaf.md" and not (root / "link.md").is_symlink()
 
 
 def test_join_keeps_a_link_at_its_settings_as_a_plain_file(
