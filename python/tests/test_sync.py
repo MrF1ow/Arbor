@@ -1712,6 +1712,55 @@ def test_a_pulled_index_link_stays_refused_when_not_shared(
     assert sync_root(b).ok
 
 
+@pytest.mark.parametrize("dropped", [False, True])
+def test_a_library_with_a_pulled_index_link_keeps_syncing_when_not_shared(
+    tmp_path: Path, dropped: bool
+):
+    _, a, b = _bare_and_clones(tmp_path)
+    sync_root(a)
+    sync_root(b)
+    (b / INDEX).unlink(missing_ok=True)
+    _push_link(a, INDEX, tmp_path / "outside.db")
+    sync_root(b)
+    if dropped:
+        _run_git(a, "rm", "-q", "--cached", INDEX)
+    (a / "note.md").write_text("note\n")
+    _run_git(a, "add", "note.md")
+    _run_git(a, "commit", "-m", "note")
+    _run_git(a, "push", "origin", "HEAD")
+    assert sync_root(b).action == "integrated"
+    assert (b / "note.md").is_file()
+    assert (b / INDEX).is_symlink() != dropped
+    assert not (tmp_path / "outside.db").exists()
+
+
+@pytest.mark.parametrize("upstream_dropped_it", [True, False])
+def test_the_user_s_own_link_over_a_tracked_index_does_not_stop_a_sync(
+    tmp_path: Path, upstream_dropped_it: bool
+):
+    _, a, b = _bare_and_clones(tmp_path)
+    sync_root(a)
+    open_db(a).close()
+    _run_git(a, "add", "-f", INDEX)
+    _run_git(a, "commit", "-m", "index")
+    _run_git(a, "push", "origin", "HEAD")
+    _run_git(b, "fetch", "-q", "origin")
+    _run_git(b, "reset", "-q", "--hard", "@{upstream}")
+    (b / INDEX).rename(tmp_path / "own.db")
+    (b / INDEX).symlink_to(tmp_path / "own.db")
+    (a / "note.md").write_text("note\n")
+    if upstream_dropped_it:
+        _run_git(a, "rm", "-q", "--cached", INDEX)
+    _run_git(a, "add", "note.md")
+    _run_git(a, "commit", "-m", "note")
+    _run_git(a, "push", "origin", "HEAD")
+    assert sync_root(b).action == "integrated"
+    assert _run_git(b, "ls-files", "--", INDEX).stdout == ""
+    reindex_root(b)
+    # While upstream tracks a file there, git itself puts it in place of the link.
+    assert (b / INDEX).is_symlink() == upstream_dropped_it
+
+
 def test_a_linked_gitignore_does_not_stop_a_sync(tmp_path: Path):
     _, a, _ = _bare_and_clones(tmp_path)
     (a / "ignore.txt").write_text("mine\n")

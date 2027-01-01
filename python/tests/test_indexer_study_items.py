@@ -544,6 +544,23 @@ def test_the_user_s_own_link_to_the_index_works_when_not_shared(
     assert (disk / "arbor.db").read_text() == "my notes\n" * 50
 
 
+def test_the_user_s_own_link_works_without_git_or_with_unreadable_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    (disk / "sync.json").write_bytes(b"\xff\xfe")
+    root = tmp_path / "library"
+    root.mkdir()
+    (root / ".arbor").symlink_to(disk)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    open_db(root).close()
+    assert _fts_search(root, None, "leaf", 5) == []
+    (root / ".git").mkdir()  # a repo, but git can't say what it tracks
+    with pytest.raises(GitSyncError, match="is a link"):
+        open_db(root)
+
+
 def test_reindex_says_when_the_library_folder_is_a_link(tmp_path: Path, capsys):
     root = tmp_path / "library"
     root.mkdir()

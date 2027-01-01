@@ -240,7 +240,7 @@ def _read_shared(root: Path) -> bool:
         return False
     try:
         data = json.loads(path.read_text())
-    except json.JSONDecodeError:
+    except ValueError:  # not JSON, or not text
         return False
     return bool(data.get("shared")) if isinstance(data, dict) else False
 
@@ -264,7 +264,7 @@ def tracks_link(root: Path, rels: tuple[str, ...]) -> bool:
     spec = [f":(icase){rel}" for rel in rels]
     try:
         entries = _git_paths(root, ["ls-files", "-s", "-z", "--", *spec], subprocess.run)
-    except GitSyncError:
+    except (GitSyncError, OSError):
         return (root / ".git").exists()  # git can't tell: don't follow the link
     return any(
         entry.startswith("120000 ") and entry.split("\t", 1)[1].casefold() in rels
@@ -374,7 +374,8 @@ def migrate_derived_files(
     to_untrack = [
         p
         for p in tracked
-        if _is_derived_tracked(p) and not (p in INDEX_FILES and (root / p).is_symlink())
+        if _is_derived_tracked(p)
+        and not (p in INDEX_FILES and (root / p).is_symlink() and tracks_link(root, (p,)))
     ]
     index_changed = False
     if to_untrack:
@@ -867,7 +868,8 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
     # A viewer's library can still track the index. Git would stop on the one Arbor rebuilt
     # there, but not on a missing file, and the index is rebuilt after the sync.
     for path in _git_paths(root, ["ls-files", "-z", "--", *INDEX_FILES], runner):
-        _unlink_in_library(root, path)
+        if not (root / path).is_symlink():
+            _unlink_in_library(root, path)
     try:
         if strategy == "merge":
             merge = _git(
