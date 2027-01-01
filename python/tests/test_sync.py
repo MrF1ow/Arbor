@@ -1070,3 +1070,42 @@ def test_sync_if_enabled_clears_a_stale_sync_owed_marker_without_a_remote(git_re
         "ok": True, "action": "skipped", "reason": "no_remote",
     }
     assert not owed.exists()
+
+
+# --- the saved conflict session, paths inside the library, and kept choices --------------
+
+SESSION = ".arbor/sync-conflict.json"
+
+
+def _diverge(a: Path, b: Path, rel: str, base: str = "base\n") -> None:
+    """A pushed version of `rel` in `a` that conflicts with an unpushed one in `b`."""
+    (a / rel).parent.mkdir(parents=True, exist_ok=True)
+    (a / rel).write_text(base)
+    _commit_all(a, f"base {rel}")
+    sync_root(a)
+    sync_root(b)
+    (a / rel).write_text("theirs\n")
+    _commit_all(a, f"theirs {rel}")
+    sync_root(a)
+    (b / rel).write_text("mine\n")
+    _commit_all(b, f"mine {rel}")
+
+
+def test_a_conflict_in_a_file_with_a_non_ascii_name_can_be_continued(tmp_path: Path):
+    _, a, b = _bare_and_clones(tmp_path)
+    rel = "course/digests/é ü.md"
+    _diverge(a, b, rel)
+    assert sync_root(b).files == [rel]
+    resolve_conflict(b, rel, "mine")
+    assert continue_sync(b).action == "integrated"
+    assert (b / rel).read_text() == "mine\n"
+
+
+def test_a_derived_file_with_a_non_ascii_name_is_untracked(git_repo: Path):
+    chat = git_repo / ".arbor/chat/é.json"
+    chat.parent.mkdir(parents=True)
+    chat.write_text("{}")
+    _commit_all(git_repo, "chat")
+    migrate_derived_files(git_repo)
+    assert ".arbor/chat" not in _run_git(git_repo, "ls-files").stdout
+    assert chat.is_file()

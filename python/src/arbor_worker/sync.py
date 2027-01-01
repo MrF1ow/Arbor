@@ -105,6 +105,20 @@ def _git(
     return proc
 
 
+def _git_paths(root: Path, args: list[str], runner=subprocess.run) -> list[str]:
+    """The NUL-separated paths a `-z` git call prints; without -z git quotes non-ASCII names."""
+    proc = runner(
+        git_command(root, args),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+    )
+    if proc.returncode != 0:
+        raise GitSyncError(redact_git_text((proc.stderr or "").strip()))
+    return [p for p in (proc.stdout or "").split("\0") if p]
+
+
 def _remote_has_embedded_password(url: str) -> bool:
     if url.startswith("git@"):
         return False
@@ -261,10 +275,8 @@ def migrate_derived_files(
     status = _git(root, ["status", "--porcelain", "--", ".gitignore"], runner=runner)
     if (status.stdout or "").strip():
         gi_changed = True
-    proc = _git(root, ["ls-files"], runner=runner)
-    if proc.returncode != 0:
-        raise GitSyncError(redact_git_text((proc.stderr or "").strip()))
-    to_untrack = [p for p in (proc.stdout or "").splitlines() if _is_derived_tracked(p)]
+    tracked = _git_paths(root, ["ls-files", "-z"], runner)
+    to_untrack = [p for p in tracked if _is_derived_tracked(p)]
     index_changed = False
     if to_untrack:
         rm = _git(
@@ -375,14 +387,10 @@ def _rev_list_count(root: Path, range_spec: str, runner=subprocess.run) -> int:
 
 
 def _unmerged_paths(root: Path, runner=subprocess.run) -> list[str]:
-    proc = _git(
-        root,
-        ["diff", "--name-only", "--diff-filter=U"],
-        runner=runner,
-    )
-    if proc.returncode != 0:
+    try:
+        return _git_paths(root, ["diff", "--name-only", "-z", "--diff-filter=U"], runner)
+    except GitSyncError:
         return []
-    return [p for p in (proc.stdout or "").splitlines() if p.strip()]
 
 
 def _stage_bytes(root: Path, path: str, stage: int, runner=subprocess.run) -> bytes | None:
