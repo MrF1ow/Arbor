@@ -9,7 +9,7 @@ from pathlib import Path
 
 from arbor_worker.course_manifest import CourseManifest
 from arbor_worker.events import EventEmitter
-from arbor_worker.indexer import DIGEST_KINDS, db_path
+from arbor_worker.indexer import DIGEST_KINDS, db_path, index_link_refused
 from arbor_worker.page_markers import parse_page_markers
 from arbor_worker.provider.base import CliProvider, DeltaFn, ProviderRequest, supports_stream
 
@@ -410,7 +410,7 @@ def _fts_search(
     digest_paths: set[str] | None = None,
 ) -> list[dict]:
     db = db_path(root)
-    if not db.is_file():
+    if not db.is_file() or index_link_refused(root):
         return []
     terms = _chat_terms(question)
     fts_query = _fts_query(question)

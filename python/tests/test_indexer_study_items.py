@@ -3,6 +3,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import sqlite3
+import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +14,7 @@ from arbor_worker import cli
 from arbor_worker.chat import _fts_match_expr, _fts_search
 from arbor_worker.events import parse_lines
 from arbor_worker.indexer import index_course, open_db, reindex_root
+from arbor_worker.sync import GitSyncError
 from tests.ui_overhaul_fixtures import FAKE_FLASHCARDS_INTRO_JSON, build_ui_overhaul_root
 
 
@@ -482,3 +486,102 @@ def test_card_row_carries_source_path_and_page_range(tmp_path: Path):
     finally:
         conn.close()
     assert row == ("3-5", "Bio/intro.pdf")
+
+
+@pytest.mark.parametrize("name", ["arbor.db", "arbor.db-wal", "arbor.db-shm", "arbor.db-journal"])
+def test_a_shared_library_never_opens_the_index_through_a_link(tmp_path: Path, name: str):
+    (tmp_path / ".arbor").mkdir()
+    (tmp_path / ".arbor/library.json").write_text("{}")
+    outside = tmp_path / "outside"
+    (tmp_path / ".arbor" / name).symlink_to(outside)
+    assert _fts_search(tmp_path, None, "leaf", 5) == []
+    with pytest.raises(GitSyncError, match="is a link"):
+        open_db(tmp_path)
+    assert not outside.exists()
+
+
+@pytest.mark.parametrize("name", ["arbor.db", "arbor.db-wal", "arbor.db-shm", "arbor.db-journal"])
+def test_a_plain_file_kept_for_a_link_does_not_stop_the_index(tmp_path: Path, name: str):
+    (tmp_path / ".arbor").mkdir()
+    (tmp_path / ".arbor" / name).write_text("../elsewhere/arbor.db")
+    conn = open_db(tmp_path)
+    conn.execute("INSERT INTO search_index (course, body) VALUES ('c', 'leaf')")
+    conn.commit()
+    conn.close()
+    found = open_db(tmp_path).execute("SELECT course FROM search_index").fetchall()
+    assert found == [("c",)]
+
+
+@pytest.mark.parametrize("in_git", [True, False])
+@pytest.mark.parametrize("rel", [".arbor", ".arbor/arbor.db"])
+def test_the_user_s_own_link_to_the_index_works_when_not_shared(
+    tmp_path: Path, rel: str, in_git: bool
+):
+    root = tmp_path / "library"
+    (root / "course/digests").mkdir(parents=True)
+    (root / "course/digests/leaf.md").write_text("# Leaf\n\nquuxword\n")
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    if rel == ".arbor":
+        (root / rel).symlink_to(disk)
+    else:
+        (root / ".arbor").mkdir()
+        (root / rel).symlink_to(disk / "arbor.db")
+    if in_git:
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "course"], check=True)
+    assert cli.main(["reindex", "--root", str(root)]) == 0
+    assert len(_fts_search(root, None, "quuxword", 5)) == 1
+    assert (root / rel).is_symlink()
+
+    for name in ("arbor.db", "arbor.db-wal", "arbor.db-shm"):
+        (disk / name).unlink(missing_ok=True)
+    (disk / "arbor.db").write_text("my notes\n" * 50)
+    with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+        reindex_root(root)
+    assert (root / rel).is_symlink()
+    assert [path.name for path in disk.iterdir()] == ["arbor.db"]
+    assert (disk / "arbor.db").read_text() == "my notes\n" * 50
+
+
+def test_the_user_s_own_link_works_without_git_or_with_unreadable_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    disk = tmp_path / "disk"
+    disk.mkdir()
+    (disk / "sync.json").write_bytes(b"\xff\xfe")
+    root = tmp_path / "library"
+    root.mkdir()
+    (root / ".arbor").symlink_to(disk)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    open_db(root).close()
+    assert _fts_search(root, None, "leaf", 5) == []
+    (root / ".git").mkdir()  # a repo, but git can't say what it tracks
+    with pytest.raises(GitSyncError, match="is a link"):
+        open_db(root)
+
+
+def test_reindex_says_when_the_library_folder_is_a_link(tmp_path: Path, capsys):
+    root = tmp_path / "library"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / ".arbor").symlink_to(outside)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "add", ".arbor"], check=True)
+    assert cli.main(["reindex", "--root", str(root)]) == 1
+    assert "is a link" in capsys.readouterr().err
+    assert _fts_search(root, None, "leaf", 5) == []
+    assert list(outside.iterdir()) == []
+
+
+def test_opening_a_new_index_waits_for_another_process_that_creates_it(tmp_path: Path):
+    (tmp_path / ".arbor").mkdir()
+    other = sqlite3.connect(tmp_path / ".arbor/arbor.db", check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("CREATE TABLE jobs (id)")
+    timer = threading.Timer(0.2, other.commit)
+    timer.start()
+    open_db(tmp_path).close()
+    timer.join()
+    other.close()
