@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import errno
 import fnmatch
 import io
 import json
+import os
 import re
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -119,6 +123,43 @@ def _git_paths(root: Path, args: list[str], runner=subprocess.run) -> list[str]:
     return [p for p in (proc.stdout or "").split("\0") if p]
 
 
+@contextmanager
+def _open_parent(root: Path, rel: str, *, create: bool = False) -> Iterator[tuple[int, str]]:
+    """The folder that holds `rel`, opened one step at a time without following a link.
+
+    Yields its descriptor and the last name of `rel`. `root` itself may be reached through a link.
+    """
+    *folders, name = PurePosixPath(rel).parts
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for folder in folders:
+            if create:
+                try:
+                    os.mkdir(folder, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            inner = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        yield fd, name
+    finally:
+        os.close(fd)
+
+
+def _write_in_library(root: Path, rel: str, text: str, *, append: bool = False) -> None:
+    """Write `rel` inside the library, refusing a link at the file or at any folder above it."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_APPEND if append else os.O_TRUNC)
+    try:
+        with _open_parent(root, rel, create=True) as (folder, name):
+            with open(os.open(name, flags, 0o666, dir_fd=folder), "wb") as fh:
+                fh.write(text.encode("utf-8"))
+    except OSError as error:
+        reason = error.strerror
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            reason = "the file or a folder above it is a link or not a folder"
+        raise GitSyncError(f"Arbor can't write {rel} in this library: {reason}.") from error
+
+
 def _remote_has_embedded_password(url: str) -> bool:
     if url.startswith("git@"):
         return False
@@ -210,9 +251,7 @@ def sync_pull_strategy(root: Path, runner=subprocess.run) -> str:
 
 
 def set_shared(root: Path, shared: bool) -> None:
-    path = root / SYNC_CONFIG
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"shared": shared}, indent=2) + "\n")
+    _write_in_library(root, SYNC_CONFIG, json.dumps({"shared": shared}, indent=2) + "\n")
 
 
 def _is_derived_tracked(rel: str) -> bool:
@@ -251,10 +290,8 @@ def _append_gitignore_entries(root: Path) -> bool:
     missing = [e for e in DERIVED_GITIGNORE_ENTRIES if e not in existing]
     if not missing:
         return False
-    with open(gi, "a") as fh:
-        if existing and existing[-1].strip() != "":
-            fh.write("\n")
-        fh.write("\n".join(missing) + "\n")
+    gap = "\n" if existing and existing[-1].strip() != "" else ""
+    _write_in_library(root, ".gitignore", gap + "\n".join(missing) + "\n", append=True)
     return True
 
 
@@ -459,9 +496,7 @@ def _capture_conflict_session(
 
 
 def _write_conflict_session(root: Path, session: dict) -> None:
-    path = root / CONFLICT_SESSION
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(session, indent=2) + "\n")
+    _write_in_library(root, CONFLICT_SESSION, json.dumps(session, indent=2) + "\n")
 
 
 def _load_conflict_session(root: Path) -> dict | None:
@@ -471,10 +506,16 @@ def _load_conflict_session(root: Path) -> dict | None:
     return json.loads(path.read_text())
 
 
+def _unlink_in_library(root: Path, rel: str) -> None:
+    try:
+        with _open_parent(root, rel) as (folder, name):
+            os.unlink(name, dir_fd=folder)
+    except OSError:
+        pass
+
+
 def _clear_conflict_session(root: Path) -> None:
-    path = root / CONFLICT_SESSION
-    if path.is_file():
-        path.unlink()
+    _unlink_in_library(root, CONFLICT_SESSION)
 
 
 def _rebuild_after_sync(root: Path) -> None:
@@ -553,9 +594,8 @@ def write_last_synced_at(root: Path, runner=subprocess.run) -> str:
         .replace("+00:00", "Z")
     )
     ensure_local_state_excluded(root, runner=runner)
-    path = _user_local_sync_path(root, runner)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"last_synced_at": ts}, indent=2) + "\n", encoding="utf-8")
+    rel = _user_local_sync_path(root, runner).relative_to(root).as_posix()
+    _write_in_library(root, rel, json.dumps({"last_synced_at": ts}, indent=2) + "\n")
     return ts
 
 
@@ -565,7 +605,7 @@ def _record_sync_success(root: Path, report: SyncReport, runner=subprocess.run) 
     clear_sync_owed(root)
     try:
         write_last_synced_at(root, runner=runner)
-    except OSError:
+    except (OSError, GitSyncError):
         pass
 
 
@@ -743,27 +783,21 @@ def _apply_file_choice(
         raise SyncConflictError(f"No resolution for {path}")
     if entry.get("binary"):
         raise SyncConflictError(f"Arbor does not resolve binary conflicts: {path}")
-    target = root / path
     if choice == "edit":
         text = entry.get("edit_content")
         if text is None:
             raise SyncConflictError(f"No edit content for {path}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
     elif choice == "mine":
         text = entry.get("mine")
         if text is None:
             raise SyncConflictError(f"Missing mine side for {path}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
     elif choice == "theirs":
         text = entry.get("theirs")
         if text is None:
             raise SyncConflictError(f"Missing theirs side for {path}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
     else:
         raise SyncConflictError(f"Invalid choice for {path}")
+    _write_in_library(root, path, text)
     add = _git(root, ["add", "--", path], runner=runner)
     if add.returncode != 0:
         raise GitSyncError(redact_git_text((add.stderr or "").strip()))

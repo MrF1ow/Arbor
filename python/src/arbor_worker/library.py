@@ -461,6 +461,7 @@ def join_library(url: str, dest: Path, runner=subprocess.run) -> dict:
         doc = load_library(dest)
         if doc is None:
             raise LibraryError("Missing or invalid library.json")
+        set_shared(dest, True)
     except LibraryError:
         _cleanup_join_dest(dest, created_dest)
         raise
@@ -472,7 +473,6 @@ def join_library(url: str, dest: Path, runner=subprocess.run) -> dict:
             raise LibraryError(str(error)) from error
         raise
 
-    set_shared(dest, True)
     pub = _public_doc(doc)
     return {
         "path": str(dest),

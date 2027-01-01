@@ -1688,7 +1688,11 @@ def cmd_sync(args) -> int:
         print(json.dumps({"remote": remote_url(root)}))
         return 0
     if args.shared is not None:
-        set_shared(root, args.shared)
+        try:
+            set_shared(root, args.shared)
+        except GitSyncError as error:
+            print(str(error), file=sys.stderr)
+            return 1
         print(json.dumps({"shared": args.shared}))
         return 0
     if args.show:
@@ -1791,11 +1795,12 @@ def cmd_sync_continue(args) -> int:
 
 def cmd_library_create(args) -> int:
     from arbor_worker.library import LibraryError, create_shared_library
+    from arbor_worker.sync import GitSyncError
 
     root = Path(args.root)
     try:
         doc = create_shared_library(root, name=args.name)
-    except LibraryError as error:
+    except (LibraryError, GitSyncError) as error:
         print(str(error), file=sys.stderr)
         return 1
     print(json.dumps(doc))

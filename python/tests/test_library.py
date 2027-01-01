@@ -262,6 +262,35 @@ def test_join_missing_library_json_cleanup(tmp_path: Path, monkeypatch: pytest.M
     assert not dest.exists()
 
 
+@pytest.mark.parametrize("dest_exists", [False, True])
+@pytest.mark.parametrize("kind", ["folder", "link"])
+def test_join_that_cannot_save_its_settings_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, dest_exists: bool
+):
+    _isolated_git_env(monkeypatch, tmp_path)
+    bare = _bare_with_library(tmp_path)
+    seed = tmp_path / "seed"
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep\n")
+    if kind == "folder":
+        (seed / ".arbor/sync.json").mkdir()
+        (seed / ".arbor/sync.json/x").write_text("x\n")
+    else:
+        (seed / ".arbor/sync.json").symlink_to(outside)
+    _run_git(seed, "add", "-A")
+    _run_git(seed, "commit", "-m", "settings")
+    _run_git(seed, "push")
+    dest = tmp_path / "fail-join"
+    if dest_exists:
+        dest.mkdir()
+    with pytest.raises(LibraryError, match=r"\.arbor/sync\.json"):
+        join_library(str(bare), dest)
+    assert dest.exists() == dest_exists
+    if dest_exists:
+        assert list(dest.iterdir()) == []
+    assert outside.read_text() == "keep\n"
+
+
 def test_join_refuses_embedded_password(tmp_path: Path):
     dest = tmp_path / "never"
     with pytest.raises(LibraryError, match="embedded password"):

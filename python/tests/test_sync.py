@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1089,6 +1090,94 @@ def _diverge(a: Path, b: Path, rel: str, base: str = "base\n") -> None:
     sync_root(a)
     (b / rel).write_text("mine\n")
     _commit_all(b, f"mine {rel}")
+
+
+@pytest.mark.parametrize("linked", ["file", "dangling", "folder"])
+def test_library_state_is_not_written_through_a_link(tmp_path: Path, linked: str):
+    _, _, b = _bare_and_clones(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sync.json").write_text("keep\n")
+    (outside / "sync-conflict.json").write_text("keep\n")
+    before = sorted(p.name for p in outside.iterdir())
+    local = b / ".arbor/users/sync@test.local/local"
+    if linked == "folder":
+        (b / ".arbor").symlink_to(outside)
+    else:
+        local.mkdir(parents=True)
+        end = "" if linked == "file" else "-new"
+        (b / ".arbor/sync.json").symlink_to(outside / f"sync.json{end}")
+        (b / SESSION).symlink_to(outside / f"sync-conflict.json{end}")
+        (local / "sync.json").symlink_to(outside / f"sync.json{end}")
+    with pytest.raises(GitSyncError, match=r"\.arbor/sync\.json"):
+        set_shared(b, True)
+    with pytest.raises(GitSyncError, match=r"sync\.json"):
+        sync_mod.write_last_synced_at(b)
+    with pytest.raises(GitSyncError, match=r"sync-conflict\.json"):
+        sync_mod._write_conflict_session(b, {})
+    code, _, err = _worker_cli(["sync", "--root", str(b), "--shared"])
+    assert code == 1 and ".arbor/sync.json" in err
+    sync_mod.abort_sync(b)
+    assert sorted(p.name for p in outside.iterdir()) == before
+    assert (outside / "sync.json").read_text() == "keep\n"
+    assert (outside / "sync-conflict.json").read_text() == "keep\n"
+
+
+def test_gitignore_is_not_written_through_a_link(tmp_path: Path):
+    _, _, b = _bare_and_clones(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep\n")
+    (b / ".gitignore").symlink_to(outside)
+    with pytest.raises(GitSyncError, match=r"\.gitignore"):
+        migrate_derived_files(b)
+    assert outside.read_text() == "keep\n"
+
+
+def test_a_sync_after_a_pulled_link_succeeds_without_writing_through_it(tmp_path: Path):
+    _, a, b = _bare_and_clones(tmp_path)
+    sync_root(b)
+    sync_root(a)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (a / ".arbor/users").mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(b / ".arbor/users/sync@test.local")
+    (a / ".arbor/users/sync@test.local").symlink_to(outside)
+    _run_git(a, "add", "-f", ".arbor/users/sync@test.local")
+    _run_git(a, "commit", "-m", "a link")
+    _run_git(a, "push", "origin", "HEAD")
+    assert sync_root(b).ok
+    assert (b / ".arbor/users/sync@test.local").is_symlink()
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("linked", ["file", "folder"])
+def test_a_choice_is_not_written_through_a_link(tmp_path: Path, linked: str):
+    _, _, b = _bare_and_clones(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leaf.md").write_text("keep\n")
+    if linked == "folder":
+        (b / "course").symlink_to(outside)
+    else:
+        (b / "course").mkdir()
+        (b / "course/leaf.md").symlink_to(outside / "leaf.md")
+    with pytest.raises(GitSyncError, match="course/leaf.md"):
+        sync_mod._apply_file_choice(
+            b, {"path": "course/leaf.md", "choice": "mine", "mine": "new\n"}
+        )
+    assert (outside / "leaf.md").read_text() == "keep\n"
+
+
+def test_a_library_reached_through_a_link_syncs_and_resolves(tmp_path: Path):
+    _, a, b = _bare_and_clones(tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(b)
+    _diverge(a, link, "course/leaf.md")
+    assert sync_root(link).action == "conflict"
+    resolve_conflict(link, "course/leaf.md", "mine")
+    assert continue_sync(link).action == "integrated"
+    assert (b / "course/leaf.md").read_text() == "mine\n"
+    assert read_last_synced_at(link) is not None
 
 
 def test_a_conflict_in_a_file_with_a_non_ascii_name_can_be_continued(tmp_path: Path):
