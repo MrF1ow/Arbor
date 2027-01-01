@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -1494,3 +1495,114 @@ def test_continue_asks_again_for_a_file_that_changed_since_the_choice(tmp_path: 
     entry = _session(b)["files"][0]
     assert "choice" not in entry
     assert entry["theirs"] == "theirs, newer\n"
+
+
+INDEX = ".arbor/arbor.db"
+
+
+def _push_index_link(a: Path, target: Path) -> None:
+    (a / "course/digests").mkdir(parents=True, exist_ok=True)
+    (a / "course/digests/leaf.md").write_text("# Leaf\n\nquuxword\n")
+    (a / INDEX).unlink(missing_ok=True)
+    (a / INDEX).symlink_to(target)
+    _run_git(a, "add", "-f", INDEX, "course")
+    _run_git(a, "commit", "-m", "index")
+    _run_git(a, "push", "origin", "HEAD")
+
+
+@pytest.mark.parametrize("kind", ["missing", "database", "text"])
+def test_a_pulled_index_link_is_replaced_by_this_library_s_own_index(tmp_path: Path, kind: str):
+    bare, a, b = _bare_and_clones(tmp_path)
+    sync_root(a)
+    sync_root(b)
+    outside = tmp_path / "outside.db"
+    if kind == "database":
+        conn = sqlite3.connect(outside)
+        conn.execute("CREATE TABLE t(x)")
+        conn.commit()
+        conn.close()
+    elif kind == "text":
+        outside.write_text("notes\n" * 50)
+    before = outside.read_bytes() if outside.exists() else None
+    _push_index_link(a, outside)
+    assert sync_root(b).action == "integrated"
+    assert (outside.read_bytes() if outside.exists() else None) == before
+    assert not (b / INDEX).is_symlink()
+    assert _indexed_bodies(b, "quuxword") == ["# Leaf\n\nquuxword"]
+    assert _run_git(b, "status", "--porcelain").stdout == ""
+    assert INDEX not in _run_git(bare, "ls-tree", "-r", "--name-only", "HEAD").stdout
+    assert sync_root(b).action == "up_to_date"
+
+
+def test_a_viewer_keeps_syncing_after_an_index_link_came_and_went(tmp_path: Path):
+    bare, a, b = _bare_and_clones(tmp_path)
+    (a / ".arbor").mkdir()
+    members = [
+        {"email": "a@test.local", "role": "owner"},
+        {"email": "sync@test.local", "role": "viewer"},
+    ]
+    (a / ".arbor/library.json").write_text(
+        json.dumps({"name": "L", "created_by": "a@test.local", "members": members})
+    )
+    _commit_all(a, "library")
+    sync_root(a)
+    sync_root(b)
+    outside = tmp_path / "outside.db"
+    _push_index_link(a, outside)
+    assert sync_root(b).action == "integrated"
+    assert not (b / INDEX).is_symlink()
+    (a / "note.md").write_text("note\n")
+    _run_git(a, "rm", "-q", "--cached", INDEX)
+    _run_git(a, "add", "note.md")
+    _run_git(a, "commit", "-m", "no index")
+    _run_git(a, "push", "origin", "HEAD")
+    assert sync_root(b).action == "integrated"
+    assert (b / "note.md").is_file()
+    assert _indexed_bodies(b, "quuxword") == ["# Leaf\n\nquuxword"]
+    assert _run_git(b, "rev-parse", "HEAD").stdout.strip() == _bare_head(bare)
+    assert not outside.exists()
+
+
+def test_a_sync_integrates_when_the_index_cannot_be_rebuilt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    _, a, b = _bare_and_clones(tmp_path)
+    sync_root(a)
+    sync_root(b)
+    (b / INDEX).unlink(missing_ok=True)
+    (b / INDEX).write_text("not a database\n" * 50)
+    (a / "note.md").write_text("note\n")
+    _commit_all(a, "note")
+    sync_root(a)
+    assert sync_root(b).action == "integrated"
+    assert "Search index not updated: file is not a database" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("real_folder_again", [False, True])
+def test_a_pulled_link_in_place_of_the_arbor_folder_is_replaced(
+    tmp_path: Path, real_folder_again: bool
+):
+    bare, a, b = _bare_and_clones(tmp_path)
+    sync_root(a)
+    sync_root(b)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.rmtree(a / ".arbor")
+    (a / ".arbor").symlink_to(outside)
+    (a / "note.md").write_text("note\n")
+    _run_git(a, "add", "-f", ".arbor", "note.md")
+    _run_git(a, "commit", "-m", "folder")
+    _run_git(a, "push", "origin", "HEAD")
+    shutil.rmtree(b / ".arbor")
+    if real_folder_again:  # pulled before, then put right by hand
+        _run_git(b, "pull", "-q", "--rebase", "origin", "main")
+        (b / ".arbor").unlink()
+        (b / ".arbor").mkdir()
+        (b / ".arbor/mine.json").write_text("{}")
+    sync_root(b)
+    assert list(outside.iterdir()) == []
+    assert not (b / ".arbor").is_symlink()
+    assert open_db(b).execute("SELECT count(*) FROM search_index").fetchone() is not None
+    assert ".arbor" not in _run_git(bare, "ls-tree", "--name-only", "HEAD").stdout.split()
+    assert (b / ".arbor/mine.json").is_file() == real_folder_again
+    assert sync_root(b).action == "up_to_date"

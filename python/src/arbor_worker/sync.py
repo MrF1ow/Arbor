@@ -6,8 +6,10 @@ import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
-from collections.abc import Iterator
+import sys
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -391,8 +393,6 @@ def _cleanup_incomplete_integration(root: Path, runner=subprocess.run) -> None:
         except Exception:
             pass
     if _rebase_in_progress(root, runner) or _merge_in_progress(root):
-        import sys
-
         if sys.exc_info()[0] is None:
             raise GitSyncError("Sync left an incomplete rebase or merge; aborted.")
 
@@ -530,20 +530,38 @@ def _unusable_session(reason: str) -> SyncConflictError:
     )
 
 
-def _tracked_sessions(root: Path, runner=subprocess.run) -> list[str]:
-    """Tracked paths that are the session file, also where the disk ignores letter case."""
+def _tracked_as(
+    root: Path, names: Collection[str], runner=subprocess.run, *, links_only: bool = False
+) -> list[str]:
+    """Tracked paths that are one of `names`, also where the disk ignores letter case."""
 
-    def is_session(path: str) -> bool:
-        if path == CONFLICT_SESSION:
+    def is_named(path: str) -> bool:
+        if path in names:
             return True
-        if path.casefold() != CONFLICT_SESSION:
+        if path.casefold() not in names:
             return False
         try:
-            return os.path.samestat((root / path).lstat(), (root / CONFLICT_SESSION).lstat())
+            return os.path.samestat((root / path).lstat(), (root / path.casefold()).lstat())
         except OSError:
             return False
 
-    return [p for p in _git_paths(root, ["ls-files", "-z"], runner) if is_session(p)]
+    found = []
+    for entry in _git_paths(root, ["ls-files", "-s", "-z"], runner):
+        info, path = entry.split("\t", 1)
+        if is_named(path) and (not links_only or info.startswith("120000 ")):
+            found.append(path)
+    return found
+
+
+def _tracked_sessions(root: Path, runner=subprocess.run) -> list[str]:
+    return _tracked_as(root, {CONFLICT_SESSION}, runner)
+
+
+def _tracked_index_links(root: Path, runner=subprocess.run) -> list[str]:
+    """Tracked links at the index files, or at the folder they are in."""
+    from arbor_worker.indexer import INDEX_FILES
+
+    return _tracked_as(root, (".arbor", *INDEX_FILES), runner, links_only=True)
 
 
 def _is_session_entry(entry: object) -> bool:
@@ -611,42 +629,72 @@ def _clear_conflict_session(root: Path) -> None:
     _unlink_in_library(root, CONFLICT_SESSION)
 
 
-def _drop_tracked_session(root: Path, runner=subprocess.run) -> None:
-    """Take a conflict session out of the library's history: it belongs to one machine.
+def _drop_tracked_state(root: Path, runner=subprocess.run) -> None:
+    """Take a conflict session, or a link in place of the search index, out of the library's
+    history: each machine has its own.
 
-    The desktop shows a library that holds the file as in conflict, so it is removed from disk
-    too. A viewer can't push a commit, so there git is only told to overlook the missing file.
+    The desktop shows a library that holds a session as in conflict, so it is removed from disk
+    too. A viewer can't push a commit, so there git is only told to overlook the file.
     """
+    from arbor_worker.indexer import remove_index_files
+
     paths = _tracked_sessions(root, runner)
+    links = _tracked_index_links(root, runner)
+    folder_link = [link for link in links if "/" not in link]
+    unwanted = [*paths, *folder_link]
+    paths += links
     if paths:
         committed = _git_paths(
             root, ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *paths], runner
         )
         for path in set(paths) - set(committed):  # only staged: nothing to commit
             _git(root, ["update-index", "--force-remove", "--", path], runner=runner, check=True)
-            _unlink_in_library(root, path)
         paths = committed
+        for path in unwanted:
+            _unlink_in_library(root, path)
+        remove_index_files(root)
     if not paths:
         return
     viewer = _sync_user_is_viewer(root, runner)
     flag = "--skip-worktree" if viewer else "--no-skip-worktree"
     _git(root, ["update-index", flag, "--", *paths], runner=runner, check=True)
-    for path in paths:
-        _unlink_in_library(root, path)
     if not viewer:
+        only = ["--", *paths]
+        if folder_link:  # git can't commit by name a file that is a folder on disk
+            _git(root, ["update-index", "--force-remove", *only], runner=runner, check=True)
+            only = []
         _git(
             root,
-            ["commit", "-m", "chore: ignore derived Arbor files", "--", *paths],
+            ["commit", "-m", "chore: ignore derived Arbor files", *only],
             runner=runner,
             identity=True,
             check=True,
         )
 
 
+def _make_way_for_index_links(root: Path, upstream: str, runner=subprocess.run) -> None:
+    """Remove this machine's index where git is about to change a tracked link in its place.
+
+    Only a viewer's library still tracks one here. Git won't replace a changed file, but a
+    missing one is no obstacle, and the index is rebuilt after the sync.
+    """
+    from arbor_worker.indexer import remove_index_files
+
+    links = _tracked_index_links(root, runner)
+    if links and not set(links).isdisjoint(
+        _git_paths(root, ["diff", "--name-only", "-z", "HEAD", upstream], runner)
+    ):
+        remove_index_files(root, links_only=False)
+
+
 def _rebuild_after_sync(root: Path) -> None:
+    """The search index is derived data: a failure after a good sync is a warning."""
     from arbor_worker.indexer import reindex_root
 
-    reindex_root(root)
+    try:
+        reindex_root(root)
+    except (GitSyncError, OSError, sqlite3.Error) as error:
+        print(f"Search index not updated: {error}", file=sys.stderr)
 
 
 def _sync_user_is_viewer(root: Path, runner=subprocess.run) -> bool:
@@ -746,7 +794,7 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
         raise GitSyncError("No arbor remote is configured for this Knowledge root.")
 
     migrate_derived_files(root, runner=runner)
-    _drop_tracked_session(root, runner)
+    _drop_tracked_state(root, runner)
     pre_fetch_head_proc = _git(root, ["rev-parse", "HEAD"], runner=runner)
     pre_fetch_head = (pre_fetch_head_proc.stdout or "").strip()
 
@@ -797,6 +845,7 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
         prior = _load_conflict_session(root, runner)
     except SyncConflictError:
         prior = None
+    _make_way_for_index_links(root, upstream_ref, runner)
     try:
         if strategy == "merge":
             merge = _git(
@@ -859,7 +908,7 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
     finally:
         _cleanup_incomplete_integration(root, runner)
 
-    _drop_tracked_session(root, runner)
+    _drop_tracked_state(root, runner)
     if not viewer:
         push = _git(root, ["push", sync_remote, "HEAD"], runner=runner)
         if push.returncode != 0:
@@ -979,7 +1028,7 @@ def abort_sync(root: Path, runner=subprocess.run) -> bool:
         had_session = (root / CONFLICT_SESSION).is_file()
         _abort_any_in_progress(root, runner)
         try:
-            _drop_tracked_session(root, runner)
+            _drop_tracked_state(root, runner)
         except GitSyncError:
             pass
         _clear_conflict_session(root)
@@ -1011,6 +1060,7 @@ def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
     branch = session["branch"]
     pre_continue_head_proc = _git(root, ["rev-parse", "HEAD"], runner=runner)
     pre_continue_head = (pre_continue_head_proc.stdout or "").strip()
+    _make_way_for_index_links(root, upstream_ref, runner)
 
     try:
         if strategy == "merge":
@@ -1057,7 +1107,7 @@ def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
     finally:
         _cleanup_incomplete_integration(root, runner)
 
-    _drop_tracked_session(root, runner)
+    _drop_tracked_state(root, runner)
     sync_remote = sync_remote_name(root, runner)
     assert sync_remote is not None
     if not _sync_user_is_viewer(root, runner):

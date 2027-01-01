@@ -262,6 +262,30 @@ def test_join_missing_library_json_cleanup(tmp_path: Path, monkeypatch: pytest.M
     assert not dest.exists()
 
 
+def test_library_json_is_not_written_through_a_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _isolated_git_env(monkeypatch, tmp_path)
+    root = _init_work_repo(tmp_path, email="ada@example.com")
+    set_remote(root, str(tmp_path / "remote.git"))
+    create_shared_library(root, name="Botany")
+    outside = tmp_path / "outside.json"
+    text = json.dumps(
+        {"name": "Botany", "created_by": "ada@example.com", "members": ["ada@example.com"]}
+    )
+    outside.write_text(text)
+    (root / LIBRARY_REL).unlink()
+    (root / LIBRARY_REL).symlink_to(outside)
+    owner = [{"email": "ada@example.com", "role": "owner"}]
+    with pytest.raises(LibraryError, match=r"can't write \.arbor/library\.json"):
+        set_library_members(root, owner)
+    with pytest.raises(LibraryError, match=r"can't write \.arbor/library\.json"):
+        set_library_provider(root, {"id": "ollama", "model": "m"})
+    with pytest.raises(LibraryError, match=r"can't write \.arbor/library\.json"):
+        migrate_library_file(root)
+    assert outside.read_text() == text
+
+
 def test_create_that_cannot_save_its_settings_leaves_no_library(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

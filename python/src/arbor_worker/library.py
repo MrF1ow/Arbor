@@ -13,8 +13,10 @@ from arbor_worker.gitstate import (
 )
 from arbor_worker.sync import (
     _CREDENTIAL_URL_MSG,
-    _drop_tracked_session,
+    GitSyncError,
+    _drop_tracked_state,
     _remote_has_embedded_password,
+    _write_in_library,
     redact_git_text,
     set_remote,
     set_shared,
@@ -218,9 +220,10 @@ def _serialize_library_doc(doc: dict) -> str:
 
 
 def _write_library_doc(root: Path, doc: dict) -> None:
-    path = _library_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_serialize_library_doc(doc), encoding="utf-8")
+    try:
+        _write_in_library(root, LIBRARY_REL, _serialize_library_doc(doc))
+    except GitSyncError as error:
+        raise LibraryError(str(error)) from error
 
 
 def load_library(root: Path) -> dict | None:
@@ -463,13 +466,11 @@ def join_library(url: str, dest: Path, runner=subprocess.run) -> dict:
         if doc is None:
             raise LibraryError("Missing or invalid library.json")
         set_shared(dest, True)
-        _drop_tracked_session(dest, runner)
+        _drop_tracked_state(dest, runner)
     except LibraryError:
         _cleanup_join_dest(dest, created_dest)
         raise
     except Exception as error:
-        from arbor_worker.sync import GitSyncError
-
         _cleanup_join_dest(dest, created_dest)
         if isinstance(error, GitSyncError):
             raise LibraryError(str(error)) from error
