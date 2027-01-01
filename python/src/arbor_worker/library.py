@@ -13,7 +13,12 @@ from arbor_worker.gitstate import (
 )
 from arbor_worker.sync import (
     _CREDENTIAL_URL_MSG,
+    GitSyncError,
+    _drop_tracked_session,
+    _read_shared,
     _remote_has_embedded_password,
+    _write_in_library,
+    keep_links_as_files,
     redact_git_text,
     set_remote,
     set_shared,
@@ -217,9 +222,10 @@ def _serialize_library_doc(doc: dict) -> str:
 
 
 def _write_library_doc(root: Path, doc: dict) -> None:
-    path = _library_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(_serialize_library_doc(doc), encoding="utf-8")
+    try:
+        _write_in_library(root, LIBRARY_REL, _serialize_library_doc(doc))
+    except GitSyncError as error:
+        raise LibraryError(str(error)) from error
 
 
 def load_library(root: Path) -> dict | None:
@@ -366,6 +372,7 @@ def create_shared_library(
     if existing.is_file():
         doc = load_library(root)
         set_shared(root, True)
+        keep_links_as_files(root, runner)
         return _public_doc(doc)
 
     if name is None:
@@ -383,9 +390,15 @@ def create_shared_library(
         "created_by": email,
         "members": [{"email": email, "role": "owner"}],
     }
-    _write_library_doc(root, doc)
+    was_shared = _read_shared(root)
     set_shared(root, True)
+    try:
+        _write_library_doc(root, doc)
+    except LibraryError:
+        set_shared(root, was_shared)
+        raise
     commit_batch(root, [Path(LIBRARY_REL)], f"library: share {name}", runner=runner)
+    keep_links_as_files(root, runner)
     return _public_doc(doc)
 
 
@@ -448,7 +461,7 @@ def join_library(url: str, dest: Path, runner=subprocess.run) -> dict:
         dest.parent.mkdir(parents=True, exist_ok=True)
 
     clone = runner(
-        ["git", "clone", "--", url, str(dest)],
+        ["git", "clone", "-c", "core.symlinks=false", "--", url, str(dest)],
         capture_output=True,
         text=True,
     )
@@ -461,18 +474,17 @@ def join_library(url: str, dest: Path, runner=subprocess.run) -> dict:
         doc = load_library(dest)
         if doc is None:
             raise LibraryError("Missing or invalid library.json")
+        set_shared(dest, True)
+        _drop_tracked_session(dest, runner)
     except LibraryError:
         _cleanup_join_dest(dest, created_dest)
         raise
     except Exception as error:
-        from arbor_worker.sync import GitSyncError
-
         _cleanup_join_dest(dest, created_dest)
         if isinstance(error, GitSyncError):
             raise LibraryError(str(error)) from error
         raise
 
-    set_shared(dest, True)
     pub = _public_doc(doc)
     return {
         "path": str(dest),
