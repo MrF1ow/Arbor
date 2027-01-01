@@ -167,6 +167,7 @@ fn the_check_clears_a_program_that_declares_both_and_nothing_else() {
 // --- the real platform, in a test program --------------------------------------------------------
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "dictation is only on macOS")]
 fn a_start_in_a_test_program_gives_v063s_denied_message_and_lets_the_next_start_through() {
     // The tripwire: this program must not be a bundle that declares what dictation asks for, or
     // the real platform would be asked. A test program has no `Info.plist` of its own.
@@ -1033,6 +1034,7 @@ fn each_pane_is_opened_by_the_open_program_with_its_link() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "dictation is only on macOS")]
 fn an_unknown_pane_is_refused_before_any_child_is_started() {
     let run = Setup::new().start();
     let refused = run.core.open_privacy_settings("camera").unwrap_err();

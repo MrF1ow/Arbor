@@ -193,7 +193,7 @@ fn leader_has_ended(pid: libc::pid_t) -> bool {
             // Anything else (a signal) is asked again on the next look.
             return io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
         }
-        info.si_pid != 0
+        info.si_pid() != 0
     }
 }
 

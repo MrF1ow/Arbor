@@ -36,6 +36,7 @@ fn wait_for_events(run: &Running, what: &str, count: usize) {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "dictation is only on macOS")]
 fn the_dictation_group_on_a_program_that_is_not_a_bundle_gets_the_denied_message_and_a_pane_is_checked_up_to_its_link(
 ) {
     // Core the ordinary way: its own platform, which looks at the bundle before it asks anything.

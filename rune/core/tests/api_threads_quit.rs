@@ -772,7 +772,13 @@ fn with_the_pool_full_the_calls_that_are_always_on_their_own_answer_and_a_fifth_
         )
     })
     .unwrap_err();
-    assert_eq!(pane.kind, ErrorKind::Invalid);
+    // Off macOS the answer comes before the pane is looked at.
+    let refused = if cfg!(target_os = "macos") {
+        ErrorKind::Invalid
+    } else {
+        ErrorKind::Io
+    };
+    assert_eq!(pane.kind, refused);
     // Still none of the queued two has begun.
     assert!(
         began_rx.recv_timeout(NOTHING).is_err(),

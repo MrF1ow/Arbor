@@ -19,6 +19,8 @@ pub mod db;
 pub mod dictation;
 pub mod error;
 pub mod events;
+// Only macOS needs the step; elsewhere the tests alone use it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod fork_ready;
 pub mod git;
 pub mod grade_queue;
