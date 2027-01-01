@@ -532,8 +532,18 @@ def _unusable_session(reason: str) -> SyncConflictError:
 
 def _tracked_sessions(root: Path, runner=subprocess.run) -> list[str]:
     """Tracked paths that are the session file, also where the disk ignores letter case."""
-    tracked = _git_paths(root, ["ls-files", "-z"], runner)
-    return [p for p in tracked if p.casefold() == CONFLICT_SESSION]
+
+    def is_session(path: str) -> bool:
+        if path == CONFLICT_SESSION:
+            return True
+        if path.casefold() != CONFLICT_SESSION:
+            return False
+        try:
+            return os.path.samestat((root / path).lstat(), (root / CONFLICT_SESSION).lstat())
+        except OSError:
+            return False
+
+    return [p for p in _git_paths(root, ["ls-files", "-z"], runner) if is_session(p)]
 
 
 def _is_session_entry(entry: object) -> bool:
@@ -965,6 +975,11 @@ def abort_sync(root: Path, runner=subprocess.run) -> bool:
             pass
         _clear_conflict_session(root)
         clear_sync_owed(root)
+        if (root / CONFLICT_SESSION).is_file():
+            raise GitSyncError(
+                f"Arbor can't remove {CONFLICT_SESSION}: a folder above it is a link, "
+                "or the file is protected."
+            )
     return had_session
 
 

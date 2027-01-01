@@ -1180,7 +1180,10 @@ def test_a_session_git_tracks_is_refused_and_abort_leaves_a_clean_library(
     _diverge(a, b, "leaf.md")
     sync_root(b)
     resolve_conflict(b, "leaf.md", "mine")
-    (b / name).write_text((b / SESSION).read_text())
+    if name != SESSION:
+        # One file under two names, as on a disk that ignores letter case.
+        (b / name).unlink(missing_ok=True)
+        (b / name).hardlink_to(b / SESSION)
     _run_git(b, "add", "-f", name)
     _run_git(b, "commit", "-m", "a session")
     with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):
@@ -1191,6 +1194,30 @@ def test_a_session_git_tracks_is_refused_and_abort_leaves_a_clean_library(
     assert not (b / SESSION).exists()
     assert not (b / name).exists()
     assert _run_git(b, "status", "--porcelain").stdout == ""
+
+
+def test_a_sync_keeps_a_file_whose_name_differs_from_the_session_in_case(tmp_path: Path):
+    bare, a, _ = _bare_and_clones(tmp_path)
+    other = a / ".arbor/Sync-Conflict.json"
+    other.parent.mkdir()
+    if (a / ".ARBOR").exists():
+        pytest.skip("this disk ignores letter case")
+    other.write_text("notes\n")
+    _commit_all(a, "notes")
+    assert sync_root(a).action == "pushed"
+    assert other.read_text() == "notes\n"
+    assert _run_git(bare, "show", "HEAD:.arbor/Sync-Conflict.json").stdout == "notes\n"
+
+
+def test_abort_says_when_the_session_is_behind_a_link(tmp_path: Path):
+    _, _, b = _bare_and_clones(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "sync-conflict.json").write_text("keep\n")
+    (b / ".arbor").symlink_to(outside)
+    code, _, err = _worker_cli(["sync-abort", "--root", str(b)])
+    assert code == 1 and "a folder above it is a link" in err
+    assert (outside / "sync-conflict.json").read_text() == "keep\n"
 
 
 def test_a_pulled_session_does_not_open_a_conflict(tmp_path: Path):
@@ -1306,7 +1333,8 @@ def test_library_state_is_not_written_through_a_link(tmp_path: Path, linked: str
         continue_sync(b)
     code, _, err = _worker_cli(["sync", "--root", str(b), "--shared"])
     assert code == 1 and ".arbor/sync.json" in err
-    sync_mod.abort_sync(b)
+    if linked != "folder":
+        sync_mod.abort_sync(b)
     assert sorted(p.name for p in outside.iterdir()) == before
     assert (outside / "sync.json").read_text() == "keep\n"
     assert (outside / "sync-conflict.json").read_text() == "keep\n"
