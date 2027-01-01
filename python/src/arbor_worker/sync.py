@@ -456,6 +456,36 @@ def _side_labels(strategy: str) -> tuple[str, str]:
     return ("mine", "theirs")
 
 
+def _same_sides(old: dict, new: dict) -> bool:
+    return (
+        not old.get("binary")
+        and not new.get("binary")
+        and old.get("mine") == new.get("mine")
+        and old.get("theirs") == new.get("theirs")
+    )
+
+
+def _read_sides(root: Path, path: str, strategy: str, runner=subprocess.run) -> dict:
+    stage_mine, stage_theirs = (2, 3) if strategy == "merge" else (3, 2)
+    mine_b = _stage_bytes(root, path, stage_mine, runner)
+    theirs_b = _stage_bytes(root, path, stage_theirs, runner)
+    binary = _is_binary_path(path, mine_b, theirs_b)
+    entry: dict = {"path": path, "binary": binary}
+    if not binary:
+        entry["mine"] = mine_b.decode("utf-8") if mine_b is not None else None
+        entry["theirs"] = theirs_b.decode("utf-8") if theirs_b is not None else None
+    return entry
+
+
+def _chosen_for_now(
+    root: Path, strategy: str, entry: dict | None, runner=subprocess.run
+) -> bool:
+    """Whether `entry` holds a choice made for the two sides git has in conflict now."""
+    if entry is None or not entry.get("choice"):
+        return False
+    return _same_sides(entry, _read_sides(root, entry["path"], strategy, runner))
+
+
 def _capture_conflict_session(
     root: Path,
     *,
@@ -466,7 +496,8 @@ def _capture_conflict_session(
     runner=subprocess.run,
     prior: dict | None = None,
 ) -> dict:
-    stage_mine, stage_theirs = (2, 3) if strategy == "merge" else (3, 2)
+    """The session for the files in conflict now. A choice in `prior` is kept when the file's
+    two sides are still the ones it was made for."""
     files: list[dict] = []
     prior_by_path = {}
     if prior:
@@ -474,15 +505,9 @@ def _capture_conflict_session(
             if isinstance(entry, dict) and entry.get("path"):
                 prior_by_path[entry["path"]] = entry
     for path in paths:
-        mine_b = _stage_bytes(root, path, stage_mine, runner)
-        theirs_b = _stage_bytes(root, path, stage_theirs, runner)
-        binary = _is_binary_path(path, mine_b, theirs_b)
-        entry: dict = {"path": path, "binary": binary}
-        if not binary:
-            entry["mine"] = mine_b.decode("utf-8") if mine_b is not None else None
-            entry["theirs"] = theirs_b.decode("utf-8") if theirs_b is not None else None
+        entry = _read_sides(root, path, strategy, runner)
         old = prior_by_path.get(path)
-        if old and old.get("choice"):
+        if old and old.get("choice") and _same_sides(old, entry):
             entry["choice"] = old["choice"]
             if old.get("choice") == "edit" and "edit_content" in old:
                 entry["edit_content"] = old["edit_content"]
@@ -748,6 +773,11 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
         return report
 
     strategy = sync_pull_strategy(root, runner)
+    # Read before git runs: a conflict below keeps the choices made in the open session.
+    try:
+        prior = _load_conflict_session(root, runner)
+    except SyncConflictError:
+        prior = None
     try:
         if strategy == "merge":
             merge = _git(
@@ -766,6 +796,7 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
                         branch=branch,
                         paths=paths,
                         runner=runner,
+                        prior=prior,
                     )
                     # Abort first: git puts the library's own files back, the session's included.
                     _abort_integration(root, strategy, runner)
@@ -794,6 +825,7 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
                         branch=branch,
                         paths=paths,
                         runner=runner,
+                        prior=prior,
                     )
                     # Abort first: git puts the library's own files back, the session's included.
                     _abort_integration(root, strategy, runner)
@@ -982,7 +1014,7 @@ def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
                 by_path = {f["path"]: f for f in files}
                 for path in paths:
                     entry = by_path.get(path)
-                    if entry is None or not entry.get("choice"):
+                    if not _chosen_for_now(root, strategy, entry, runner):
                         new_session = _capture_conflict_session(
                             root,
                             strategy=strategy,

@@ -1387,3 +1387,60 @@ def test_a_derived_file_with_a_non_ascii_name_is_untracked(git_repo: Path):
     migrate_derived_files(git_repo)
     assert ".arbor/chat" not in _run_git(git_repo, "ls-files").stdout
     assert chat.is_file()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_sync_during_an_open_conflict_keeps_choices_for_unchanged_files(
+    tmp_path: Path, shared: bool
+):
+    _, a, b = _bare_and_clones(tmp_path)
+    for name in ("one.md", "two.md", "three.md"):
+        (a / name).write_text("base\n")
+    _commit_all(a, "base")
+    sync_root(a)
+    sync_root(b)
+    for root, text in ((a, "theirs\n"), (b, "mine\n")):
+        set_shared(root, shared)
+        for name in ("one.md", "two.md", "three.md"):
+            (root / name).write_text(text)
+        _run_git(root, "commit", "-am", text.strip())
+    sync_root(a)
+    _enable_sync_after_commit(b)
+    assert sync_root(b).action == "conflict"
+    resolve_conflict(b, "one.md", "theirs")
+    resolve_conflict(b, "two.md", "mine")
+    resolve_conflict(b, "three.md", "edit", content="both\n")
+    (a / "two.md").write_text("theirs, newer\n")
+    _run_git(a, "commit", "-am", "newer")
+    sync_root(a)
+    (b / "grade.md").write_text("grade\n")
+    _run_git(b, "add", "grade.md")
+    _run_git(b, "commit", "-m", "grade")
+    emitter, _ = _emitter_buf()
+    assert sync_mod.sync_after_commit(b, emitter).status == "conflict"
+    files = {f["path"]: f for f in _session(b)["files"]}
+    assert files["one.md"]["choice"] == "theirs"
+    assert files["three.md"]["choice"] == "edit"
+    assert files["three.md"]["edit_content"] == "both\n"
+    assert "choice" not in files["two.md"]
+    assert files["two.md"]["theirs"] == "theirs, newer\n"
+    resolve_conflict(b, "two.md", "theirs")
+    assert continue_sync(b).action == "integrated"
+    assert (b / "one.md").read_text() == "theirs\n"
+    assert (b / "two.md").read_text() == "theirs, newer\n"
+    assert (b / "three.md").read_text() == "both\n"
+
+
+def test_continue_asks_again_for_a_file_that_changed_since_the_choice(tmp_path: Path):
+    _, a, b = _bare_and_clones(tmp_path)
+    _diverge(a, b, "leaf.md")
+    sync_root(b)
+    resolve_conflict(b, "leaf.md", "theirs")
+    (a / "leaf.md").write_text("theirs, newer\n")
+    _commit_all(a, "newer")
+    sync_root(a)
+    _run_git(b, "fetch", "origin")
+    assert continue_sync(b).action == "conflict"
+    entry = _session(b)["files"][0]
+    assert "choice" not in entry
+    assert entry["theirs"] == "theirs, newer\n"
