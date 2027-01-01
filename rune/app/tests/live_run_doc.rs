@@ -5,6 +5,7 @@
 //! a fake `claude`.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,6 +81,12 @@ fn run(shell: &str, with_claude: bool, after: &str) -> Output {
             .status()
             .unwrap();
         path = format!("{}:{path}", bin.display());
+    } else {
+        // A machine can have a `claude` in /usr/bin, so only the tools the section uses are there.
+        for tool in ["dirname", "env", "id"] {
+            symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
+        }
+        path = bin.display().to_string();
     }
     let script = format!(
         "LIVE_HOME={home}\nGIT_CONFIG_GLOBAL={home}/gitconfig\n{}\n{after}\n",
