@@ -10,7 +10,7 @@ from arbor_worker.schemas.study.concepts import ConceptGraph
 from arbor_worker.schemas.study.flashcards import FlashcardDeck
 from arbor_worker.schemas.study.quiz import QuizPack
 from arbor_worker.settings import WorkerSettings, default_settings
-from arbor_worker.sync import GitSyncError
+from arbor_worker.sync import GitSyncError, is_shared, tracks_link
 
 DB_NAME = "arbor.db"
 BUSY_TIMEOUT_MS = 5000
@@ -27,8 +27,19 @@ def db_path(root: Path) -> Path:
     return Path(root) / ".arbor" / DB_NAME
 
 
-def index_has_link(root: Path) -> bool:
+def _index_has_link(root: Path) -> bool:
     return any((Path(root) / rel).is_symlink() for rel in (".arbor", *INDEX_FILES))
+
+
+def index_link_refused(root: Path) -> bool:
+    """Whether a link on the way to the index may come from somebody else.
+
+    That is any link in a shared library, and elsewhere a link git tracks. The user's own link,
+    say to another disk, is followed.
+    """
+    return _index_has_link(root) and (
+        is_shared(root) or tracks_link(root, (".arbor", *INDEX_FILES))
+    )
 
 
 def _drop_other_file(path: Path) -> None:
@@ -57,10 +68,11 @@ def _use_wal(conn: sqlite3.Connection) -> None:
 
 def open_db(root: Path) -> sqlite3.Connection:
     path = db_path(root)
-    if index_has_link(root):
+    if index_link_refused(root):
         raise GitSyncError("Arbor can't open the search index: .arbor or arbor.db is a link.")
     path.parent.mkdir(parents=True, exist_ok=True)
-    _drop_other_file(path)
+    if not _index_has_link(root):  # never remove what the user's own link points to
+        _drop_other_file(path)
     # Several worker processes (and the desktop's jobs table) share this file:
     # WAL lets readers and one writer overlap, and a busy writer waits instead of
     # failing with "database is locked".

@@ -1526,7 +1526,7 @@ def _join(bare: Path, dest: Path) -> Path:
 
 
 def _push_link(owner: Path, rel: str, target: Path) -> None:
-    _run_git(owner, "pull", "--no-rebase", "--no-edit", "origin", "main")
+    _run_git(owner, "pull", "--no-rebase", "--no-edit", "origin", "HEAD")
     path = owner / rel
     if path.is_dir():
         shutil.rmtree(path)
@@ -1687,6 +1687,29 @@ def test_a_kept_link_that_did_not_change_is_committed_as_a_link(tmp_path: Path, 
     assert _tree_mode(member, "link.md") == "120000"
     assert _tree_mode(member, DIGEST) == ("100644" if paths[0] != "link.md" else "120000")
     assert _tree_mode(member, "note.md") == ("" if paths[0] == DIGEST else "100644")
+
+
+def test_a_pulled_index_link_stays_refused_when_not_shared(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    _, a, b = _bare_and_clones(tmp_path)
+    sync_root(a)
+    sync_root(b)
+    outside = tmp_path / "outside.db"
+    (b / INDEX).unlink(missing_ok=True)
+    _push_link(a, INDEX, outside)
+    assert sync_root(b).action == "integrated"
+    assert "is a link" in capsys.readouterr().err
+    for _ in range(2):
+        sync_root(b)
+        with pytest.raises(GitSyncError, match="is a link"):
+            reindex_root(b)
+    assert not outside.exists()
+    (b / INDEX).unlink()
+    reindex_root(b)
+    sync_root(b)
+    assert _run_git(b, "ls-files", "--", INDEX).stdout == ""
+    assert sync_root(b).ok
 
 
 def test_a_linked_gitignore_does_not_stop_a_sync(tmp_path: Path):

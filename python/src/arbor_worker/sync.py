@@ -253,16 +253,33 @@ def sync_pull_strategy(root: Path, runner=subprocess.run) -> str:
     return "rebase"
 
 
+def is_shared(root: Path) -> bool:
+    from arbor_worker.library import LIBRARY_REL
+
+    return _read_shared(root) or (root / LIBRARY_REL).is_file()
+
+
+def tracks_link(root: Path, rels: tuple[str, ...]) -> bool:
+    """Whether git tracks a link at one of these paths, in any letter case."""
+    spec = [f":(icase){rel}" for rel in rels]
+    try:
+        entries = _git_paths(root, ["ls-files", "-s", "-z", "--", *spec], subprocess.run)
+    except GitSyncError:
+        return (root / ".git").exists()  # git can't tell: don't follow the link
+    return any(
+        entry.startswith("120000 ") and entry.split("\t", 1)[1].casefold() in rels
+        for entry in entries
+    )
+
+
 def keep_links_as_files(root: Path, runner=subprocess.run) -> None:
     """In a shared library git keeps a link as a plain file that holds the link's target.
 
     `core.symlinks` does that for what git checks out from now on. Tracked links already on disk
     are turned into the same files here. A link git doesn't track is left alone.
     """
-    from arbor_worker.library import LIBRARY_REL
-
     root = Path(root)
-    if not (_read_shared(root) or (root / LIBRARY_REL).is_file()):
+    if not is_shared(root):
         return
     if _git(root, ["rev-parse", "--git-dir"], runner=runner).returncode != 0:
         return
@@ -340,6 +357,7 @@ def migrate_derived_files(
     emitter: EventEmitterType | None = None,
 ) -> None:
     root = Path(root)
+    from arbor_worker.indexer import INDEX_FILES
     from arbor_worker.library import LibraryError, current_role
 
     try:
@@ -352,7 +370,12 @@ def migrate_derived_files(
     if (status.stdout or "").strip():
         gi_changed = True
     tracked = _git_paths(root, ["ls-files", "-z"], runner)
-    to_untrack = [p for p in tracked if _is_derived_tracked(p)]
+    # An index link stays tracked: that is how `open_db` knows it isn't the user's own.
+    to_untrack = [
+        p
+        for p in tracked
+        if _is_derived_tracked(p) and not (p in INDEX_FILES and (root / p).is_symlink())
+    ]
     index_changed = False
     if to_untrack:
         rm = _git(
