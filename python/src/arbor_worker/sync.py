@@ -499,11 +499,69 @@ def _write_conflict_session(root: Path, session: dict) -> None:
     _write_in_library(root, CONFLICT_SESSION, json.dumps(session, indent=2) + "\n")
 
 
-def _load_conflict_session(root: Path) -> dict | None:
-    path = root / CONFLICT_SESSION
-    if not path.is_file():
+def _unusable_session(reason: str) -> SyncConflictError:
+    return SyncConflictError(
+        f"The saved sync conflict can't be used: {reason}. Abort the sync, then sync again."
+    )
+
+
+def _tracked_sessions(root: Path, runner=subprocess.run) -> list[str]:
+    """Tracked paths that are the session file, also where the disk ignores letter case."""
+    tracked = _git_paths(root, ["ls-files", "-z"], runner)
+    return [p for p in tracked if p.casefold() == CONFLICT_SESSION]
+
+
+def _is_session_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    path = entry.get("path")
+    if not isinstance(path, str) or not path or "\0" in path:
+        return False
+    parts = PurePosixPath(path).parts
+    if not parts or path.startswith("/") or ".." in parts or parts[0].casefold() == ".git":
+        return False
+    return (
+        isinstance(entry.get("binary", False), bool)
+        and entry.get("choice") in (None, "mine", "theirs", "edit")
+        and all(
+            isinstance(entry.get(key), (str, type(None)))
+            for key in ("mine", "theirs", "edit_content")
+        )
+    )
+
+
+def _load_conflict_session(root: Path, runner=subprocess.run) -> dict | None:
+    """The open conflict session, or None. Only one this library's own sync wrote, for the branch
+    that is checked out, is returned; any other raises SyncConflictError.
+    """
+    try:
+        with _open_parent(root, CONFLICT_SESSION) as (folder, name):
+            with open(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder), "rb") as fh:
+                raw = fh.read()
+    except FileNotFoundError:
         return None
-    return json.loads(path.read_text())
+    except OSError as error:
+        raise _unusable_session("its file is a link or can't be read") from error
+    try:
+        session = json.loads(raw)
+    except (ValueError, RecursionError) as error:
+        raise _unusable_session("its file is damaged") from error
+    if (
+        not isinstance(session, dict)
+        or session.get("strategy") not in ("rebase", "merge")
+        or not isinstance(session.get("files"), list)
+        or not all(_is_session_entry(entry) for entry in session["files"])
+    ):
+        raise _unusable_session("its file is damaged")
+    if _tracked_sessions(root, runner):
+        raise _unusable_session("its file came with the library's history")
+    branch = _current_branch(root, runner)
+    upstream = f"{sync_remote_name(root, runner)}/{branch}"
+    if session.get("branch") != branch or session.get("upstream") != upstream:
+        raise _unusable_session("it belongs to another branch or remote")
+    if not _ref_exists(root, f"refs/remotes/{upstream}", runner):
+        raise _unusable_session(f"{upstream} is gone")
+    return session
 
 
 def _unlink_in_library(root: Path, rel: str) -> None:
@@ -516,6 +574,30 @@ def _unlink_in_library(root: Path, rel: str) -> None:
 
 def _clear_conflict_session(root: Path) -> None:
     _unlink_in_library(root, CONFLICT_SESSION)
+
+
+def _drop_tracked_session(root: Path, runner=subprocess.run) -> None:
+    """Take a conflict session out of the library's history: it belongs to one machine.
+
+    The desktop shows a library that holds the file as in conflict, so it is removed from disk
+    too. A viewer can't push a commit, so there git is only told to overlook the missing file.
+    """
+    paths = _tracked_sessions(root, runner)
+    if not paths:
+        return
+    viewer = _sync_user_is_viewer(root, runner)
+    flag = "--skip-worktree" if viewer else "--no-skip-worktree"
+    _git(root, ["update-index", flag, "--", *paths], runner=runner, check=True)
+    for path in paths:
+        _unlink_in_library(root, path)
+    if not viewer:
+        _git(
+            root,
+            ["commit", "-m", "chore: ignore derived Arbor files", "--", *paths],
+            runner=runner,
+            identity=True,
+            check=True,
+        )
 
 
 def _rebuild_after_sync(root: Path) -> None:
@@ -620,6 +702,7 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
         raise GitSyncError("No arbor remote is configured for this Knowledge root.")
 
     migrate_derived_files(root, runner=runner)
+    _drop_tracked_session(root, runner)
     pre_fetch_head_proc = _git(root, ["rev-parse", "HEAD"], runner=runner)
     pre_fetch_head = (pre_fetch_head_proc.stdout or "").strip()
 
@@ -684,8 +767,9 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
                         paths=paths,
                         runner=runner,
                     )
-                    _write_conflict_session(root, session)
+                    # Abort first: git puts the library's own files back, the session's included.
                     _abort_integration(root, strategy, runner)
+                    _write_conflict_session(root, session)
                     return SyncReport(
                         ok=False,
                         action="conflict",
@@ -711,8 +795,9 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
                         paths=paths,
                         runner=runner,
                     )
-                    _write_conflict_session(root, session)
+                    # Abort first: git puts the library's own files back, the session's included.
                     _abort_integration(root, strategy, runner)
+                    _write_conflict_session(root, session)
                     return SyncReport(
                         ok=False,
                         action="conflict",
@@ -723,6 +808,7 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
     finally:
         _cleanup_incomplete_integration(root, runner)
 
+    _drop_tracked_session(root, runner)
     if not viewer:
         push = _git(root, ["push", sync_remote, "HEAD"], runner=runner)
         if push.returncode != 0:
@@ -750,26 +836,28 @@ def resolve_conflict(
     side: str,
     content: str | None = None,
 ) -> None:
-    session = _load_conflict_session(root)
-    if not session:
-        raise SyncConflictError("No sync conflict session is open.")
-    files = session.get("files") or []
-    entry = next((f for f in files if f.get("path") == path), None)
-    if entry is None:
-        raise SyncConflictError(f"Unknown conflict path: {path}")
-    if entry.get("binary"):
-        raise SyncConflictError(f"Arbor does not resolve binary conflicts: {path}")
-    if side not in ("mine", "theirs", "edit"):
-        raise SyncConflictError(f"Invalid side: {side}")
-    if side == "edit":
-        if content is None:
-            raise SyncConflictError("--content is required for side edit")
-        entry["choice"] = "edit"
-        entry["edit_content"] = content
-    else:
-        entry["choice"] = side
-        entry.pop("edit_content", None)
-    _write_conflict_session(root, session)
+    root = Path(root)
+    with repo_lock(root):
+        session = _load_conflict_session(root)
+        if not session:
+            raise SyncConflictError("No sync conflict session is open.")
+        files = session.get("files") or []
+        entry = next((f for f in files if f.get("path") == path), None)
+        if entry is None:
+            raise SyncConflictError(f"Unknown conflict path: {path}")
+        if entry.get("binary"):
+            raise SyncConflictError(f"Arbor does not resolve binary conflicts: {path}")
+        if side not in ("mine", "theirs", "edit"):
+            raise SyncConflictError(f"Invalid side: {side}")
+        if side == "edit":
+            if content is None:
+                raise SyncConflictError("--content is required for side edit")
+            entry["choice"] = "edit"
+            entry["edit_content"] = content
+        else:
+            entry["choice"] = side
+            entry.pop("edit_content", None)
+        _write_conflict_session(root, session)
 
 
 def _apply_file_choice(
@@ -839,13 +927,17 @@ def abort_sync(root: Path, runner=subprocess.run) -> bool:
     with repo_lock(root):
         had_session = (root / CONFLICT_SESSION).is_file()
         _abort_any_in_progress(root, runner)
+        try:
+            _drop_tracked_session(root, runner)
+        except GitSyncError:
+            pass
         _clear_conflict_session(root)
         clear_sync_owed(root)
     return had_session
 
 
 def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
-    session = _load_conflict_session(root)
+    session = _load_conflict_session(root, runner)
     if not session:
         raise GitSyncError("No sync conflict session is open.")
 
@@ -858,9 +950,9 @@ def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
         if not entry.get("choice"):
             raise SyncConflictError(f"No resolution for {entry['path']}")
 
-    strategy = session.get("strategy", "rebase")
+    strategy = session["strategy"]
     upstream_ref = session["upstream"]
-    branch = session.get("branch") or _current_branch(root, runner)
+    branch = session["branch"]
     pre_continue_head_proc = _git(root, ["rev-parse", "HEAD"], runner=runner)
     pre_continue_head = (pre_continue_head_proc.stdout or "").strip()
 
@@ -900,8 +992,8 @@ def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
                             runner=runner,
                             prior=session,
                         )
-                        _write_conflict_session(root, new_session)
                         _abort_integration(root, strategy, runner)
+                        _write_conflict_session(root, new_session)
                         return SyncReport(ok=False, action="conflict", files=paths)
                     _apply_file_choice(root, entry, runner)
             _continue_rebase_or_merge(root, strategy, runner)
@@ -909,6 +1001,7 @@ def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
     finally:
         _cleanup_incomplete_integration(root, runner)
 
+    _drop_tracked_session(root, runner)
     sync_remote = sync_remote_name(root, runner)
     assert sync_remote is not None
     if not _sync_user_is_viewer(root, runner):

@@ -13,6 +13,7 @@ from arbor_worker.gitstate import (
 )
 from arbor_worker.sync import (
     _CREDENTIAL_URL_MSG,
+    _drop_tracked_session,
     _remote_has_embedded_password,
     redact_git_text,
     set_remote,
@@ -462,6 +463,7 @@ def join_library(url: str, dest: Path, runner=subprocess.run) -> dict:
         if doc is None:
             raise LibraryError("Missing or invalid library.json")
         set_shared(dest, True)
+        _drop_tracked_session(dest, runner)
     except LibraryError:
         _cleanup_join_dest(dest, created_dest)
         raise

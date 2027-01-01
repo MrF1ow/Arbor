@@ -291,6 +291,22 @@ def test_join_that_cannot_save_its_settings_leaves_nothing(
     assert outside.read_text() == "keep\n"
 
 
+def test_a_joined_library_does_not_start_with_a_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _isolated_git_env(monkeypatch, tmp_path)
+    bare = _bare_with_library(tmp_path)
+    seed = tmp_path / "seed"
+    (seed / ".arbor/sync-conflict.json").write_text("{}")
+    _run_git(seed, "add", "-f", "-A")
+    _run_git(seed, "commit", "-m", "a session")
+    _run_git(seed, "push")
+    dest = tmp_path / "joined"
+    join_library(str(bare), dest)
+    assert not (dest / ".arbor/sync-conflict.json").exists()
+    assert ".arbor/sync-conflict.json" not in _run_git(dest, "status", "--porcelain").stdout
+
+
 def test_join_refuses_embedded_password(tmp_path: Path):
     dest = tmp_path / "never"
     with pytest.raises(LibraryError, match="embedded password"):

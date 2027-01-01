@@ -1092,6 +1092,193 @@ def _diverge(a: Path, b: Path, rel: str, base: str = "base\n") -> None:
     _commit_all(b, f"mine {rel}")
 
 
+def _session(root: Path) -> dict:
+    return json.loads((root / SESSION).read_text())
+
+
+def _push_session(root: Path, session: dict) -> None:
+    (root / SESSION).parent.mkdir(exist_ok=True)
+    (root / SESSION).write_text(json.dumps(session))
+    _run_git(root, "add", "-f", SESSION)
+    _run_git(root, "commit", "-m", "a session")
+    _run_git(root, "push", "origin", "HEAD")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"upstream": "--no-stat"},
+        {"upstream": "arbor/other"},
+        {"upstream": "HEAD"},
+        {"upstream": None},
+        {"branch": "other"},
+        {"branch": "other", "upstream": "origin/other"},
+        {"strategy": "other"},
+        {"files": "leaf.md"},
+        {"files": [{"path": "../leaf.md", "choice": "mine", "mine": "x"}]},
+        {"files": [{"path": "/leaf.md", "choice": "mine", "mine": "x"}]},
+        {"files": [{"path": ".git/leaf", "choice": "mine", "mine": "x"}]},
+        {"files": [{"path": "leaf.md", "choice": "other", "mine": "x"}]},
+        {"files": [{"path": "leaf.md", "choice": "mine", "mine": 1}]},
+    ],
+)
+def test_a_session_that_does_not_fit_the_library_is_refused_and_can_be_aborted(
+    tmp_path: Path, change: dict, monkeypatch: pytest.MonkeyPatch
+):
+    bare, a, b = _bare_and_clones(tmp_path)
+    _diverge(a, b, "leaf.md")
+    _run_git(a, "push", "origin", "HEAD:refs/heads/other")
+    assert sync_root(b).action == "conflict"
+    resolve_conflict(b, "leaf.md", "mine")
+    (b / SESSION).write_text(json.dumps({**_session(b), **change}))
+    head = _run_git(b, "rev-parse", "HEAD").stdout
+    integrations: list[list[str]] = []
+    real_git = sync_mod._git
+
+    def spy(root, args, **kwargs):
+        if args[0] in ("rebase", "merge"):
+            integrations.append(args)
+        return real_git(root, args, **kwargs)
+
+    monkeypatch.setattr(sync_mod, "_git", spy)
+    with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):
+        continue_sync(b)
+    with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):
+        resolve_conflict(b, "leaf.md", "theirs")
+    assert integrations == []
+    assert _run_git(b, "rev-parse", "HEAD").stdout == head
+    assert sync_mod.abort_sync(b) is True
+    assert not (b / SESSION).exists()
+    assert sync_root(b).action == "conflict"
+
+
+def test_a_session_that_is_not_json_is_refused(tmp_path: Path):
+    _, a, b = _bare_and_clones(tmp_path)
+    _diverge(a, b, "leaf.md")
+    sync_root(b)
+    (b / SESSION).write_text("{")
+    with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):
+        continue_sync(b)
+    assert sync_mod.abort_sync(b) is True
+
+
+def test_a_session_whose_remote_branch_is_gone_is_refused(tmp_path: Path):
+    _, a, b = _bare_and_clones(tmp_path)
+    _diverge(a, b, "leaf.md")
+    sync_root(b)
+    resolve_conflict(b, "leaf.md", "mine")
+    _run_git(b, "update-ref", "-d", f"refs/remotes/{_session(b)['upstream']}")
+    with pytest.raises(SyncConflictError, match="is gone"):
+        continue_sync(b)
+
+
+@pytest.mark.parametrize("name", [SESSION, ".arbor/Sync-Conflict.json"])
+def test_a_session_git_tracks_is_refused_and_abort_leaves_a_clean_library(
+    tmp_path: Path, name: str
+):
+    _, a, b = _bare_and_clones(tmp_path)
+    _diverge(a, b, "leaf.md")
+    sync_root(b)
+    resolve_conflict(b, "leaf.md", "mine")
+    (b / name).write_text((b / SESSION).read_text())
+    _run_git(b, "add", "-f", name)
+    _run_git(b, "commit", "-m", "a session")
+    with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):
+        continue_sync(b)
+    with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):
+        resolve_conflict(b, "leaf.md", "theirs")
+    assert sync_mod.abort_sync(b) is True
+    assert not (b / SESSION).exists()
+    assert not (b / name).exists()
+    assert _run_git(b, "status", "--porcelain").stdout == ""
+
+
+def test_a_pulled_session_does_not_open_a_conflict(tmp_path: Path):
+    bare, a, b = _bare_and_clones(tmp_path)
+    sync_root(b)
+    sync_root(a)
+    _push_session(a, {"strategy": "rebase", "upstream": "x", "branch": "x", "files": []})
+    (a / "note.md").write_text("note\n")
+    _commit_all(a, "note")
+    _run_git(a, "push", "origin", "HEAD")
+    assert sync_root(b).action == "integrated"
+    assert (b / "note.md").read_text() == "note\n"
+    assert not (b / SESSION).exists()
+    assert _run_git(b, "status", "--porcelain").stdout == ""
+    assert SESSION not in _run_git(bare, "ls-tree", "-r", "--name-only", "HEAD").stdout
+
+
+def test_a_pulled_session_does_not_open_a_conflict_for_a_viewer(tmp_path: Path):
+    bare, a, b = _bare_and_clones(tmp_path)
+    (a / ".arbor").mkdir(exist_ok=True)
+    (a / ".arbor/library.json").write_text(
+        json.dumps(
+            {
+                "name": "L",
+                "created_by": "a@test.local",
+                "members": [
+                    {"email": "a@test.local", "role": "owner"},
+                    {"email": "sync@test.local", "role": "viewer"},
+                ],
+            }
+        )
+    )
+    _commit_all(a, "library")
+    sync_root(a)
+    sync_root(b)
+    for upstream in ("x", "y"):
+        _push_session(a, {"strategy": "merge", "upstream": upstream, "branch": "x", "files": []})
+        head = _bare_head(bare)
+        assert sync_root(b).action == "integrated"
+        assert not (b / SESSION).exists()
+        assert _run_git(b, "status", "--porcelain").stdout == ""
+        assert _run_git(b, "rev-parse", "HEAD").stdout.strip() == head
+    assert sync_root(b).action == "up_to_date"
+
+
+def test_a_conflict_keeps_its_own_session_when_the_pull_brings_one(tmp_path: Path):
+    bare, a, b = _bare_and_clones(tmp_path)
+    _diverge(a, b, "leaf.md")
+    _push_session(a, {"strategy": "rebase", "upstream": "x", "branch": "x", "files": []})
+    assert sync_root(b).action == "conflict"
+    assert [f["path"] for f in _session(b)["files"]] == ["leaf.md"]
+    resolve_conflict(b, "leaf.md", "mine")
+    assert continue_sync(b).action == "integrated"
+    assert (b / "leaf.md").read_text() == "mine\n"
+    assert not (b / SESSION).exists()
+    assert _run_git(b, "status", "--porcelain").stdout == ""
+    assert SESSION not in _run_git(bare, "ls-tree", "-r", "--name-only", "HEAD").stdout
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_continue_on_a_branch_with_a_slash_and_a_file_deleted_on_their_side(
+    tmp_path: Path, shared: bool
+):
+    bare, a, b = _bare_and_clones(tmp_path)
+    for root in (a, b):
+        _run_git(root, "checkout", "-q", "-b", "feat/x")
+        set_shared(root, shared)
+    (a / "leaf.md").write_text("base\n")
+    _run_git(a, "add", "leaf.md")
+    _run_git(a, "commit", "-m", "base")
+    sync_root(a)
+    sync_root(b)
+    _run_git(a, "rm", "-q", "leaf.md")
+    _run_git(a, "commit", "-m", "delete")
+    sync_root(a)
+    (b / "leaf.md").write_text("mine\n")
+    _run_git(b, "add", "leaf.md")
+    _run_git(b, "commit", "-m", "edit")
+    assert sync_root(b).action == "conflict"
+    session = _session(b)
+    assert session["upstream"] == "origin/feat/x"
+    assert session["strategy"] == ("merge" if shared else "rebase")
+    assert session["files"][0]["theirs"] is None
+    resolve_conflict(b, "leaf.md", "mine")
+    assert continue_sync(b).action == "integrated"
+    assert _run_git(bare, "show", "feat/x:leaf.md").stdout == "mine\n"
+
+
 @pytest.mark.parametrize("linked", ["file", "dangling", "folder"])
 def test_library_state_is_not_written_through_a_link(tmp_path: Path, linked: str):
     _, _, b = _bare_and_clones(tmp_path)
@@ -1115,6 +1302,8 @@ def test_library_state_is_not_written_through_a_link(tmp_path: Path, linked: str
         sync_mod.write_last_synced_at(b)
     with pytest.raises(GitSyncError, match=r"sync-conflict\.json"):
         sync_mod._write_conflict_session(b, {})
+    with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):
+        continue_sync(b)
     code, _, err = _worker_cli(["sync", "--root", str(b), "--shared"])
     assert code == 1 and ".arbor/sync.json" in err
     sync_mod.abort_sync(b)
