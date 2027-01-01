@@ -3,7 +3,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import os
+import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,8 @@ import pytest
 from arbor_worker import cli
 from arbor_worker.chat import _fts_match_expr, _fts_search
 from arbor_worker.events import parse_lines
-from arbor_worker.indexer import index_course, open_db, reindex_root, remove_index_files
+from arbor_worker.indexer import index_course, open_db, reindex_root
+from arbor_worker.sync import GitSyncError
 from tests.ui_overhaul_fixtures import FAKE_FLASHCARDS_INTRO_JSON, build_ui_overhaul_root
 
 
@@ -487,26 +489,25 @@ def test_card_row_carries_source_path_and_page_range(tmp_path: Path):
 
 @pytest.mark.parametrize("name", ["arbor.db", "arbor.db-wal", "arbor.db-shm", "arbor.db-journal"])
 def test_the_index_is_never_opened_through_a_link(tmp_path: Path, name: str):
-    root = tmp_path / "library"
-    (root / ".arbor").mkdir(parents=True)
+    (tmp_path / ".arbor").mkdir()
     outside = tmp_path / "outside"
-    (root / ".arbor" / name).symlink_to(outside)
-    assert _fts_search(root, None, "leaf", 5) == []
-    assert (root / ".arbor" / name).is_symlink()
-    conn = open_db(root)
+    (tmp_path / ".arbor" / name).symlink_to(outside)
+    assert _fts_search(tmp_path, None, "leaf", 5) == []
+    with pytest.raises(GitSyncError, match="is a link"):
+        open_db(tmp_path)
+    assert not outside.exists()
+
+
+@pytest.mark.parametrize("name", ["arbor.db", "arbor.db-wal", "arbor.db-shm", "arbor.db-journal"])
+def test_a_plain_file_kept_for_a_link_does_not_stop_the_index(tmp_path: Path, name: str):
+    (tmp_path / ".arbor").mkdir()
+    (tmp_path / ".arbor" / name).write_text("../elsewhere/arbor.db")
+    conn = open_db(tmp_path)
     conn.execute("INSERT INTO search_index (course, body) VALUES ('c', 'leaf')")
     conn.commit()
     conn.close()
-    assert not outside.exists()
-    assert not (root / ".arbor" / name).is_symlink()
-
-
-def test_replacing_an_index_link_drops_the_old_side_files(tmp_path: Path):
-    (tmp_path / ".arbor").mkdir()
-    (tmp_path / ".arbor/arbor.db").symlink_to(tmp_path / "outside")
-    (tmp_path / ".arbor/arbor.db-wal").write_bytes(b"old")
-    remove_index_files(tmp_path)
-    assert list((tmp_path / ".arbor").iterdir()) == []
+    found = open_db(tmp_path).execute("SELECT course FROM search_index").fetchall()
+    assert found == [("c",)]
 
 
 def test_reindex_says_when_the_library_folder_is_a_link(tmp_path: Path, capsys):
@@ -516,20 +517,18 @@ def test_reindex_says_when_the_library_folder_is_a_link(tmp_path: Path, capsys):
     outside.mkdir()
     (root / ".arbor").symlink_to(outside)
     assert cli.main(["reindex", "--root", str(root)]) == 1
-    assert ".arbor is a link" in capsys.readouterr().err
+    assert "is a link" in capsys.readouterr().err
     assert _fts_search(root, None, "leaf", 5) == []
     assert list(outside.iterdir()) == []
 
 
-def test_an_index_link_another_process_just_removed_is_fine(tmp_path: Path, monkeypatch):
+def test_opening_a_new_index_waits_for_another_process_that_creates_it(tmp_path: Path):
     (tmp_path / ".arbor").mkdir()
-    (tmp_path / ".arbor/arbor.db").symlink_to(tmp_path / "outside")
-    unlink = os.unlink
-
-    def unlink_twice(name, **kwargs):
-        unlink(name, **kwargs)
-        unlink(name, **kwargs)
-
-    monkeypatch.setattr(os, "unlink", unlink_twice)
-    remove_index_files(tmp_path)
-    assert list((tmp_path / ".arbor").iterdir()) == []
+    other = sqlite3.connect(tmp_path / ".arbor/arbor.db", check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("CREATE TABLE jobs (id)")
+    timer = threading.Timer(0.2, other.commit)
+    timer.start()
+    open_db(tmp_path).close()
+    timer.join()
+    other.close()

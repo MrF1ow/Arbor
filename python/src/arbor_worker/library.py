@@ -14,7 +14,7 @@ from arbor_worker.gitstate import (
 from arbor_worker.sync import (
     _CREDENTIAL_URL_MSG,
     GitSyncError,
-    _drop_tracked_state,
+    _drop_tracked_session,
     _remote_has_embedded_password,
     _write_in_library,
     redact_git_text,
@@ -452,7 +452,7 @@ def join_library(url: str, dest: Path, runner=subprocess.run) -> dict:
         dest.parent.mkdir(parents=True, exist_ok=True)
 
     clone = runner(
-        ["git", "clone", "--", url, str(dest)],
+        ["git", "clone", "-c", "core.symlinks=false", "--", url, str(dest)],
         capture_output=True,
         text=True,
     )
@@ -466,7 +466,7 @@ def join_library(url: str, dest: Path, runner=subprocess.run) -> dict:
         if doc is None:
             raise LibraryError("Missing or invalid library.json")
         set_shared(dest, True)
-        _drop_tracked_state(dest, runner)
+        _drop_tracked_session(dest, runner)
     except LibraryError:
         _cleanup_join_dest(dest, created_dest)
         raise

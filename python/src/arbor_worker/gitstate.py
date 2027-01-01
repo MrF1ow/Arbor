@@ -254,6 +254,11 @@ def _is_viewer_own_progress_path(user_dir: str, rel_path: Path) -> bool:
     return name.endswith(".jsonl")
 
 
+# A shared library keeps links as plain files (core.symlinks=false), and git would then record a
+# file written over one as a link still. The worker writes only files, so say so on its commits.
+REAL_FILES = ("-c", "core.symlinks=true")
+
+
 def commit_batch(
     root: Path,
     rel_paths: list[Path],
@@ -271,7 +276,7 @@ def commit_batch(
             if not _is_viewer_own_progress_path(user_dir, rel):
                 raise LibraryError(VIEWER_WRITE_DENIED)
     with repo_lock(root):
-        add = _git(root, ["add", "--", *[str(p) for p in rel_paths]], runner)
+        add = _git(root, [*REAL_FILES, "add", "--", *[str(p) for p in rel_paths]], runner)
         if add.returncode != 0:
             raise GitStateError(f"git add failed: {(add.stderr or '').strip()}")
         notice: str | None = None
@@ -285,6 +290,7 @@ def commit_batch(
                 "-C",
                 str(root),
                 *identity,
+                *REAL_FILES,
                 "commit",
                 "-m",
                 message,

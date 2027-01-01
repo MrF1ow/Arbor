@@ -10,7 +10,9 @@ from pathlib import Path
 import pytest
 
 from arbor_worker import cli
-from arbor_worker.indexer import open_db
+from arbor_worker.gitstate import commit_batch
+from arbor_worker.indexer import open_db, reindex_root
+from arbor_worker.library import LibraryError, join_library
 from arbor_worker import sync as sync_mod
 from arbor_worker.sync import (
     GitSyncError,
@@ -1498,69 +1500,206 @@ def test_continue_asks_again_for_a_file_that_changed_since_the_choice(tmp_path: 
 
 
 INDEX = ".arbor/arbor.db"
+DIGEST = "course/digests/leaf.md"
 
 
-def _push_index_link(a: Path, target: Path) -> None:
-    (a / "course/digests").mkdir(parents=True, exist_ok=True)
-    (a / "course/digests/leaf.md").write_text("# Leaf\n\nquuxword\n")
-    (a / INDEX).unlink(missing_ok=True)
-    (a / INDEX).symlink_to(target)
-    _run_git(a, "add", "-f", INDEX, "course")
-    _run_git(a, "commit", "-m", "index")
-    _run_git(a, "push", "origin", "HEAD")
-
-
-@pytest.mark.parametrize("kind", ["missing", "database", "text"])
-def test_a_pulled_index_link_is_replaced_by_this_library_s_own_index(tmp_path: Path, kind: str):
-    bare, a, b = _bare_and_clones(tmp_path)
-    sync_root(a)
-    sync_root(b)
-    outside = tmp_path / "outside.db"
-    if kind == "database":
-        conn = sqlite3.connect(outside)
-        conn.execute("CREATE TABLE t(x)")
-        conn.commit()
-        conn.close()
-    elif kind == "text":
-        outside.write_text("notes\n" * 50)
-    before = outside.read_bytes() if outside.exists() else None
-    _push_index_link(a, outside)
-    assert sync_root(b).action == "integrated"
-    assert (outside.read_bytes() if outside.exists() else None) == before
-    assert not (b / INDEX).is_symlink()
-    assert _indexed_bodies(b, "quuxword") == ["# Leaf\n\nquuxword"]
-    assert _run_git(b, "status", "--porcelain").stdout == ""
-    assert INDEX not in _run_git(bare, "ls-tree", "-r", "--name-only", "HEAD").stdout
-    assert sync_root(b).action == "up_to_date"
-
-
-def test_a_viewer_keeps_syncing_after_an_index_link_came_and_went(tmp_path: Path):
-    bare, a, b = _bare_and_clones(tmp_path)
-    (a / ".arbor").mkdir()
+def _shared_library(tmp_path: Path, role: str = "editor") -> tuple[Path, Path]:
+    """A library on a remote, with a digest and a second course, and its owner's copy."""
+    bare = tmp_path / "remote.git"
+    _run_git(tmp_path, "init", "--bare", "-b", "main", str(bare))
+    owner = tmp_path / "owner"
+    _run_git(tmp_path, "clone", str(bare), str(owner))
+    _run_git(owner, "config", "user.email", "a@test.local")
+    _run_git(owner, "config", "user.name", "A")
+    (owner / ".arbor").mkdir()
+    (owner / "biology").mkdir()
+    (owner / "biology/course.md").write_text("biology\n")
+    (owner / DIGEST).parent.mkdir(parents=True)
+    (owner / DIGEST).write_text("# Leaf\n\nquuxword\n")
     members = [
         {"email": "a@test.local", "role": "owner"},
-        {"email": "sync@test.local", "role": "viewer"},
+        {"email": "sync@test.local", "role": role},
     ]
-    (a / ".arbor/library.json").write_text(
+    (owner / ".arbor/library.json").write_text(
         json.dumps({"name": "L", "created_by": "a@test.local", "members": members})
     )
-    _commit_all(a, "library")
+    _commit_all(owner, "library")
+    _run_git(owner, "push", "origin", "HEAD")
+    return bare, owner
+
+
+def _join(bare: Path, dest: Path) -> Path:
+    join_library(str(bare), dest)
+    _run_git(dest, "config", "user.email", "sync@test.local")
+    _run_git(dest, "config", "user.name", "Sync Test")
+    return dest
+
+
+def _push_link(owner: Path, rel: str, target: Path) -> None:
+    _run_git(owner, "pull", "--no-rebase", "--no-edit", "origin", "main")
+    path = owner / rel
+    if path.is_dir():
+        shutil.rmtree(path)
+    else:
+        path.unlink(missing_ok=True)
+    path.symlink_to(target)
+    _run_git(owner, "add", "-f", rel)
+    _run_git(owner, "commit", "-m", "link")
+    _run_git(owner, "push", "origin", "HEAD")
+
+
+def _tree_mode(root: Path, rel: str) -> str:
+    return _run_git(root, "ls-tree", "HEAD", "--", rel).stdout.split(" ")[0]
+
+
+@pytest.mark.parametrize("who", ["editor", "viewer", "new member", "had the link"])
+@pytest.mark.parametrize("rel", [INDEX, DIGEST, "biology"])
+def test_a_shared_library_keeps_a_pulled_link_as_a_plain_file(tmp_path: Path, rel: str, who: str):
+    bare, owner = _shared_library(tmp_path, "viewer" if who == "viewer" else "editor")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside if rel == "biology" else outside / "new"
+    member = tmp_path / "member"
+    if who != "new member":
+        _join(bare, member)
+        sync_root(member)
+    _push_link(owner, rel, target)
+    if who == "new member":
+        _join(bare, member)
+    elif who == "had the link":
+        _run_git(member, "config", "--unset", "core.symlinks")
+        _run_git(member, "fetch", "origin")
+        _run_git(member, "merge", "--no-edit", "origin/main")
+        assert (member / rel).is_symlink()
+    for _ in range(2):
+        assert sync_root(member).ok
+    assert sync_root(member).action == "up_to_date"
+    assert (member / rel).is_file() and not (member / rel).is_symlink()
+    if rel != INDEX:
+        assert (member / rel).read_text() == str(target)
+        assert _run_git(member, "status", "--porcelain", "--", rel).stdout == ""
+    reindex_root(member)
+    assert _indexed_bodies(member, "quuxword") == (
+        [] if rel == DIGEST else ["# Leaf\n\nquuxword"]
+    )
+    assert list(outside.iterdir()) == []
+
+    # The link goes away again, and the next sync follows.
+    _run_git(owner, "pull", "--no-rebase", "--no-edit", "origin", "main")
+    (owner / rel).unlink(missing_ok=True)
+    _run_git(owner, "rm", "-q", "--cached", "--ignore-unmatch", rel)
+    (owner / "note.md").write_text("note\n")
+    _run_git(owner, "add", "note.md")
+    _run_git(owner, "commit", "-m", "no link")
+    _run_git(owner, "push", "origin", "HEAD")
+    assert sync_root(member).action == "integrated"
+    assert (member / "note.md").is_file()
+    assert (member / rel).exists() == (rel == INDEX)
+
+
+@pytest.mark.parametrize("role", ["editor", "viewer"])
+def test_a_link_in_place_of_the_arbor_folder_is_not_pulled(tmp_path: Path, role: str):
+    bare, owner = _shared_library(tmp_path, role)
+    member = _join(bare, tmp_path / "member")
+    sync_root(member)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _push_link(owner, ".arbor", outside)
+    with pytest.raises(GitSyncError, match=r"would lose untracked files in them:\n\t\.arbor"):
+        sync_root(member)
+    assert (member / ".arbor/library.json").is_file()
+    with pytest.raises(LibraryError, match="Missing or invalid library.json"):
+        _join(bare, tmp_path / "new")
+    assert not (tmp_path / "new").exists()
+    assert list(outside.iterdir()) == []
+    _run_git(owner, "revert", "--no-edit", "HEAD")
+    _run_git(owner, "push", "origin", "HEAD")
+    assert sync_root(member).action == "integrated"
+
+
+def test_a_library_whose_arbor_folder_already_is_a_link_is_not_written_through_it(tmp_path: Path):
+    bare, owner = _shared_library(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    _push_link(owner, ".arbor", outside)
+    member = tmp_path / "member"
+    _init_clone(bare, member)
+    assert (member / ".arbor").is_symlink()
+    assert sync_root(member).action in ("pushed", "up_to_date")
+    with pytest.raises(GitSyncError, match="is a link"):
+        reindex_root(member)
+    assert list(outside.iterdir()) == []
+
+
+def test_a_link_changed_or_made_by_the_user_is_not_lost(tmp_path: Path):
+    bare, owner = _shared_library(tmp_path)
+    _push_link(owner, DIGEST, tmp_path / "first")
+    member = tmp_path / "member"
+    _init_clone(bare, member)
+    (member / DIGEST).unlink()
+    (member / DIGEST).symlink_to(tmp_path / "second")
+    (member / "mine").symlink_to(tmp_path)
+    sync_root(member)
+    assert not (member / DIGEST).is_symlink()
+    assert (member / DIGEST).read_text() == str(tmp_path / "second")
+    assert (member / "mine").is_symlink()
+
+
+def test_a_folder_the_user_replaced_by_a_link_does_not_stop_a_sync(tmp_path: Path):
+    bare, owner = _shared_library(tmp_path)
+    _push_link(owner, DIGEST, tmp_path / "first")
+    member = _join(bare, tmp_path / "member")
+    elsewhere = tmp_path / "elsewhere"
+    (member / "course").rename(elsewhere)
+    (member / "course").symlink_to(elsewhere)
+    (elsewhere / "digests/leaf.md").unlink()
+    (elsewhere / "digests/leaf.md").symlink_to(tmp_path / "second")
+    assert sync_root(member).ok
+    assert (member / "course").is_symlink()
+    assert (elsewhere / "digests/leaf.md").is_symlink()
+
+
+def test_a_library_that_is_not_shared_keeps_its_links(tmp_path: Path):
+    _, a, b = _bare_and_clones(tmp_path)
+    (a / "link.md").symlink_to("leaf.md")
+    _commit_all(a, "link")
     sync_root(a)
     sync_root(b)
-    outside = tmp_path / "outside.db"
-    _push_index_link(a, outside)
-    assert sync_root(b).action == "integrated"
-    assert not (b / INDEX).is_symlink()
-    (a / "note.md").write_text("note\n")
-    _run_git(a, "rm", "-q", "--cached", INDEX)
-    _run_git(a, "add", "note.md")
-    _run_git(a, "commit", "-m", "no index")
-    _run_git(a, "push", "origin", "HEAD")
-    assert sync_root(b).action == "integrated"
-    assert (b / "note.md").is_file()
-    assert _indexed_bodies(b, "quuxword") == ["# Leaf\n\nquuxword"]
-    assert _run_git(b, "rev-parse", "HEAD").stdout.strip() == _bare_head(bare)
-    assert not outside.exists()
+    assert (a / "link.md").is_symlink() and (b / "link.md").is_symlink()
+    assert _run_git(b, "config", "--local", "--get-regexp", "core").stdout.count("symlinks") == 0
+    set_shared(b, True)
+    assert (b / "link.md").read_text() == "leaf.md" and not (b / "link.md").is_symlink()
+
+
+def test_a_file_written_over_a_kept_link_is_committed_as_a_file(tmp_path: Path):
+    bare, owner = _shared_library(tmp_path)
+    _push_link(owner, DIGEST, tmp_path / "outside")
+    member = _join(bare, tmp_path / "member")
+    text = "# Leaf\n\n" + "word " * 2000
+    (member / DIGEST).write_text(text)
+    commit_batch(member, [Path(DIGEST)], "digest: leaf")
+    assert _tree_mode(member, DIGEST) == "100644"
+    sync_root(member)
+    # A member without the setting gets the text, not a link made of it.
+    _run_git(owner, "pull", "--no-rebase", "origin", "main")
+    assert (owner / DIGEST).read_text() == text and not (owner / DIGEST).is_symlink()
+
+
+def test_a_choice_for_a_kept_link_is_committed_as_a_file(tmp_path: Path):
+    bare, owner = _shared_library(tmp_path)
+    member = _join(bare, tmp_path / "member")
+    sync_root(member)
+    _push_link(owner, DIGEST, tmp_path / "outside")
+    (member / DIGEST).write_text("# Leaf\n\nmine\n")
+    commit_batch(member, [Path(DIGEST)], "digest: leaf")
+    report = sync_root(member)
+    assert report.action == "conflict"
+    for path in report.files:
+        resolve_conflict(member, path, "edit", "# Leaf\n\nboth\n")
+    assert continue_sync(member).action == "integrated"
+    assert (member / DIGEST).read_text() == "# Leaf\n\nboth\n"
+    assert _tree_mode(member, DIGEST) == "100644"
+    assert not (tmp_path / "outside").exists()
 
 
 def test_a_sync_integrates_when_the_index_cannot_be_rebuilt(
@@ -1570,75 +1709,9 @@ def test_a_sync_integrates_when_the_index_cannot_be_rebuilt(
     sync_root(a)
     sync_root(b)
     (b / INDEX).unlink(missing_ok=True)
-    (b / INDEX).write_text("not a database\n" * 50)
+    (b / INDEX).mkdir()
     (a / "note.md").write_text("note\n")
     _commit_all(a, "note")
     sync_root(a)
     assert sync_root(b).action == "integrated"
-    assert "Search index not updated: file is not a database" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("real_folder_again", [False, True])
-def test_a_pulled_link_in_place_of_the_arbor_folder_is_replaced(
-    tmp_path: Path, real_folder_again: bool
-):
-    bare, a, b = _bare_and_clones(tmp_path)
-    sync_root(a)
-    sync_root(b)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    shutil.rmtree(a / ".arbor")
-    (a / ".arbor").symlink_to(outside)
-    (a / "note.md").write_text("note\n")
-    _run_git(a, "add", "-f", ".arbor", "note.md")
-    _run_git(a, "commit", "-m", "folder")
-    _run_git(a, "push", "origin", "HEAD")
-    shutil.rmtree(b / ".arbor")
-    if real_folder_again:  # pulled before, then put right by hand
-        _run_git(b, "fetch", "-q", "origin")
-        _run_git(b, "reset", "-q", "--hard", "@{upstream}")
-        (b / ".arbor").unlink()
-        (b / ".arbor").mkdir()
-        (b / ".arbor/mine.json").write_text("{}")
-        (b / "draft.md").write_text("draft\n")
-        _run_git(b, "add", "draft.md")
-    sync_root(b)
-    assert "draft.md" not in _run_git(bare, "ls-tree", "--name-only", "HEAD").stdout.split()
-    assert (b / "draft.md").is_file() == real_folder_again
-    assert list(outside.iterdir()) == []
-    assert not (b / ".arbor").is_symlink()
-    assert open_db(b).execute("SELECT count(*) FROM search_index").fetchone() is not None
-    assert ".arbor" not in _run_git(bare, "ls-tree", "--name-only", "HEAD").stdout.split()
-    assert (b / ".arbor/mine.json").is_file() == real_folder_again
-    assert sync_root(b).action == "up_to_date"
-
-
-def test_an_index_rebuilt_over_a_tracked_link_stays_out_of_the_history(tmp_path: Path):
-    bare, a, b = _bare_and_clones(tmp_path)
-    (a / ".arbor").mkdir()
-
-    def save_role(role: str) -> None:
-        members = [
-            {"email": "a@test.local", "role": "owner"},
-            {"email": "sync@test.local", "role": role},
-        ]
-        (a / ".arbor/library.json").write_text(
-            json.dumps({"name": "L", "created_by": "a@test.local", "members": members})
-        )
-
-    save_role("viewer")
-    _commit_all(a, "library")
-    sync_root(a)
-    sync_root(b)
-    _push_index_link(a, tmp_path / "outside.db")
-    sync_root(b)
-    save_role("editor")
-    _run_git(a, "add", ".arbor/library.json")
-    _run_git(a, "commit", "-m", "role")
-    _run_git(a, "push", "origin", "HEAD")
-    sync_root(b)
-    sync_root(b)
-    added = _run_git(bare, "log", "--format=", "--raw", "--no-renames", "HEAD", "--", INDEX)
-    assert [line.split()[1] for line in added.stdout.splitlines()] == ["000000", "120000"]
-    assert _indexed_bodies(b, "quuxword") == ["# Leaf\n\nquuxword"]
-    assert _run_git(b, "status", "--porcelain").stdout == ""
+    assert "Search index not updated" in capsys.readouterr().err

@@ -9,17 +9,16 @@ import re
 import sqlite3
 import subprocess
 import sys
-import tempfile
-from collections.abc import Collection, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from arbor_worker.gitstate import (
+    REAL_FILES,
     GitStateError,
     clear_sync_owed,
     commit_and_note,
@@ -254,8 +253,46 @@ def sync_pull_strategy(root: Path, runner=subprocess.run) -> str:
     return "rebase"
 
 
+def keep_links_as_files(root: Path, runner=subprocess.run) -> None:
+    """In a shared library git keeps a link as a plain file that holds the link's target.
+
+    `core.symlinks` does that for what git checks out from now on. Tracked links already on disk
+    are turned into the same files here. A link git doesn't track is left alone.
+    """
+    from arbor_worker.library import LIBRARY_REL
+
+    root = Path(root)
+    if not (_read_shared(root) or (root / LIBRARY_REL).is_file()):
+        return
+    if _git(root, ["rev-parse", "--git-dir"], runner=runner).returncode != 0:
+        return
+    own = _git(root, ["config", "--local", "--type=bool", "core.symlinks"], runner=runner)
+    if (own.stdout or "").strip() != "false":
+        _git(root, ["config", "--local", "core.symlinks", "false"], runner=runner, check=True)
+    for entry in _git_paths(root, ["ls-files", "-s", "-z"], runner):
+        info, path = entry.split("\t", 1)
+        if info.startswith("120000 ") and (root / path).is_symlink():
+            _link_to_file(root, path)
+
+
+def _link_to_file(root: Path, rel: str) -> None:
+    try:
+        with _open_parent(root, rel) as (folder, name):
+            target = os.fsencode(os.readlink(name, dir_fd=folder))
+            os.unlink(name, dir_fd=folder)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(name, flags, 0o644, dir_fd=folder), "wb") as file:
+                file.write(target)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            return  # the user put a link in place of a folder above it: not git's file any more
+        raise GitSyncError(f"Arbor can't keep {rel} as a plain file: {error.strerror}.") from error
+
+
 def set_shared(root: Path, shared: bool) -> None:
     _write_in_library(root, SYNC_CONFIG, json.dumps({"shared": shared}, indent=2) + "\n")
+    if shared:
+        keep_links_as_files(root)
 
 
 def _is_derived_tracked(rel: str) -> bool:
@@ -532,38 +569,20 @@ def _unusable_session(reason: str) -> SyncConflictError:
     )
 
 
-def _tracked_as(
-    root: Path, names: Collection[str], runner=subprocess.run, *, links_only: bool = False
-) -> list[str]:
-    """Tracked paths that are one of `names`, also where the disk ignores letter case."""
+def _tracked_sessions(root: Path, runner=subprocess.run) -> list[str]:
+    """Tracked paths that are the session file, also where the disk ignores letter case."""
 
-    def is_named(path: str) -> bool:
-        if path in names:
+    def is_session(path: str) -> bool:
+        if path == CONFLICT_SESSION:
             return True
-        if path.casefold() not in names:
+        if path.casefold() != CONFLICT_SESSION:
             return False
         try:
-            return os.path.samestat((root / path).lstat(), (root / path.casefold()).lstat())
+            return os.path.samestat((root / path).lstat(), (root / CONFLICT_SESSION).lstat())
         except OSError:
             return False
 
-    found = []
-    for entry in _git_paths(root, ["ls-files", "-s", "-z"], runner):
-        info, path = entry.split("\t", 1)
-        if is_named(path) and (not links_only or info.startswith("120000 ")):
-            found.append(path)
-    return found
-
-
-def _tracked_sessions(root: Path, runner=subprocess.run) -> list[str]:
-    return _tracked_as(root, {CONFLICT_SESSION}, runner)
-
-
-def _tracked_index_links(root: Path, runner=subprocess.run) -> list[str]:
-    """Tracked links at the index files, or at the folder they are in."""
-    from arbor_worker.indexer import INDEX_FILES
-
-    return _tracked_as(root, (".arbor", *INDEX_FILES), runner, links_only=True)
+    return [p for p in _git_paths(root, ["ls-files", "-z"], runner) if is_session(p)]
 
 
 def _is_session_entry(entry: object) -> bool:
@@ -631,64 +650,36 @@ def _clear_conflict_session(root: Path) -> None:
     _unlink_in_library(root, CONFLICT_SESSION)
 
 
-def _drop_tracked_state(root: Path, runner=subprocess.run) -> None:
-    """Take a conflict session, or a link in place of the search index, out of the library's
-    history: each machine has its own.
+def _drop_tracked_session(root: Path, runner=subprocess.run) -> None:
+    """Take a conflict session out of the library's history: it belongs to one machine.
 
-    The desktop shows a library that holds a session as in conflict, so it is removed from disk
-    too. A viewer can't push a commit, so there git is only told to overlook the file.
+    The desktop shows a library that holds the file as in conflict, so it is removed from disk
+    too. A viewer can't push a commit, so there git is only told to overlook the missing file.
     """
-    from arbor_worker.indexer import remove_index_files
-
     paths = _tracked_sessions(root, runner)
-    links = _tracked_index_links(root, runner)
-    unwanted = [*paths, *(link for link in links if "/" not in link)]
-    paths += links
     if paths:
         committed = _git_paths(
             root, ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", *paths], runner
         )
         for path in set(paths) - set(committed):  # only staged: nothing to commit
             _git(root, ["update-index", "--force-remove", "--", path], runner=runner, check=True)
-        paths = committed
-        for path in unwanted:
             _unlink_in_library(root, path)
-        remove_index_files(root)
+        paths = committed
     if not paths:
         return
-    if _sync_user_is_viewer(root, runner):
-        _git(root, ["update-index", "--skip-worktree", "--", *paths], runner=runner, check=True)
-        return
-    remove = ["update-index", "--force-remove", "--", *paths]
-    # An index of its own keeps the commit to the removal: no staged work, no file from disk.
-    with tempfile.TemporaryDirectory() as folder:
-        env = {**os.environ, "GIT_INDEX_FILE": str(Path(folder) / "index")}
-        apart = partial(runner, env=env)
-        _git(root, ["read-tree", "HEAD"], runner=apart, check=True)
-        _git(root, remove, runner=apart, check=True)
+    viewer = _sync_user_is_viewer(root, runner)
+    flag = "--skip-worktree" if viewer else "--no-skip-worktree"
+    _git(root, ["update-index", flag, "--", *paths], runner=runner, check=True)
+    for path in paths:
+        _unlink_in_library(root, path)
+    if not viewer:
         _git(
             root,
-            ["commit", "-m", "chore: ignore derived Arbor files"],
-            runner=apart,
+            ["commit", "-m", "chore: ignore derived Arbor files", "--", *paths],
+            runner=runner,
             identity=True,
             check=True,
         )
-    _git(root, remove, runner=runner, check=True)
-
-
-def _make_way_for_index_links(root: Path, upstream: str, runner=subprocess.run) -> None:
-    """Remove this machine's index where git is about to change a tracked link in its place.
-
-    Only a viewer's library still tracks one here. Git won't replace a changed file, but a
-    missing one is no obstacle, and the index is rebuilt after the sync.
-    """
-    from arbor_worker.indexer import remove_index_files
-
-    links = _tracked_index_links(root, runner)
-    if links and not set(links).isdisjoint(
-        _git_paths(root, ["diff", "--name-only", "-z", "HEAD", upstream], runner)
-    ):
-        remove_index_files(root, links_only=False)
 
 
 def _rebuild_after_sync(root: Path) -> None:
@@ -794,11 +785,14 @@ def sync_root(root: Path, runner=subprocess.run) -> SyncReport:
 
 
 def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
+    from arbor_worker.indexer import INDEX_FILES
+
     if remote_url(root, runner) is None:
         raise GitSyncError("No arbor remote is configured for this Knowledge root.")
 
+    keep_links_as_files(root, runner)
     migrate_derived_files(root, runner=runner)
-    _drop_tracked_state(root, runner)
+    _drop_tracked_session(root, runner)
     pre_fetch_head_proc = _git(root, ["rev-parse", "HEAD"], runner=runner)
     pre_fetch_head = (pre_fetch_head_proc.stdout or "").strip()
 
@@ -849,7 +843,10 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
         prior = _load_conflict_session(root, runner)
     except SyncConflictError:
         prior = None
-    _make_way_for_index_links(root, upstream_ref, runner)
+    # A viewer's library can still track the index. Git would stop on the one Arbor rebuilt
+    # there, but not on a missing file, and the index is rebuilt after the sync.
+    for path in _git_paths(root, ["ls-files", "-z", "--", *INDEX_FILES], runner):
+        _unlink_in_library(root, path)
     try:
         if strategy == "merge":
             merge = _git(
@@ -912,7 +909,8 @@ def _sync_root_locked(root: Path, runner=subprocess.run) -> SyncReport:
     finally:
         _cleanup_incomplete_integration(root, runner)
 
-    _drop_tracked_state(root, runner)
+    keep_links_as_files(root, runner)  # a library.json may just have arrived
+    _drop_tracked_session(root, runner)
     if not viewer:
         push = _git(root, ["push", sync_remote, "HEAD"], runner=runner)
         if push.returncode != 0:
@@ -990,7 +988,7 @@ def _apply_file_choice(
     else:
         raise SyncConflictError(f"Invalid choice for {path}")
     _write_in_library(root, path, text)
-    add = _git(root, ["add", "--", path], runner=runner)
+    add = _git(root, [*REAL_FILES, "add", "--", path], runner=runner)
     if add.returncode != 0:
         raise GitSyncError(redact_git_text((add.stderr or "").strip()))
 
@@ -1032,7 +1030,7 @@ def abort_sync(root: Path, runner=subprocess.run) -> bool:
         had_session = (root / CONFLICT_SESSION).is_file()
         _abort_any_in_progress(root, runner)
         try:
-            _drop_tracked_state(root, runner)
+            _drop_tracked_session(root, runner)
         except GitSyncError:
             pass
         _clear_conflict_session(root)
@@ -1046,6 +1044,7 @@ def abort_sync(root: Path, runner=subprocess.run) -> bool:
 
 
 def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
+    keep_links_as_files(root, runner)
     session = _load_conflict_session(root, runner)
     if not session:
         raise GitSyncError("No sync conflict session is open.")
@@ -1064,7 +1063,6 @@ def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
     branch = session["branch"]
     pre_continue_head_proc = _git(root, ["rev-parse", "HEAD"], runner=runner)
     pre_continue_head = (pre_continue_head_proc.stdout or "").strip()
-    _make_way_for_index_links(root, upstream_ref, runner)
 
     try:
         if strategy == "merge":
@@ -1111,7 +1109,8 @@ def _continue_sync_locked(root: Path, runner=subprocess.run) -> SyncReport:
     finally:
         _cleanup_incomplete_integration(root, runner)
 
-    _drop_tracked_state(root, runner)
+    keep_links_as_files(root, runner)  # a library.json may just have arrived
+    _drop_tracked_session(root, runner)
     sync_remote = sync_remote_name(root, runner)
     assert sync_remote is not None
     if not _sync_user_is_viewer(root, runner):

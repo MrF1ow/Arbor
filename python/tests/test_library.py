@@ -299,21 +299,34 @@ def test_create_that_cannot_save_its_settings_leaves_no_library(
     assert not (tmp_path / "outside.json").exists()
 
 
-@pytest.mark.parametrize("dest_exists", [False, True])
-@pytest.mark.parametrize("kind", ["folder", "link"])
-def test_join_that_cannot_save_its_settings_leaves_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, dest_exists: bool
+def test_join_keeps_a_link_at_its_settings_as_a_plain_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     _isolated_git_env(monkeypatch, tmp_path)
     bare = _bare_with_library(tmp_path)
     seed = tmp_path / "seed"
     outside = tmp_path / "outside.json"
     outside.write_text("keep\n")
-    if kind == "folder":
-        (seed / ".arbor/sync.json").mkdir()
-        (seed / ".arbor/sync.json/x").write_text("x\n")
-    else:
-        (seed / ".arbor/sync.json").symlink_to(outside)
+    (seed / ".arbor/sync.json").symlink_to(outside)
+    _run_git(seed, "add", "-A")
+    _run_git(seed, "commit", "-m", "settings")
+    _run_git(seed, "push")
+    dest = tmp_path / "joined"
+    join_library(str(bare), dest)
+    assert json.loads((dest / ".arbor/sync.json").read_text()) == {"shared": True}
+    assert not (dest / ".arbor/sync.json").is_symlink()
+    assert outside.read_text() == "keep\n"
+
+
+@pytest.mark.parametrize("dest_exists", [False, True])
+def test_join_that_cannot_save_its_settings_leaves_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dest_exists: bool
+):
+    _isolated_git_env(monkeypatch, tmp_path)
+    bare = _bare_with_library(tmp_path)
+    seed = tmp_path / "seed"
+    (seed / ".arbor/sync.json").mkdir()
+    (seed / ".arbor/sync.json/x").write_text("x\n")
     _run_git(seed, "add", "-A")
     _run_git(seed, "commit", "-m", "settings")
     _run_git(seed, "push")
@@ -325,7 +338,6 @@ def test_join_that_cannot_save_its_settings_leaves_nothing(
     assert dest.exists() == dest_exists
     if dest_exists:
         assert list(dest.iterdir()) == []
-    assert outside.read_text() == "keep\n"
 
 
 def test_a_joined_library_does_not_start_with_a_conflict(
