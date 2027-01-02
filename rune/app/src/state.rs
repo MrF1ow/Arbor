@@ -4,10 +4,11 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arbor_core::api::jobs::{CancelJobArgs, StartStudyJobArgs, StartUpdateArgs};
+use arbor_core::api::jobs::{CancelJobArgs, PlanUpdateArgs, StartStudyJobArgs, StartUpdateArgs};
 use arbor_core::api::library::ListCoursesArgs;
 use arbor_core::api::search::SearchKnowledgeArgs;
 use arbor_core::events::{CoreEvent, JobStatus, SyncState};
+use arbor_core::job_scheduler::Selection;
 use arbor_core::search::SearchHit;
 use arbor_core::settings::{Appearance, KnowledgeRootEntry, Settings};
 use arbor_core::Core;
@@ -899,6 +900,45 @@ impl State {
         let Some(root) = self.active_root_path() else {
             return;
         };
+        let plan = match backend.plan_update(PlanUpdateArgs { root: root.clone() }) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.push_toast(ToastVariant::Error, err.message, Some(ToastAction::ViewLog));
+                return;
+            }
+        };
+        let selections: Vec<Selection> = plan
+            .pending
+            .iter()
+            .filter(|row| {
+                row.replace_pending != Some(true)
+                    && !(row.content_status.as_deref() == Some("different")
+                        && row.rebuild != Some(true))
+            })
+            .map(|row| Selection {
+                path: row.path.clone(),
+                ranges: (!row.suggested_ranges.is_empty()).then(|| {
+                    row.suggested_ranges
+                        .iter()
+                        .map(|(start, end)| {
+                            [
+                                u32::try_from(*start).unwrap_or(u32::MAX),
+                                u32::try_from(*end).unwrap_or(u32::MAX),
+                            ]
+                        })
+                        .collect()
+                }),
+            })
+            .collect();
+        if selections.is_empty() && plan.synthesis_pending.is_empty() {
+            let msg = if plan.pending.is_empty() {
+                "Library is already up to date"
+            } else {
+                "Changed files need review before updating"
+            };
+            self.push_toast(ToastVariant::Info, msg, None);
+            return;
+        }
         let chosen = self
             .settings
             .as_ref()
@@ -910,7 +950,7 @@ impl State {
         let args = StartUpdateArgs {
             root,
             model: model.unwrap_or_default(),
-            selections: Vec::new(),
+            selections,
             trigger: None,
             provider: (!provider.is_empty()).then_some(provider),
         };
