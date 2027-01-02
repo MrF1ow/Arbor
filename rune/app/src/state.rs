@@ -686,6 +686,7 @@ impl State {
                 tab: ClassTab::Cards { card, new_deck },
                 ..
             } => {
+                self.study.quiz_flushing_for = None;
                 self.ensure_cards_data(&root, &course, card.as_deref(), new_deck);
             }
             Route::Class {
@@ -694,9 +695,13 @@ impl State {
                 tab: ClassTab::Quiz { question },
                 ..
             } => {
+                self.study.cards_flushing_for = None;
                 self.ensure_quiz_data(&root, &course, question.as_deref());
             }
-            _ => {}
+            _ => {
+                self.study.cards_flushing_for = None;
+                self.study.quiz_flushing_for = None;
+            }
         }
         self.ensure_route_data();
         if returning_to_today && !self.configured_roots().is_empty() {

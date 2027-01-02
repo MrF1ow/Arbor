@@ -375,7 +375,7 @@ impl State {
     ) {
         let target = (root.to_string(), course.to_string());
         let first_visit = self.study.cards_flushing_for.as_ref() != Some(&target);
-        if new_deck && first_visit {
+        if new_deck {
             self.study.sessions.reset_class_deck(root, course);
             self.study.cards_active = None;
         }
@@ -384,8 +384,17 @@ impl State {
         // without a frame of loading flicker.
         self.reconcile_cards_session(root, course, focus_card);
 
-        if first_visit {
+        if first_visit || new_deck {
             self.study.cards_flushing_for = Some(target);
+            // Always re-fetch due cards on entry or new_deck so scheduled retries (e.g. a 10-minute
+            // retry after Wrong) are picked up from Core instead of staying hidden by an older cache.
+            self.cache.invalidate(&QueryKey::StudyProgress {
+                root: root.to_string(),
+                course: course.to_string(),
+                action: "due".to_string(),
+                digest: None,
+                heading: None,
+            });
             if new_deck {
                 // `start_review` already flushed grades immediately before opening Cards.
                 self.fetch_cards_queries(root, course, focus_card);
@@ -650,6 +659,7 @@ impl State {
                     && active.course == course
                     && active.scope == scope
                     && active.generated_at == deck.generated_at
+                    && active.due_ids == scoped_due_ids
                 {
                     return;
                 }
@@ -933,8 +943,11 @@ impl State {
     /// Synchronously submit any queued flashcard grades to Core before quit so Core's shutdown
     /// flush persists every grade the user made.
     pub fn flush_pending_grades_sync(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
         while let Some(args) = self.study.pending_grades.pop_front() {
-            let _ = self.backend.study_progress(args);
+            let _ = backend.study_progress(args);
         }
     }
 
