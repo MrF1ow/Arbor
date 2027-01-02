@@ -3,7 +3,7 @@
 use rune::{col, icon, row, text, Color, Cursor, Cx, El, Family, TextStyle};
 
 use crate::icons;
-use crate::route::{Route, SettingsPage};
+use crate::route::Route;
 use crate::state::{job_kind_label, State, StatusTone};
 use crate::theme::{Theme, HEADER_HEIGHT, RADIUS_LG, RADIUS_PILL, RADIUS_SM};
 
@@ -100,7 +100,11 @@ pub fn menu_overlay(state: &State, theme: &Theme) -> El {
             "Resolve sync conflicts".into(),
             None,
             theme,
-            |s| s.navigate(Route::Settings(SettingsPage::Sync)),
+            |s| {
+                if let Some(root) = s.conflicted_roots.first().cloned() {
+                    s.open_conflict(&root);
+                }
+            },
         ));
     }
 

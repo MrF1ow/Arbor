@@ -10,18 +10,24 @@ mod cache;
 mod cli;
 mod doc;
 mod icons;
+mod jobs_model;
 mod keychain;
 mod keymap;
+mod lectures;
+mod review;
 mod route;
 mod runtime;
 mod scenes;
 mod state;
+mod state_class;
+mod state_jobs;
 mod state_read;
 mod state_today;
 mod theme;
 mod today_model;
 mod ui;
 mod ui_state;
+mod worker_lines;
 
 // What a test starts a Core with: the same scratch set-up as the tests of `arbor-core`, stand-in
 // worker and fake watcher included.

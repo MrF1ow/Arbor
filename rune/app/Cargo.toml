@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 arbor-core = { path = "../core" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 keyring = { version = "3", features = ["apple-native"] }
 rune.workspace = true
 rune-core.workspace = true
@@ -18,7 +19,6 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tooling = ["rune/tooling"]
 
 [dev-dependencies]
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 libc = "0.2"
 notify = "6"
 rusqlite = { version = "0.30", features = ["bundled"] }
