@@ -535,9 +535,15 @@ impl State {
             });
             self.ui_state.mark_dirty(self.clock);
         }
+        let returning_to_today = matches!(route, Route::Today);
         self.route = route;
         self.mobile_sidebar_open = false;
         self.status_menu_open = false;
+        if returning_to_today && !self.configured_roots().is_empty() {
+            self.cache
+                .invalidate_matching(|key| matches!(key, QueryKey::StudyToday { .. }));
+            self.ensure_today_loaded();
+        }
     }
 
     pub fn open_search(&mut self) {
