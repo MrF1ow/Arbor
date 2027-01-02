@@ -107,11 +107,16 @@ pub fn menu_overlay(state: &State, theme: &Theme) -> El {
     if !state.live_jobs.is_empty() {
         for job in &state.live_jobs {
             let job_id = job.id.clone();
-            let title = format!(
-                "Cancel {} ({})",
-                job_kind_label(&job.kind),
-                if job.queued { "queued" } else { "running" }
-            );
+            let state_word = if job.queued { "queued" } else { "running" };
+            let title = match job.course.as_deref().filter(|c| !c.is_empty()) {
+                Some(course) => format!(
+                    "Cancel {} · {} ({})",
+                    job_kind_label(&job.kind),
+                    course,
+                    state_word
+                ),
+                None => format!("Cancel {} ({})", job_kind_label(&job.kind), state_word),
+            };
             menu = menu.child(
                 row()
                     .key(format!("status-menu-cancel-{}", job.id))
