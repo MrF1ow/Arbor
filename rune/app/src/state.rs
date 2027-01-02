@@ -265,6 +265,8 @@ pub struct State {
     pub jobs: JobsState,
     pub build_full: Option<BuildFullDialog>,
     pub conflict: Option<ConflictDialog>,
+    /// What a text box edits in the frame after its dialog closed.
+    pub scratch_edit: TextEdit,
 }
 
 impl Default for State {
@@ -406,6 +408,7 @@ impl State {
             jobs: JobsState::default(),
             build_full: None,
             conflict: None,
+            scratch_edit: TextEdit::new(""),
         }
     }
 

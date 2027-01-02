@@ -10,6 +10,7 @@ pub mod status_pill;
 pub mod toasts;
 pub mod today;
 pub mod top_bar;
+pub mod widgets;
 
 use std::time::Duration;
 
