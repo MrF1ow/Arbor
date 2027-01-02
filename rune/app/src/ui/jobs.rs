@@ -239,17 +239,17 @@ fn result(state: &State, theme: &Theme, root: &str, job: &JobSummary) -> El {
         }
         "queued" => words("Queued".into(), muted),
         "failed" => {
-            let why = job.error_summary.clone();
-            words(why.unwrap_or_else(|| "Failed".into()), theme.destructive)
+            let why = job.error_summary.clone().unwrap_or_else(|| "Failed".into());
+            words(why.clone(), theme.destructive).help_when_truncated(why)
         }
         "succeeded" => words(
             duration_label(&job.started_at, job.finished_at.as_deref()),
             muted,
         ),
-        _ => words(
-            job.error_summary.clone().unwrap_or_else(|| "—".into()),
-            muted,
-        ),
+        _ => {
+            let why = job.error_summary.clone().unwrap_or_else(|| "—".into());
+            words(why.clone(), muted).help_when_truncated(why)
+        }
     }
 }
 

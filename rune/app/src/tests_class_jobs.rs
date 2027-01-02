@@ -3,9 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arbor_core::api::courses::ImportedSource;
 use arbor_core::api::jobs::ListJobsArgs;
-use arbor_core::events::{CoreEvent, JobId, SyncState, SyncStateRow};
+use arbor_core::events::{CoreEvent, SyncState, SyncStateRow};
 use arbor_core::settings::Appearance;
 use rune::Tx;
 
@@ -239,7 +238,7 @@ fn u3_6_1_range_box_enter_moves_on_then_confirms_and_esc_cancels() {
 fn u2_25_same_name_warns_before_a_replace_and_imports_the_choices() {
     let (mut s, fake) = seeded(|a| {
         a.classify_import.returns(Ok(clashes()));
-        a.import_sources.returns(Ok(Vec::<ImportedSource>::new()));
+        a.import_sources.returns(Ok(Vec::new()));
     });
     let picked: Vec<String> = clashes().into_iter().map(|c| c.path).collect();
     s.add_files(ROOT, COURSE, picked.clone());
@@ -291,7 +290,12 @@ fn u2_7_sync_conflict_opens_resolves_each_file_and_continues() {
 
 #[test]
 fn u2_7_a_sync_can_be_aborted() {
-    let (mut s, _) = seeded(|a| a.sync_abort.returns(Ok(Default::default())));
+    let (mut s, _) = seeded(|a| {
+        a.sync_abort.returns(Ok(serde_json::from_str(
+            r#"{"ok":true,"action":"aborted"}"#,
+        )
+        .unwrap()))
+    });
     s.conflicted_roots.push(ROOT.into());
     s.open_conflict(ROOT);
     s.abort_sync();
@@ -313,10 +317,9 @@ fn u5_1_job_lines_reach_the_log_and_events_open_dialogs() {
         plan: review_plan(),
     });
     assert!(s.review.is_some());
-    let _ = JobId("job-3".into());
 }
 
-fn core_state(run: &crate::core_support::Run) -> State {
+fn core_state(run: &crate::core_support::Running) -> State {
     State::with_backend(
         Arc::new(CoreBackend::new(Arc::clone(&run.core))),
         Some(Arc::clone(&run.core)),
