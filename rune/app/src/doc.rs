@@ -188,15 +188,30 @@ pub fn source_summary(source_path: Option<&str>, segments: &[Segment]) -> Option
                 .filter(|s| !s.is_empty())
                 .unwrap_or(p)
         });
-    let mut pages = HashSet::new();
-    for seg in segments {
-        if let Some((s, e)) = parse_page_range(&seg.range) {
-            for p in s..=e {
-                pages.insert(p);
+    let mut intervals: Vec<(u32, u32)> = segments
+        .iter()
+        .filter_map(|seg| parse_page_range(&seg.range))
+        .collect();
+    intervals.sort_unstable();
+    let mut count: u64 = 0;
+    let mut current: Option<(u32, u32)> = None;
+    for (s, e) in intervals {
+        match current {
+            Some((cs, ce)) if s <= ce.saturating_add(1) => {
+                current = Some((cs, ce.max(e)));
+            }
+            Some((cs, ce)) => {
+                count = count.saturating_add(u64::from(ce) - u64::from(cs) + 1);
+                current = Some((s, e));
+            }
+            None => {
+                current = Some((s, e));
             }
         }
     }
-    let count = pages.len();
+    if let Some((cs, ce)) = current {
+        count = count.saturating_add(u64::from(ce) - u64::from(cs) + 1);
+    }
     let slides = is_slide_source(source_path);
     let noun = match (slides, count) {
         (true, 1) => "slide",
@@ -879,6 +894,25 @@ mod tests {
         assert_eq!(chip_label("4-7", Some("notes.pdf")), "pages 4\u{2013}7");
         assert_eq!(chip_label("2", Some("deck.PPTX")), "slide 2");
         assert_eq!(chip_label("2-6", Some("deck.ppt")), "slides 2\u{2013}6");
+        // Wide citation ranges must not expand per-page entries in memory.
+        let wide = vec![
+            Segment {
+                range: "1-1000000000".into(),
+                label: "pages 1\u{2013}1000000000".into(),
+                start_offset: 0,
+                end_offset: 0,
+            },
+            Segment {
+                range: "500-2000000000".into(),
+                label: "pages 500\u{2013}2000000000".into(),
+                start_offset: 0,
+                end_offset: 0,
+            },
+        ];
+        assert_eq!(
+            source_summary(Some("book.pdf"), &wide).as_deref(),
+            Some("book.pdf \u{00B7} cites 2000000000 pages")
+        );
     }
 
     #[test]
