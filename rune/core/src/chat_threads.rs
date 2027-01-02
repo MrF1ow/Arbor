@@ -32,7 +32,7 @@ use std::collections::{hash_map::DefaultHasher, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -49,13 +49,39 @@ use crate::names::{validate_chat_course, validate_chat_line_role, validate_chat_
 
 static THREAD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 static CHAT_INDEX_LOCK: Mutex<()> = Mutex::new(());
+/// How many calls are waiting for [`CHAT_INDEX_LOCK`] right now.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
 
 /// The lock of every chat write in this process. One that a panic poisoned is taken over: the
 /// files it guards are only ever replaced whole, so there is nothing half done to fear.
+///
+/// It is one lock for every thread, class and library, and not one for each thread file: a class's
+/// threads share its `index.json`, which each append, rename and mode change reads and replaces
+/// whole, so a lock for each thread file alone would let one write's index undo another's. A
+/// process-wide lock also covers every way of spelling one library (a link to it, another case on
+/// a volume that ignores case), which a lock keyed by path would have to resolve first. Each write
+/// holds it for one read, one append and one replace, so the wait is short.
 fn index_lock() -> MutexGuard<'static, ()> {
-    CHAT_INDEX_LOCK
+    WAITING.fetch_add(1, Ordering::SeqCst);
+    let guard = CHAT_INDEX_LOCK
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+        .unwrap_or_else(PoisonError::into_inner);
+    WAITING.fetch_sub(1, Ordering::SeqCst);
+    guard
+}
+
+/// Holds the lock of the chat writes until the guard is dropped: for a test that decides when a
+/// write may go on.
+#[doc(hidden)]
+pub fn hold_chat_writes() -> impl Drop {
+    index_lock()
+}
+
+/// How many calls are waiting for the lock of the chat writes. For a test that must know a write
+/// has reached it.
+#[doc(hidden)]
+pub fn chat_writes_waiting() -> usize {
+    WAITING.load(Ordering::SeqCst)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,6 +91,14 @@ pub struct ThreadMeta {
     pub mode: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// A line a chat answer put in a thread's file: where its bytes end and what they are, which is
+/// what [`ChatThreads::replace_answer`] finds it by.
+#[derive(Debug, Clone)]
+pub struct SavedLine {
+    end: u64,
+    bytes: Vec<u8>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -554,6 +588,112 @@ impl ChatThreads<'_> {
         thread: &str,
         lines: &[Value],
     ) -> Result<ThreadMeta, ApiError> {
+        self.append_lines(root, course, thread, lines)
+            .map(|(entry, _)| entry)
+    }
+
+    /// The thread's entry in the class's index, for an answer that will be added to its file.
+    ///
+    /// Errors: `NotFound` "Thread not found" for a thread the index does not list; `Invalid`
+    /// "Invalid path" when its file is a link that leaves the library, where no answer could be
+    /// saved.
+    pub fn find(&self, root: &Path, course: &str, thread: &str) -> Result<ThreadMeta, ApiError> {
+        validate_thread_id(thread)?;
+        let chat = self.open(root, course)?;
+        self.ensure_migrated(&chat)?;
+        let _guard = index_lock();
+        let entry = Self::read_index(&chat.index_file()?)?
+            .threads
+            .into_iter()
+            .find(|entry| entry.id == thread)
+            .ok_or_else(thread_not_found)?;
+        chat.thread_file(thread)?;
+        Ok(entry)
+    }
+
+    /// Adds the one line of a chat answer, as [`ChatThreads::append`] does, and says where it went
+    /// so that [`ChatThreads::replace_answer`] can put another in its place.
+    pub fn append_answer(
+        &self,
+        root: &Path,
+        course: &str,
+        thread: &str,
+        line: &Value,
+    ) -> Result<(ThreadMeta, SavedLine), ApiError> {
+        let bytes = line_bytes(line)?;
+        let (entry, end) = self.append_lines(root, course, thread, std::slice::from_ref(line))?;
+        Ok((entry, SavedLine { end, bytes }))
+    }
+
+    /// Puts `line` where `saved` is in the thread's file, under the same lock as every other write,
+    /// and leaves the lines before and after it, and the index, as they are. When `saved` is no
+    /// longer where it was (the file changed since) the same bytes are looked for from the end of
+    /// the file, and when they are not there `line` is added as a new last line. The file is
+    /// replaced whole, so a failure leaves it as it was.
+    ///
+    /// Errors: `NotFound` "Thread not found" for a thread the index no longer lists, `Io` for the
+    /// system's failure.
+    pub fn replace_answer(
+        &self,
+        root: &Path,
+        course: &str,
+        thread: &str,
+        saved: &SavedLine,
+        line: &Value,
+    ) -> Result<SavedLine, ApiError> {
+        validate_thread_id(thread)?;
+        validate_chat_line_role(line)?;
+        let chat = self.open(root, course)?;
+        self.ensure_migrated(&chat)?;
+        let _guard = index_lock();
+        if !Self::read_index(&chat.index_file()?)?
+            .threads
+            .iter()
+            .any(|entry| entry.id == thread)
+        {
+            return Err(thread_not_found());
+        }
+        let path = chat.thread_file(thread)?;
+        let current = fs::read(&path).map_err(io_text)?;
+        let new_bytes = line_bytes(line)?;
+        let old = saved.bytes.as_slice();
+        let start = usize::try_from(saved.end)
+            .ok()
+            .and_then(|end| end.checked_sub(old.len()))
+            .filter(|start| current.get(*start..*start + old.len()) == Some(old))
+            .or_else(|| current.windows(old.len()).rposition(|window| window == old));
+        let mut next = Vec::with_capacity(current.len() + new_bytes.len() + 1);
+        let end = match start {
+            Some(start) => {
+                next.extend_from_slice(&current[..start]);
+                next.extend_from_slice(&new_bytes);
+                let end = next.len();
+                next.extend_from_slice(&current[start + old.len()..]);
+                end
+            }
+            None => {
+                next.extend_from_slice(&current);
+                if !current.is_empty() && !current.ends_with(b"\n") {
+                    next.push(b'\n');
+                }
+                next.extend_from_slice(&new_bytes);
+                next.len()
+            }
+        };
+        atomic_file::replace(&path, &next)?;
+        Ok(SavedLine {
+            end: end as u64,
+            bytes: new_bytes,
+        })
+    }
+
+    fn append_lines(
+        &self,
+        root: &Path,
+        course: &str,
+        thread: &str,
+        lines: &[Value],
+    ) -> Result<(ThreadMeta, u64), ApiError> {
         validate_thread_id(thread)?;
         for line in lines {
             validate_chat_line_role(line)?;
@@ -581,13 +721,14 @@ impl ChatThreads<'_> {
         entry.updated_at = self.now();
         fs::create_dir_all(&course_dir).map_err(io_text)?;
         let added = atomic_file::append(&chat.thread_file(thread)?, &bytes)?;
+        let end = added.end();
         index.threads[position] = entry.clone();
         if let Err(error) = Self::write_index(&course_dir, &index) {
             // A line with no index entry would show up nowhere and then be written again.
             let _ = added.undo();
             return Err(error);
         }
-        Ok(entry)
+        Ok((entry, end))
     }
 
     fn change(

@@ -44,15 +44,17 @@
 //!
 //! # Quitting
 //!
-//! [`JobRunner::stop_for_quit`] tells the running jobs to stop and leaves the queue alone: it
-//! writes to no database, so a locked one can't hold up the quit. After it a job that is released
-//! ends cancelled without starting, on its own thread; one that is never released keeps its waiting
-//! row, which the next start closes. The quit raises that flag itself before it asks anything
-//! ([`JobRunner::refuse_starts`]), so a job that is released while the asking is stuck on a lock
-//! ends the same way. And no owed sync starts: a sync that is running goes on, one that has not
-//! begun is left for the next start. Its `sync-owed` file in the library stays where it is and the
-//! hub is not told the sync was done. The sync a commit owed only in the hub's memory is lost with
-//! the quit, as in v0.6.3; the next commit or Sync now makes it up.
+//! [`JobRunner::stop_for_quit`] tells the running jobs to stop and leaves the queue alone: it writes
+//! to no database, so a locked one can't hold up the quit. After it a job that is released ends
+//! cancelled without starting, on its own thread, and so does one that was released before and has
+//! not been announced as started yet (it looks at the flag again once its row is marked started);
+//! one that is never released keeps its waiting row, which the next start closes. The quit raises
+//! that flag itself before it asks anything ([`JobRunner::refuse_starts`]), so a job that is
+//! released while the asking is stuck on a lock ends the same way. And no owed sync starts: a sync
+//! that is running goes on, one that has not begun is left for the next start. Its `sync-owed` file
+//! in the library stays where it is and the hub is not told the
+//! sync was done. The sync a commit owed only in the hub's memory is lost with the quit, as in
+//! v0.6.3; the next commit or Sync now makes it up.
 //!
 //! The bridge's shutdown is the last step of a quit. A job it cuts short, by killing its worker
 //! or by refusing or killing its `commit-written`, ends cancelled with no notification, whether
@@ -68,14 +70,14 @@
 //! sync belongs to no job, but its events must keep their place among the hub's own `SyncState`
 //! events, and an event given to the sink any other way could overtake one still in the outbox.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::auth_cache::AuthCache;
 use crate::config::Notifier;
@@ -87,8 +89,8 @@ use crate::job_args::{
     owed_sync_args, plan_file_path, update_plan_json, update_sub_args, GenerateArgs,
 };
 use crate::job_hub::{
-    operation_for, queue_reason, queued_line, started_event, CancelOutcome, JobHub, Next,
-    QueueReason,
+    operation_for, queue_reason, queued_line, started_event, CancelOutcome, JobHub, ManualSync,
+    Next, QueueReason,
 };
 use crate::job_lines::{Limits, LineWriter};
 use crate::job_rows::RowStatus;
@@ -142,6 +144,15 @@ pub struct JobRunner {
     inner: Arc<Inner>,
 }
 
+/// A library that left the settings: the name the settings gave it, and the name the disk gives
+/// its folder (links resolved), which a job of it may go by as well, and the number of the save
+/// that dropped it (see [`JobRunner::leave`]).
+struct Gone {
+    library: PathBuf,
+    resolved: PathBuf,
+    landed: u64,
+}
+
 struct Inner {
     hub: Arc<JobHub>,
     bridge: PythonBridge,
@@ -157,6 +168,13 @@ struct Inner {
     quitting: AtomicBool,
     /// The jobs the quit cancelled; their end is not notified.
     quit_cancelled: Mutex<HashSet<String>>,
+    /// The libraries that left the settings, by the name their jobs go by (a `Path`, so that the
+    /// spelling of a trailing separator does not matter), each with the name the settings gave
+    /// the library that left, the name the disk gives its folder and the number of the save that
+    /// dropped it: a job of one that is released ends cancelled without starting, and the owed
+    /// sync of one is not run. Held for one read or one write of the map, never with another
+    /// lock.
+    left: Mutex<HashMap<PathBuf, Gone>>,
     /// How many job and sync threads this runner has started and not seen end.
     live: Mutex<usize>,
     /// Signalled when `live` falls to 0.
@@ -215,6 +233,7 @@ impl JobRunner {
                 gate: Mutex::new(()),
                 quitting: AtomicBool::new(false),
                 quit_cancelled: Mutex::new(HashSet::new()),
+                left: Mutex::new(HashMap::new()),
                 live: Mutex::new(0),
                 idle: Condvar::new(),
             }),
@@ -365,6 +384,96 @@ impl JobRunner {
         }
     }
 
+    /// The library the settings name `library`, whose folder the disk names `resolved`, left the
+    /// settings in the save numbered `landed` (the order in which saves landed), and its jobs go
+    /// by the name `root`: no job of it starts and no owed sync of it runs from now on, until
+    /// [`JobRunner::rejoin`]. A name that is marked already keeps the mark of the higher number,
+    /// with that save's own names: a save that marks late, after a newer one has marked the same
+    /// name, leaves the newer mark as it is.
+    pub fn leave(&self, root: &Path, library: &Path, resolved: &Path, landed: u64) {
+        let mut left = locked(&self.inner.left);
+        if left.get(root).is_some_and(|there| there.landed > landed) {
+            return;
+        }
+        left.insert(
+            root.to_path_buf(),
+            Gone {
+                library: library.to_path_buf(),
+                resolved: resolved.to_path_buf(),
+                landed,
+            },
+        );
+    }
+
+    /// The library `name` names is in the settings: every mark that goes by that name, and every
+    /// mark made for a library the settings named that, or whose folder the disk names that, is
+    /// taken back, and its jobs and its syncs go on as any library's do. Only the marks of the
+    /// save numbered `up_to` and of the ones before it are taken back: a newer save may have
+    /// dropped the library again, and what it marked stands. It asks the disk nothing, as the
+    /// settings are locked while it runs.
+    pub fn rejoin(&self, name: &Path, up_to: u64) {
+        locked(&self.inner.left).retain(|root, gone| {
+            gone.landed > up_to || (root != name && gone.library != name && gone.resolved != name)
+        });
+    }
+
+    /// Whether any library is marked as left.
+    pub fn has_left(&self) -> bool {
+        !locked(&self.inner.left).is_empty()
+    }
+
+    fn is_left(&self, root: &Path) -> bool {
+        locked(&self.inner.left).contains_key(root)
+    }
+
+    /// Cancels every job, waiting or running, of the libraries `is_it` says are gone (it answers
+    /// with the name the settings gave the library that left and the name the disk gives its
+    /// folder, or `None`), and marks each name those jobs go by as left (see
+    /// [`JobRunner::leave`]). Returns how many jobs it told to end. A waiting job ends cancelled
+    /// at once; a running one is told to stop as [`JobRunner::cancel`] tells it: its worker looks
+    /// at the cancel file between sources, so a commit that has begun is finished and the job then
+    /// ends cancelled. `is_it` may ask the disk: no lock is held while it runs. Asked once more
+    /// just before each cancel with the name the settings gave the library, `still_gone` keeps a
+    /// library that came back in the meantime from losing a job: the marks this made for it, and
+    /// the older ones, are taken back, and a newer save's stand. `landed` is the number of the
+    /// save that dropped the libraries.
+    ///
+    /// The names the jobs of a library go by that the caller knows (the settings' own and the
+    /// disk's) are marked by the caller before this lists the tickets, so that a job made after the
+    /// list is read is already marked. What this marks is a job's name that the caller does not
+    /// know, which only an existing ticket shows.
+    pub fn cancel_left(
+        &self,
+        is_it: &dyn Fn(&Path) -> Option<(PathBuf, PathBuf)>,
+        still_gone: &dyn Fn(&Path) -> bool,
+        landed: u64,
+    ) -> usize {
+        let hub = &self.inner.hub;
+        let mut tickets = hub.queued_tickets();
+        tickets.extend(hub.read(|sched| {
+            sched
+                .running_ids()
+                .iter()
+                .filter_map(|id| sched.running_ticket(id))
+                .collect::<Vec<_>>()
+        }));
+        let mut told = 0;
+        for ticket in tickets {
+            let root = Path::new(ticket.scope.root());
+            let Some((library, resolved)) = is_it(root) else {
+                continue;
+            };
+            self.leave(root, &library, &resolved, landed);
+            if !still_gone(&library) {
+                self.rejoin(&library, landed);
+                continue;
+            }
+            self.cancel(&ticket.id);
+            told += 1;
+        }
+        told
+    }
+
     /// Tells every running job to stop because the app is quitting. A job released after this ends
     /// cancelled without starting, and one that still waits when the app has gone is closed at the
     /// next start. None of them is notified. Writes to no database.
@@ -431,6 +540,16 @@ impl JobRunner {
 
     // --- one job ---------------------------------------------------------------------------
 
+    /// Ends `job` cancelled without starting, and says so, when a quit has begun.
+    fn ended_by_quit(&self, job: &mut RunningJob) -> bool {
+        if !self.inner.quitting.load(Ordering::SeqCst) {
+            return false;
+        }
+        locked(&self.inner.quit_cancelled).insert(job.ticket.id.clone());
+        job.finish(JobStatus::Cancelled, -1, Some(CANCELLED_BEFORE_START), None);
+        true
+    }
+
     fn run(&self, job: &mut RunningJob) {
         let inner = &self.inner;
         let ticket = job.ticket.clone();
@@ -443,8 +562,11 @@ impl JobRunner {
             );
             return;
         };
-        if inner.quitting.load(Ordering::SeqCst) {
-            locked(&inner.quit_cancelled).insert(ticket.id.clone());
+        if self.ended_by_quit(job) {
+            return;
+        }
+        // A job the hub released after its library left the settings never begins.
+        if self.is_left(Path::new(job.root())) {
             job.finish(JobStatus::Cancelled, -1, Some(CANCELLED_BEFORE_START), None);
             return;
         }
@@ -471,6 +593,11 @@ impl JobRunner {
                 "jobs",
                 &format!("could not mark job {} started: {error}", ticket.id),
             );
+        }
+        // The row's mark may have waited for a database another connection held, and a quit can
+        // have begun in that time.
+        if self.ended_by_quit(job) {
+            return;
         }
         inner.hub.emit(started_event(&ticket, spec.course()));
         match spec {
@@ -637,7 +764,7 @@ impl JobRunner {
             Err(error) => {
                 // A worker that couldn't start still ends the job, with its reason as its last
                 // line.
-                let line = json!({ "type": "error", "message": error.message }).to_string();
+                let line = json!({ "message": error.message, "type": "error" }).to_string();
                 tracker.see(&line, &label);
                 self.show(&ticket, &writer, &line);
                 (-1, line)
@@ -771,6 +898,36 @@ impl JobRunner {
     }
 }
 
+/// What Sync now did.
+#[derive(Debug)]
+pub enum ManualRun {
+    /// Jobs run or wait in the library, or it is held: the sync is owed and runs when they end.
+    Deferred { running: usize },
+    /// The library was held for the sync and the worker was asked: its answer, as the bridge gave
+    /// it. The hub has been told how the sync ended, whatever it was.
+    Ran(Result<Value, ApiError>),
+}
+
+impl JobRunner {
+    /// Sync now of the library `root` (the key the hub knows it by): an idle library is held for the
+    /// sync, the worker syncs it, and the hub is told how that ended before the answer is given, so
+    /// that what waited for the sync starts. A worker that fails, is cancelled by the quit or can't
+    /// be started ends the sync as failed, and a sync that panics does too (the held library lets
+    /// itself go when it is dropped), so the library is never left held.
+    ///
+    /// Errors: `Busy` while the library is held for a conflict (Continue or Abort comes first).
+    pub fn sync_now(&self, root: &str) -> Result<ManualRun, ApiError> {
+        match self.inner.hub.begin_manual_sync(root) {
+            ManualSync::Deferred { running } => Ok(ManualRun::Deferred { running }),
+            ManualSync::Refused(message) => Err(ApiError::busy(message)),
+            ManualSync::Begun => {
+                let held = HeldSync::new(self.clone(), root.to_string());
+                Ok(ManualRun::Ran(held.run_manual()))
+            }
+        }
+    }
+}
+
 struct StudyJob {
     root: String,
     course: String,
@@ -893,12 +1050,22 @@ impl HeldSync {
             self.ended = true;
             return;
         }
+        // The library left the settings: nothing of it runs. The sync is left owed, and the hold
+        // is let go as this is dropped.
+        if runner.is_left(Path::new(&self.root)) {
+            return;
+        }
         let args = owed_sync_args(&self.root, kind);
-        let result = runner
-            .inner
-            .bridge
-            .run_json(&args, worker_deadline(&args))
-            .map_err(|error: ApiError| error.message);
+        let result = runner.inner.bridge.run_json(&args, worker_deadline(&args));
+        if let Err(error) = &result {
+            // A sync the bridge refused (the library's remote isn't an allowed address) never
+            // started a worker, so the library keeps its `sync-owed` marker. The reason is put in
+            // the log here; the address in it has its user name and password hidden.
+            if error.kind == ErrorKind::Invalid {
+                runner.inner.log.log(Level::Warn, "sync", &error.message);
+            }
+        }
+        let result = result.map_err(|error: ApiError| error.message);
         hub.note_worker_result(&self.root, result.as_ref().is_ok_and(reports_sync_conflict));
         let run = classify_sync_result(result);
         let root = PathBuf::from(&self.root);
@@ -916,6 +1083,18 @@ impl HeldSync {
             });
         }
         self.end(run.outcome);
+    }
+
+    /// Runs the sync the user asked for and gives the worker's answer. The UI is told by that
+    /// answer, so no line is shown for it; a conflict holds the library and any other end releases
+    /// it, as for an owed sync.
+    fn run_manual(mut self) -> Result<Value, ApiError> {
+        let runner = self.runner.clone();
+        let args = owed_sync_args(&self.root, SyncKind::Manual);
+        let result = runner.inner.bridge.run_json(&args, worker_deadline(&args));
+        let run = classify_sync_result(result.clone().map_err(|error| error.message));
+        self.end(run.outcome);
+        result
     }
 
     fn end(&mut self, outcome: SyncOutcome) {

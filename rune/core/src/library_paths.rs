@@ -48,11 +48,32 @@ fn leads_nowhere(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
 
+/// Whether a folder on the way to `relative` (the nearest one that is there) is a link that leads
+/// out of the library, or to nothing. A file that is missing under such a folder is not "not
+/// there": the library has no say over what is in that folder, and it is not looked at.
+fn leaves_through_a_parent(canon_root: &Path, root: &Path, relative: &Path) -> bool {
+    let mut ancestor = root.join(relative);
+    while let Some(parent) = ancestor.parent().map(Path::to_path_buf) {
+        ancestor = parent;
+        match ancestor.canonicalize() {
+            Ok(resolved) => return !resolved.starts_with(canon_root),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if leads_nowhere(&ancestor) {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    true
+}
+
 /// `relative` (inside `root`) as the file it leads to, links followed.
 ///
 /// Errors: `Invalid` "Invalid path" for an absolute path, a `.`, `..` or empty part, a library
 /// folder that can't be resolved, anything that leads out of the library or can't be looked at;
-/// `NotFound` "File not found: <relative>" when nothing is there.
+/// `NotFound` "File not found: <relative>" when nothing is there, and nothing on the way to it is a
+/// link out of the library.
 pub fn resolve_in_root(root: &Path, relative: impl AsRef<Path>) -> Result<PathBuf, ApiError> {
     let relative = relative.as_ref();
     if !only_normal_components(relative) {
@@ -63,7 +84,9 @@ pub fn resolve_in_root(root: &Path, relative: impl AsRef<Path>) -> Result<PathBu
         Ok(path) => path,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             // A link whose target is gone leads nowhere, which is not "the file isn't there".
-            if leads_nowhere(&root.join(relative)) {
+            if leads_nowhere(&root.join(relative))
+                || leaves_through_a_parent(&canon_root, root, relative)
+            {
                 return Err(invalid());
             }
             return Err(ApiError::not_found(format!(

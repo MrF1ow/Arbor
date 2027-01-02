@@ -278,8 +278,8 @@ fn replace_lecture_writes_its_reset_row_at_the_bridges_time() {
     for serve in WAYS {
         let home = Home::new();
         let library = home.library();
-        // The worker checks a deck it removes cards from against its whole schema; this one only
-        // has what the other tests read.
+        // The deck of this library only has what the other tests read, not a whole one, so it is
+        // taken away.
         std::fs::remove_file(library.root.join(COURSE).join("study/flashcards.json")).unwrap();
         let replace = |instant: &str, extra: &[&str]| {
             let mut sub = args(&[

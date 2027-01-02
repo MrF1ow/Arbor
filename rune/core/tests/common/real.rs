@@ -12,6 +12,14 @@ use super::Scratch;
 /// The provider CLIs the worker looks for.
 pub const CLIS: [&str; 3] = ["claude", "codex", "grok"];
 
+/// The folder of the Python project, which the worker runs from (`uv run --project`).
+pub fn worker_project() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../python")
+        .canonicalize()
+        .expect("the Python project is next to the Rust one")
+}
+
 pub struct Home {
     pub scratch: Scratch,
     /// The folder the worker gets as `HOME`; the stand-ins are in its `.local/bin`.
@@ -45,7 +53,12 @@ impl Home {
 
     /// A new library under the scratch folder.
     pub fn library(&self) -> Library {
-        Library::new(&self.scratch.dir.path().join("library"))
+        self.library_named("library")
+    }
+
+    /// A new library with its own folder name under the scratch folder, for a test that needs two.
+    pub fn library_named(&self, name: &str) -> Library {
+        Library::new(&self.scratch.dir.path().join(name))
     }
 }
 
@@ -70,6 +83,7 @@ impl Library {
             .status()
             .expect("git runs");
         assert!(status.success());
+        super::stop_background_git(root);
         let course = root.join(COURSE);
         for dir in ["study", "digests", "sources"] {
             fs::create_dir_all(course.join(dir)).unwrap();

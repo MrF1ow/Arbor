@@ -908,3 +908,192 @@ fn adding_no_lines_leaves_a_half_line_as_it_is() {
         .unwrap();
     assert_eq!(fs::read_to_string(&file).unwrap(), "{\"role\":\"us");
 }
+
+// ---- the line of a chat answer ------------------------------------------------------------
+
+fn assistant(content: &str) -> Value {
+    json!({"ts": "2026-10-17T12:00:01.000Z", "role": "assistant", "mode": "ask", "content": content,
+        "supported": false, "citations": []})
+}
+
+fn thread_file(lib: &Lib, thread: &str) -> std::path::PathBuf {
+    lib.chat_dir("Biology").join(format!("{thread}.jsonl"))
+}
+
+#[test]
+fn find_gives_the_entry_the_index_lists_and_not_found_for_any_other() {
+    let lib = lib();
+    let made = chats(&lib).create(&lib.root, "Biology", "ask").unwrap();
+    assert_eq!(
+        chats(&lib).find(&lib.root, "Biology", &made.id).unwrap(),
+        made
+    );
+    let error = chats(&lib)
+        .find(&lib.root, "Biology", "t-20261222T101112Z-abcdef")
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::NotFound, "Thread not found")
+    );
+    assert_eq!(
+        chats(&lib)
+            .find(&lib.root, "Biology", "x")
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    // Looking changes nothing: no file was made for the class nobody asked about.
+    assert!(!lib.chat_dir("Chemistry").exists());
+    assert!(chats(&lib).find(&lib.root, "Chemistry", &made.id).is_err());
+    assert!(!lib.chat_dir("Chemistry").exists());
+}
+
+#[test]
+fn an_answer_line_is_added_like_any_other_and_the_index_follows() {
+    let lib = lib();
+    let made = chats(&lib).create(&lib.root, "Biology", "ask").unwrap();
+    chats(&lib)
+        .append(&lib.root, "Biology", &made.id, &[user("Why?")])
+        .unwrap();
+    let (entry, _saved) = chats(&lib)
+        .append_answer(&lib.root, "Biology", &made.id, &assistant("Because."))
+        .unwrap();
+    assert_eq!(entry.title, "Why?");
+    let lines = chats(&lib).read(&lib.root, "Biology", &made.id).unwrap();
+    assert_eq!(lines, [user("Why?"), assistant("Because.")]);
+    assert_eq!(
+        chats(&lib).list(&lib.root, "Biology").unwrap()[0].updated_at,
+        entry.updated_at
+    );
+    // The line is v0.6.3's: the keys in alphabetical order, one line, a newline at its end.
+    let text = fs::read_to_string(thread_file(&lib, &made.id)).unwrap();
+    assert!(text.ends_with(
+        "{\"citations\":[],\"content\":\"Because.\",\"mode\":\"ask\",\"role\":\"assistant\",\
+         \"supported\":false,\"ts\":\"2026-10-17T12:00:01.000Z\"}\n"
+    ));
+}
+
+#[test]
+fn a_saved_answer_is_replaced_where_it_is_and_the_lines_around_it_and_the_index_stay() {
+    let lib = lib();
+    let made = chats(&lib).create(&lib.root, "Biology", "ask").unwrap();
+    chats(&lib)
+        .append(&lib.root, "Biology", &made.id, &[user("Why?")])
+        .unwrap();
+    let (_entry, saved) = chats(&lib)
+        .append_answer(
+            &lib.root,
+            "Biology",
+            &made.id,
+            &assistant("Because (cut short)"),
+        )
+        .unwrap();
+    // The window adds a line after the answer and the user renames the thread.
+    chats(&lib)
+        .append(&lib.root, "Biology", &made.id, &[user("And?")])
+        .unwrap();
+    chats(&lib)
+        .rename(&lib.root, "Biology", &made.id, "Renamed")
+        .unwrap();
+    let index = fs::read(lib.chat_dir("Biology").join("index.json")).unwrap();
+    let again = chats(&lib)
+        .replace_answer(
+            &lib.root,
+            "Biology",
+            &made.id,
+            &saved,
+            &assistant("Because, fully."),
+        )
+        .unwrap();
+    assert_eq!(
+        chats(&lib).read(&lib.root, "Biology", &made.id).unwrap(),
+        [user("Why?"), assistant("Because, fully."), user("And?")]
+    );
+    assert_eq!(
+        fs::read(lib.chat_dir("Biology").join("index.json")).unwrap(),
+        index
+    );
+    // What it gives back finds the line again, now that it is a different length.
+    chats(&lib)
+        .replace_answer(&lib.root, "Biology", &made.id, &again, &assistant("Third."))
+        .unwrap();
+    assert_eq!(
+        chats(&lib).read(&lib.root, "Biology", &made.id).unwrap(),
+        [user("Why?"), assistant("Third."), user("And?")]
+    );
+    assert!(leftovers(&lib.chat_dir("Biology")).is_empty());
+}
+
+#[test]
+fn a_saved_answer_that_moved_is_found_by_its_bytes_and_one_that_is_gone_is_added() {
+    let lib = lib();
+    let made = chats(&lib).create(&lib.root, "Biology", "ask").unwrap();
+    let (_entry, saved) = chats(&lib)
+        .append_answer(&lib.root, "Biology", &made.id, &assistant("Old"))
+        .unwrap();
+    // A line is put in front of it: the saved place is no longer its place.
+    let file = thread_file(&lib, &made.id);
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, format!("{}\n{text}", user("In front"))).unwrap();
+    let moved = chats(&lib)
+        .replace_answer(&lib.root, "Biology", &made.id, &saved, &assistant("New"))
+        .unwrap();
+    assert_eq!(
+        chats(&lib).read(&lib.root, "Biology", &made.id).unwrap(),
+        [user("In front"), assistant("New")]
+    );
+    // The line is gone altogether (the file was cut back): the new one is the last line.
+    fs::write(&file, format!("{}\n", user("Only this"))).unwrap();
+    chats(&lib)
+        .replace_answer(&lib.root, "Biology", &made.id, &moved, &assistant("Again"))
+        .unwrap();
+    assert_eq!(
+        chats(&lib).read(&lib.root, "Biology", &made.id).unwrap(),
+        [user("Only this"), assistant("Again")]
+    );
+}
+
+#[test]
+fn replacing_an_answer_of_a_thread_that_is_gone_is_not_found_and_writes_nothing() {
+    let lib = lib();
+    let made = chats(&lib).create(&lib.root, "Biology", "ask").unwrap();
+    let (_entry, saved) = chats(&lib)
+        .append_answer(&lib.root, "Biology", &made.id, &assistant("Old"))
+        .unwrap();
+    chats(&lib).delete(&lib.root, "Biology", &made.id).unwrap();
+    let before = files::tree(&lib.chat_dir("Biology"));
+    let error = chats(&lib)
+        .replace_answer(&lib.root, "Biology", &made.id, &saved, &assistant("New"))
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (ErrorKind::NotFound, "Thread not found")
+    );
+    assert_eq!(files::tree(&lib.chat_dir("Biology")), before);
+}
+
+#[test]
+fn an_answer_line_that_is_not_a_chat_line_is_refused_before_a_file_is_touched() {
+    let lib = lib();
+    let made = chats(&lib).create(&lib.root, "Biology", "ask").unwrap();
+    let (_entry, saved) = chats(&lib)
+        .append_answer(&lib.root, "Biology", &made.id, &assistant("Old"))
+        .unwrap();
+    let before = fs::read(thread_file(&lib, &made.id)).unwrap();
+    let bad = json!({"role": "system", "content": "x"});
+    assert_eq!(
+        chats(&lib)
+            .append_answer(&lib.root, "Biology", &made.id, &bad)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        chats(&lib)
+            .replace_answer(&lib.root, "Biology", &made.id, &saved, &bad)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    assert_eq!(fs::read(thread_file(&lib, &made.id)).unwrap(), before);
+}

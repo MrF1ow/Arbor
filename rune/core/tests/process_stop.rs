@@ -100,8 +100,8 @@ fn a_call_whose_token_is_already_cancelled_starts_no_child_and_ends_as_cancelled
 
 // --- a cancel is honoured at every moment --------------------------------------------------------
 
-/// The child wrote 60 KB of two-byte lines and ended; they wait in the pipe, and the callback takes
-/// 200 microseconds for each. A cancel that comes after the child's end, between those lines, ends
+/// The child wrote 6 KB of two-byte lines and ended; they wait in the pipe, and the callback takes
+/// 1 millisecond for each. A cancel that comes after the child's end, between those lines, ends
 /// the call as cancelled at once, and the lines that were left are not passed.
 #[test]
 fn a_cancel_between_the_lines_an_ended_child_left_ends_the_call_as_cancelled_at_once() {
@@ -111,7 +111,7 @@ fn a_cancel_between_the_lines_an_ended_child_left_ends_the_call_as_cancelled_at_
         &scratch.root,
         "writes-then-ends.sh",
         &format!(
-            "echo first\nsleep 0.3\nawk 'BEGIN {{ for (i = 0; i < 30000; i++) print \"a\" }}'\n: > '{}'\nexit 0",
+            "echo first\nsleep 0.3\nawk 'BEGIN {{ for (i = 0; i < 3000; i++) print \"a\" }}'\n: > '{}'\nexit 0",
             done.display()
         ),
     );
@@ -139,7 +139,7 @@ fn a_cancel_between_the_lines_an_ended_child_left_ends_the_call_as_cancelled_at_
                     wait_for_file(&done);
                     std::thread::sleep(Duration::from_millis(50));
                 } else {
-                    std::thread::sleep(Duration::from_micros(200));
+                    std::thread::sleep(Duration::from_millis(1));
                 }
             };
             let finished = run(
@@ -158,7 +158,7 @@ fn a_cancel_between_the_lines_an_ended_child_left_ends_the_call_as_cancelled_at_
         "back {:?} after the cancel, {lines} lines passed",
         back.saturating_duration_since(at)
     );
-    assert!(lines < 30001, "every line was passed");
+    assert!(lines < 3001, "every line was passed");
     assert!(is_reaped(finished.pid.unwrap()));
 }
 

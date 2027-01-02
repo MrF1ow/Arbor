@@ -30,6 +30,7 @@ use notify::event::{DataChange, ModifyKind};
 use notify::{Event, EventKind};
 use serde_json::{json, Map};
 
+use crate::common::files::test_git;
 use crate::common::standin::{sh, with_sh_worker};
 use crate::common::{library_in, test_config, Scratch};
 
@@ -325,6 +326,13 @@ pub struct Setup {
     /// Whether the persistent `serve` worker runs. Off for most tests, which want every call to be
     /// a one-shot worker they can count; on for a test of what the quit does to the `serve` worker.
     pub serve: bool,
+    /// The longest any call of the worker may take, when a test ends one that never answers.
+    pub deadline_cap: Option<Duration>,
+    /// What Core dates its writes by, when not the one fixed time.
+    pub clock: Option<Arc<dyn arbor_core::Clock>>,
+    /// What Core sends its events to, when not the recorder: a test of a window that is gone gives
+    /// one that drops them.
+    pub sink: Option<Arc<dyn EventSink>>,
 }
 
 impl Setup {
@@ -345,7 +353,28 @@ impl Setup {
             secret_store: None,
             notifier: None,
             serve: false,
+            deadline_cap: None,
+            clock: None,
+            sink: None,
         }
+    }
+
+    /// Core sends its events to `sink` and not to the recorder, which then stays empty.
+    pub fn with_sink(mut self, sink: Arc<dyn EventSink>) -> Setup {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// Core dates what it writes by `clock`: one that steps lets a test order writes by their time.
+    pub fn with_clock(mut self, clock: Arc<dyn arbor_core::Clock>) -> Setup {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// No call of the worker may take longer than `cap`: a worker that never answers ends at it.
+    pub fn with_deadline_cap(mut self, cap: Duration) -> Setup {
+        self.deadline_cap = Some(cap);
+        self
     }
 
     /// The persistent `serve` worker runs, as it does in the app: Core starts it ahead of the first
@@ -480,12 +509,21 @@ impl Setup {
         let body = format!("here='{}'\n{}", self.scratch.root.display(), self.worker);
         let program = sh(&self.scratch.root, "worker", &body);
         let mut config = test_config(&self.scratch, events.clone());
+        if let Some(sink) = self.sink {
+            config.sink = sink;
+        }
         let bridge = with_sh_worker(PythonBridge::for_test(&self.scratch.decoy_home), &program);
         config.python = if self.serve {
             bridge
         } else {
             bridge.without_serve()
         };
+        if let Some(cap) = self.deadline_cap {
+            config.python = config.python.with_deadline_cap(cap);
+        }
+        if let Some(clock) = self.clock {
+            config.clock = clock;
+        }
         let bridge = config.python.clone();
         if let Some(notifier) = self.notifier {
             config.notifier = notifier;
@@ -527,6 +565,10 @@ impl Setup {
                 panic!("a test of dictation uses the fake watcher")
             }
         };
+        // Core names the active library once as it starts, and the library is held for a moment
+        // while it does: a test that acts on the library right away would be refused as busy. The
+        // wait is bounded, for a stand-in that answers nothing.
+        let _ = core.wait_follow_ups_settled(Duration::from_secs(5));
         Ok((self.scratch, events, secrets, core, bridge))
     }
 }
@@ -656,6 +698,21 @@ pub fn make_repository(root: &Path, email: Option<&str>) {
     set_email(root, email);
 }
 
+/// Gives the library a sync remote in the scratch folder and the remote-tracking branch
+/// `arbor/main`, which a conflict that a sync left names.
+pub fn add_sync_branch(scratch: &Scratch, root: &Path) {
+    let git = |args: &[&str]| {
+        let out = test_git(scratch).run(Some(root), args, &[]).unwrap();
+        assert!(out.success(), "git {args:?}: {}", out.stderr_lossy());
+        out.stdout_lossy().trim().to_string()
+    };
+    let address = scratch.root.join("remote.git").display().to_string();
+    git(&["remote", "add", "arbor", &address]);
+    // The branch only has to be there: an empty tree stands in for its commit.
+    let tree = git(&["mktree"]);
+    git(&["update-ref", "refs/remotes/arbor/main", &tree]);
+}
+
 /// Sets the library's own `user.email`, or leaves it without one.
 pub fn set_email(root: &Path, email: Option<&str>) {
     let text = match email {
@@ -663,7 +720,7 @@ pub fn set_email(root: &Path, email: Option<&str>) {
             format!("[core]\n\trepositoryformatversion = 0\n[user]\n\temail = {email}\n")
         }
         None => "[core]\n\trepositoryformatversion = 0\n".to_string(),
-    };
+    } + crate::common::NO_BACKGROUND_GIT;
     fs::write(root.join(".git").join("config"), text).unwrap();
 }
 

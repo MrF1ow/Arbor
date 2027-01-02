@@ -29,6 +29,18 @@
 //! longer the active one), the start of the Python worker, and the sign-in refresh. None of them
 //! is waited for.
 //!
+//! # What Core does by itself
+//!
+//! One more thread takes the events of the jobs and the libraries, one at a time, in the order they
+//! arrive: it starts the flashcards and the quiz that follow an Update, and names the sources of a
+//! library at start, the first time a library is the active one, and each time it goes from busy
+//! to idle after a job ran in it (see the [`follow_up`] module). It is the only writer of the
+//! state it keeps, and its input is an unbounded channel, so handing it an event never blocks the
+//! hub, the watch, the sink's caller or the window's thread. The slow part of each event (a
+//! sign-in check, a read of a library file, a call of the worker) runs on a helper thread of its
+//! own. This thread is not counted in [`Core::background_threads`]; [`Core::shutdown`] waits for
+//! it with the others.
+//!
 //! # Caches
 //!
 //! Core keeps three: the settings (re-read when the file's modified time or size changes), the git
@@ -55,15 +67,21 @@
 //! watcher whose setup never answers, or the thread that asks the jobs to stop, stuck on a lock
 //! of a library) is still counted.
 
+mod auto_name;
+mod auto_update;
 mod caches;
+mod chat;
+mod follow_up;
+mod grades;
 mod quit;
 mod signin;
 mod watch;
+mod watch_ignore;
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{Builder, JoinHandle};
 use std::time::Duration;
@@ -71,17 +89,24 @@ use std::time::Duration;
 use serde_json::Value;
 
 pub use caches::markdown_title;
-pub use quit::{CLOSE_WAIT, JOB_END_WAIT};
+pub use quit::{CLOSE_WAIT, JOB_END_WAIT, SAVE_WAIT};
 pub use signin::SignInCheck;
 pub use watch::{WatchFeed, WatchSetup};
 
 use caches::{DigestTitles, DropTitlesFirst, GitEmails};
+use chat::Answers;
+pub use grades::GradeHold;
+use grades::Grades;
 use quit::Quit;
-use signin::{effective_provider, override_of, SignIn};
+use signin::{effective_provider, SignIn};
 use watch::{notify_setup, WatchHub, SETUP_LIMIT};
+use watch_ignore::WatchIgnore;
+pub(crate) use watch_ignore::Window;
 
+use crate::api::library::{FolderOpener, RefusingOpener, SystemOpener};
 use crate::auth_cache::AuthCache;
 use crate::calls::{Call, Calls, How, QUITTING};
+use crate::clock::Clock;
 use crate::config::CoreConfig;
 use crate::db::with_connection;
 use crate::dictation::{self, Dictation, Waits};
@@ -97,10 +122,13 @@ use crate::log::{Level, LogWriter};
 use crate::pending_writes::{self, PendingWrites};
 use crate::process::path::ToolPath;
 use crate::process::Fleet;
+use crate::provider_choice::override_for;
 use crate::python::{Links, PythonBridge};
+use crate::secrets::SecretStore;
 use crate::settings::{
     normalize_settings, SaveSettingsArgs, Saved, Settings, SettingsStore, DEFAULT_MAX_RUNNING_JOBS,
 };
+use crate::usage_cache::UsageCache;
 
 /// How long [`Core::shutdown`] gives, past the quit's ceiling (or past its own call, when that
 /// comes later), for everything it waits for after the ceiling: the bridge's stop, the last save of
@@ -112,7 +140,15 @@ pub const THREAD_WAIT: Duration = Duration::from_secs(2);
 /// The backend. Made by [`Core::start`], ended by [`Core::shutdown`].
 pub struct Core {
     inner: Arc<Inner>,
+    /// True for the one `start` makes, whose drop ends Core; false for a handle an api call is
+    /// given to work with, which ends nothing.
+    owner: bool,
 }
+
+/// What stands in for the look at the disk that the follow-up thread's helpers take: it runs
+/// before each look, with the path asked about.
+#[doc(hidden)]
+pub type LibraryLook = Arc<dyn Fn(&Path) + Send + Sync>;
 
 struct Inner {
     log: Arc<LogWriter>,
@@ -135,12 +171,40 @@ struct Inner {
     calls: Calls,
     /// The grade queue's file.
     pending: Arc<PendingWrites>,
+    /// The lanes that send what is in it.
+    grades: Grades,
     /// Every child Core starts, so that a quit can end them.
     fleet: Fleet,
     /// What the quit has done so far.
     quit: Arc<Quit>,
+    /// The chat answers that are going.
+    answers: Answers,
     /// The speech-to-text session, one at a time.
     dictation: Dictation,
+    /// The thread of the follow-ups after a job, the auto-update and the auto-naming, and where
+    /// events for it go.
+    follow_ups: follow_up::Handle,
+    /// The windows in which Core's own file moves make the folder watch not believed.
+    ignore: Arc<WatchIgnore>,
+    /// What stands in for the look at the disk the helpers of the follow-up thread take, for a test
+    /// that makes it hang.
+    library_look: Mutex<Option<LibraryLook>>,
+    /// How many saves have landed: each takes the next number under the settings lock, so the
+    /// numbers follow the order the saves landed in. The marks of a library that left carry the
+    /// number of the save that made them ([`JobRunner::leave`]).
+    saves: AtomicU64,
+    /// Where API keys are kept.
+    secrets: Arc<dyn SecretStore>,
+    /// The last usage answer of each provider.
+    usage: UsageCache,
+    /// What the clock says, for what the api dates.
+    clock: Arc<dyn Clock>,
+    /// How long the api's waits for a lock are.
+    lock_waits: LockWaits,
+    /// The folder the files a worker command reads are made in (a list of picked paths).
+    job_files: PathBuf,
+    /// What opens a folder in the system's file manager.
+    opener: Mutex<Arc<dyn FolderOpener>>,
     /// Whether what a start does has been made for the settings: false while the file was
     /// unreadable at start. Held while the watch of the active library is begun, and never while
     /// the sink is called.
@@ -152,6 +216,13 @@ struct Inner {
     closed: AtomicBool,
     /// Held by a shutdown from its start to its end; true once one has ended.
     shut_down: Mutex<bool>,
+}
+
+/// The waits for the locks an api call takes, from [`crate::Timings`].
+#[derive(Clone, Copy)]
+pub(crate) struct LockWaits {
+    pub(crate) import_repo_lock: Duration,
+    pub(crate) flags_lock: Duration,
 }
 
 /// A start whose watch is begun and whose rest is still to be done ([`Inner::finish_start`]).
@@ -168,6 +239,12 @@ struct Owed {
     start: Option<BegunStart>,
     /// What the sink must be told when no thread could be made for the watch it moved.
     unwatched: Option<CoreEvent>,
+    /// The libraries this save dropped from the settings: what belongs to each is ended once the
+    /// settings lock is let go, as that waits for the hub and asks the disk
+    /// ([`Inner::libraries_left`]).
+    removed: Vec<String>,
+    /// The number this save took when it landed ([`Inner::saves`]).
+    landed: u64,
 }
 
 /// Core's answer to what the user's folder in a library is called: the email git has for the
@@ -255,8 +332,17 @@ impl Core {
                 folder.display()
             ))
         })?;
+        let app_clock = clock.clone();
+        let app_secrets = secrets.clone();
+        // A program that was given a test bridge is a test, and no test opens a folder.
+        let opener: Arc<dyn FolderOpener> = if python.test_home().is_some() {
+            Arc::new(RefusingOpener)
+        } else {
+            Arc::new(SystemOpener)
+        };
         let log = LogWriter::open(&dirs, Level::from_environment(), clock.clone());
         let pending = PendingWrites::open(folder.join(pending_writes::FILE), log.clone());
+        let left_by_the_last_run = pending.snapshot();
         let fleet = Fleet::new();
         python.connect_fleet(fleet.clone());
         let settings = Arc::new(SettingsStore::new(&dirs, log.clone()));
@@ -266,7 +352,12 @@ impl Core {
             .map_or(DEFAULT_MAX_RUNNING_JOBS, |s| s.max_running_jobs);
 
         let titles = Arc::new(DigestTitles::new());
-        let sink: Arc<dyn EventSink> = Arc::new(DropTitlesFirst::new(sink, titles.clone()));
+        let (follow_ups, follow_up_events) = follow_up::Handle::new();
+        let ignore = WatchIgnore::new(timings.watch_ignore);
+        let sink: Arc<dyn EventSink> = follow_ups.tap(
+            Arc::new(DropTitlesFirst::new(sink, titles.clone())),
+            ignore.clone(),
+        );
         let auth = Arc::new(AuthCache::new());
         let hub = Arc::new(JobHub::new(
             usize::from(cap),
@@ -340,15 +431,31 @@ impl Core {
             quit_ceiling: timings.quit_ceiling,
             calls,
             pending,
+            grades: Grades::new(timings.grade_retry, &left_by_the_last_run),
             fleet,
             quit: Arc::new(Quit::new()),
+            answers: Answers::default(),
             dictation,
+            follow_ups,
+            ignore,
+            library_look: Mutex::new(None),
+            saves: AtomicU64::new(0),
+            secrets: app_secrets,
+            usage: UsageCache::new(),
+            clock: app_clock,
+            lock_waits: LockWaits {
+                import_repo_lock: timings.import_repo_lock,
+                flags_lock: timings.flags_lock,
+            },
+            job_files: dirs.cache().join("job-files"),
+            opener: Mutex::new(opener),
             started: Mutex::new(false),
             threads: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             shut_down: Mutex::new(false),
         });
 
+        inner.start_follow_ups(follow_up_events, &timings);
         match first {
             Ok(settings) => inner.ensure_started(&settings),
             Err(error) => inner.log.log(
@@ -361,12 +468,76 @@ impl Core {
             let every = timings.auth_refresh;
             move || signin.refresh_loop(&settings, every)
         });
-        Ok(Arc::new(Core { inner }))
+        Ok(Arc::new(Core { inner, owner: true }))
+    }
+
+    /// A handle to this Core for a body an api call runs on another thread. Dropping it ends
+    /// nothing: only the `Core` that `start` made ends Core when it is dropped.
+    pub(crate) fn share(&self) -> Core {
+        Core {
+            inner: self.inner.clone(),
+            owner: false,
+        }
     }
 
     /// The log file's writer, which the app uses for its own lines and for its panic hook.
     pub fn log(&self) -> &Arc<LogWriter> {
         &self.inner.log
+    }
+
+    /// Waits, up to `limit`, until the thread of the follow-ups and the auto-naming has handled
+    /// every event the hub and the settings handed it so far and no auto-naming call is out. For a
+    /// test that must show an event had no effect: the answer says the thread has looked at it.
+    #[doc(hidden)]
+    pub fn wait_follow_ups_settled(&self, limit: Duration) -> bool {
+        self.inner.follow_ups.settled(limit)
+    }
+
+    /// Waits, up to `limit`, until the thread of the follow-ups has handled every event handed to
+    /// it so far, whatever auto-naming call or plan is out. For a test that must show what the
+    /// thread did with an event while a call it started is still out.
+    #[doc(hidden)]
+    pub fn wait_follow_ups_looked_at(&self, limit: Duration) -> bool {
+        self.inner.follow_ups.looked_at(limit)
+    }
+
+    /// Puts `look` in place of the look at the disk that the helpers of the follow-up thread take
+    /// to tell one folder from another (it runs before each look, with the path asked about). For
+    /// a test that makes a library's look hang, as a drive that does not answer does.
+    #[doc(hidden)]
+    pub fn set_library_look_hook(&self, look: Option<LibraryLook>) {
+        *lock(&self.inner.library_look) = look;
+    }
+
+    /// Opens the window of the library at `root` in which its folder watch is not believed, for a
+    /// call of the api that may move files. The window is renewed when the value is dropped (the
+    /// reports that follow the call's last move are covered) or given back with
+    /// [`Window::lift`] (the call moved nothing).
+    pub(crate) fn watch_window(&self, root: &Path) -> Window {
+        let mut names = vec![root.to_path_buf()];
+        let resolved = chat::library_key(root);
+        if resolved != root {
+            names.push(resolved);
+        }
+        self.inner.ignore.open(names)
+    }
+
+    /// Whether the folder watch of the library named `root` is not believed now. For a test.
+    #[doc(hidden)]
+    pub fn watch_window_open(&self, root: &Path) -> bool {
+        self.inner.ignore.is_open(root)
+    }
+
+    /// An Add files import into the library at `root` ended: the library wants a plan.
+    pub(crate) fn imported(&self, root: &Path) {
+        self.inner.follow_ups.imported(root);
+    }
+
+    /// Whether the thread of the follow-ups and the auto-naming has not ended. It is not one of
+    /// [`Core::background_threads`], and [`Core::shutdown`] waits for it.
+    #[doc(hidden)]
+    pub fn follow_up_thread_running(&self) -> bool {
+        self.inner.follow_ups.alive()
     }
 
     /// The job runner, and through it the hub and the job rows.
@@ -376,7 +547,9 @@ impl Core {
 
     /// The settings, read again only when the file has changed. A file that could not be read when
     /// Core started and now can be gets its start (the watch and the first look at the libraries),
-    /// as a start would have made it.
+    /// as a start would have made it, unless a quit has begun or Core has ended: then it gets none.
+    /// The grades a past run left are sent only by that start, so an app that starts with settings
+    /// it cannot read has to read them again.
     pub fn settings(&self) -> Result<Settings, ApiError> {
         let settings = self.inner.settings.get()?;
         self.inner.ensure_started(&settings);
@@ -412,6 +585,8 @@ impl Core {
         if let Some(event) = owed.unwatched {
             inner.sink.send(event);
         }
+        inner.libraries_left(&owed.removed, owed.landed);
+        inner.libraries_added(&saved, owed.landed);
         match owed.start {
             Some(begun) => inner.finish_start(&saved.settings, begun),
             None => inner.apply_cap(),
@@ -434,6 +609,22 @@ impl Core {
         how: SignInCheck,
     ) -> Option<Result<Value, ApiError>> {
         self.inner.signin.check(provider, how)
+    }
+
+    /// The forced sign-in check every job, chat and study plan makes before it starts anything:
+    /// `Ok` when `provider` is signed in. See [`SignIn::require`](signin::SignIn::require) for the
+    /// errors.
+    pub fn require_sign_in(&self, provider: &str) -> Result<(), ApiError> {
+        if self.is_quitting() {
+            return Err(ApiError::busy(crate::calls::QUITTING));
+        }
+        self.inner.signin.require(provider)
+    }
+
+    /// The library's own provider changed (Core wrote it, or its watch saw the file change): the
+    /// refresh looks at once.
+    pub fn library_provider_changed(&self) {
+        self.inner.signin.nudge();
     }
 
     /// The library at `root` and this user's folder in it, whose name is git's `user.email` there.
@@ -477,7 +668,7 @@ impl Core {
     }
 
     /// How many of Core's other threads have not ended: the sign-in refresh, the start thread, the
-    /// thread that asks the jobs to stop when Arbor quits, and the sign-in checks.
+    /// thread that asks the jobs to stop when Arbor quits, the sign-in checks and the chat answers.
     pub fn background_threads(&self) -> usize {
         self.inner.background_running()
     }
@@ -552,6 +743,68 @@ impl Core {
         })
     }
 
+    /// The sign-in answer kept for `provider`, when one is fresh enough (see [`AuthCache::get`]).
+    /// Starts nothing.
+    pub(crate) fn cached_sign_in(&self, provider: &str) -> Option<Value> {
+        self.inner
+            .auth
+            .get(provider, std::time::Instant::now(), false)
+    }
+
+    /// Starts watching the library at `root` for file changes, and stops watching the one before.
+    /// Tells the app's sink when no thread could be made for it (see [`CoreEvent::WatchError`]).
+    pub(crate) fn start_watch(&self, root: &Path) {
+        if let Some(event) = self.inner.watch.start(root) {
+            self.inner.sink.send(event);
+        }
+    }
+
+    /// Where API keys are kept.
+    pub(crate) fn secrets(&self) -> &Arc<dyn SecretStore> {
+        &self.inner.secrets
+    }
+
+    /// The usage answers kept for the providers.
+    pub(crate) fn usage_cache(&self) -> &UsageCache {
+        &self.inner.usage
+    }
+
+    /// The clock the api dates what it writes and reads by.
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        self.inner.clock.as_ref()
+    }
+
+    /// The runner of `git` Core uses, which a quit ends.
+    pub(crate) fn git(&self) -> &Git {
+        &self.inner.git
+    }
+
+    /// The Python worker's bridge.
+    pub(crate) fn bridge(&self) -> &PythonBridge {
+        &self.inner.bridge
+    }
+
+    /// How long an import waits for the repo lock and for the flags lock.
+    pub(crate) fn lock_waits(&self) -> LockWaits {
+        self.inner.lock_waits
+    }
+
+    /// The folder a worker command's own input files are made in.
+    pub(crate) fn job_files(&self) -> &Path {
+        &self.inner.job_files
+    }
+
+    /// What opens a folder: the system's, unless a test has put its own in place.
+    pub(crate) fn folder_opener(&self) -> Arc<dyn FolderOpener> {
+        lock(&self.inner.opener).clone()
+    }
+
+    /// Puts `opener` in place of what opens a folder. For a test, which gives it a recorder.
+    #[doc(hidden)]
+    pub fn set_folder_opener(&self, opener: Arc<dyn FolderOpener>) {
+        *lock(&self.inner.opener) = opener;
+    }
+
     /// The grade queue's file. The queue's lanes change it through [`PendingWrites::change`]; the
     /// quit and the shutdown save it.
     pub fn pending_writes(&self) -> &Arc<PendingWrites> {
@@ -573,6 +826,9 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
+        if !self.owner {
+            return;
+        }
         // A Core that goes without a shutdown ends as a `quit_now` ends it: its children are
         // killed (a worker would otherwise run on for as long as it likes), its queue saved. Core's
         // threads end by themselves once told; nothing here waits for them.
@@ -589,7 +845,11 @@ impl Inner {
     /// error, when the system could not make the thread, is the caller's to tell.
     fn try_spawn(&self, name: &str, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
         let thread = Builder::new().name(name.to_string()).spawn(body)?;
-        lock(&self.threads).push(thread);
+        let mut threads = lock(&self.threads);
+        // The handle of a thread that has ended counts for nothing, and one is made for each
+        // answer.
+        threads.retain(|kept| !kept.is_finished());
+        threads.push(thread);
         Ok(())
     }
 
@@ -606,6 +866,7 @@ impl Inner {
 
     fn stop_background(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.follow_ups.stop();
         self.signin.stop();
     }
 
@@ -621,11 +882,21 @@ impl Inner {
 
     /// Whether any thread of Core's, the watch's included, has not ended.
     fn threads_alive(&self) -> bool {
-        self.watch.threads_running() > 0 || self.background_running() > 0
+        self.watch.threads_running() > 0 || self.background_running() > 0 || self.follow_ups.alive()
+    }
+
+    /// A handle to Core for work Core's own threads do through the api: it ends nothing when it is
+    /// dropped.
+    pub(super) fn handle(self: &Arc<Self>) -> Core {
+        Core {
+            inner: self.clone(),
+            owner: false,
+        }
     }
 
     /// Does what a start does for `settings`, once: whichever of `start`, a read of the settings
-    /// or a save finds the file readable first.
+    /// or a save finds the file readable first. Once a quit has begun, or Core has ended, none is
+    /// made.
     fn ensure_started(self: &Arc<Self>, settings: &Settings) {
         if let Some(begun) = self.begin_start(settings) {
             self.finish_start(settings, begun);
@@ -634,12 +905,14 @@ impl Inner {
 
     /// The part of a start that has its place among the saves: the watch of the active library.
     /// It is begun with the lock held that says the start was made, so whoever finds it made has
-    /// the watch in place. `None` when the start was made before. Tells the sink nothing and waits
-    /// for nothing slow; the caller owes [`Inner::finish_start`], with no lock held.
+    /// the watch in place. `None` when the start was made before, and when a quit has begun or Core
+    /// has ended, asked with that lock held: nothing new starts then, and the start is left to be
+    /// made by a run that is not ending. Tells the sink nothing and waits for nothing slow; the
+    /// caller owes [`Inner::finish_start`], with no lock held.
     fn begin_start(&self, settings: &Settings) -> Option<BegunStart> {
         let active = settings.active_root.clone().map(PathBuf::from);
         let mut started = lock(&self.started);
-        if *started {
+        if *started || self.quit.refusing() || self.closed.load(Ordering::SeqCst) {
             return None;
         }
         *started = true;
@@ -650,6 +923,11 @@ impl Inner {
     /// The rest of a start: the cap, the first look at the libraries and the work of the start
     /// thread. It tells the sink and may wait for the hub, so no lock is held.
     fn finish_start(self: &Arc<Self>, settings: &Settings, begun: BegunStart) {
+        // The library the app opens on is named once, as every library is the first time it is the
+        // active one.
+        if let Some(root) = &begun.active {
+            self.follow_ups.active(root);
+        }
         if let Some(event) = begun.unwatched {
             self.sink.send(event);
         }
@@ -658,6 +936,13 @@ impl Inner {
             self.runner
                 .advance(self.runner.hub().startup_library(&library.path));
         }
+        self.start_grades(
+            settings
+                .knowledge_roots
+                .iter()
+                .map(|library| PathBuf::from(&library.path))
+                .collect(),
+        );
         let inner = self.clone();
         self.spawn("arbor-start", move || {
             guard::catch_event(&inner.log, "making the start's slow parts", || {
@@ -711,6 +996,7 @@ impl Inner {
     /// library, and the app's sink is not called: it may save settings itself. What it returns is
     /// for the save to do once the lock is let go.
     fn after_save(&self, args: &SaveSettingsArgs, saved: &Saved) -> Owed {
+        let landed = self.saves.fetch_add(1, Ordering::SeqCst) + 1;
         self.emails.drop_all();
         // A file that was unreadable at start and has now been replaced gets its start, before the
         // watch moves: a read that is making that start has put its watch in place by then.
@@ -731,6 +1017,10 @@ impl Inner {
             // After the watch has moved: a title read before the move is dropped here, and one
             // read after it is not kept, as the library is no longer watched.
             self.titles.drop_all();
+            if let Some(root) = saved.settings.active_root.as_deref() {
+                // A library is named the first time it is the active one, so after a switch too.
+                self.follow_ups.active(Path::new(root));
+            }
         }
         // What is known of a provider that was replaced is dropped also when the active library's
         // override hides the change: a later switch of library shows it.
@@ -743,11 +1033,13 @@ impl Inner {
             effective_provider(&saved.previous),
             effective_provider(&saved.settings),
         );
+        let active = saved.settings.active_root.as_deref().unwrap_or_default();
+        let override_of = |settings| {
+            override_for(settings, Path::new(active)).map(|entry| entry.provider_id.clone())
+        };
+        let overridden = override_of(&saved.previous) != override_of(&saved.settings);
         if from != to {
-            let active = saved.settings.active_root.as_deref();
-            let configured = was != is
-                || override_of(&saved.previous, active) != override_of(&saved.settings, active);
-            if configured {
+            if was != is || overridden {
                 self.auth.provider_changed(&from, &to);
                 self.signin.changed(&[&from, &to]);
             } else {
@@ -756,11 +1048,149 @@ impl Inner {
                 // or every switch of library would bring the prompt back.
                 self.signin.nudge();
             }
+        } else if overridden || saved.previous.active_root != saved.settings.active_root {
+            // The settings choose the same provider before and after, but the library's own file may
+            // name another, which an override hides, and the new library may name its own: the
+            // refresh looks at once, as for any other change of library.
+            self.signin.nudge();
         }
-        // The libraries in `saved.removed_roots` are no longer listed. Nothing here ends what
-        // belongs to them (their jobs, chat answers, search connection and queued grades), and
-        // nothing reads `removed_roots` yet: a later change does.
-        Owed { start, unwatched }
+        // A library that is listed is not one that left: what an earlier save marked as gone is
+        // given back (a library removed and added back at once). This save is the newest to have
+        // landed, so every mark there is now is an older save's, and all of them are taken back;
+        // an older save that marks after this checks the settings itself ([`Inner::mark_left`]).
+        for library in &saved.settings.knowledge_roots {
+            self.runner.rejoin(Path::new(&library.path), landed);
+        }
+        // The libraries in `saved.removed_roots` are no longer listed. What is ended for them
+        // waits for the hub and asks the disk, so it is [`Inner::libraries_left`]'s, once the lock
+        // is let go. Here only what costs neither: the grade lanes of a library are marked, so
+        // that nothing is sent from them from now on, and the follow-up thread is told, so that it
+        // keeps nothing of it and starts nothing for it.
+        for root in &saved.removed_roots {
+            self.grades.library_removed(root);
+            self.follow_ups.removed(Path::new(root));
+        }
+        Owed {
+            start,
+            unwatched,
+            removed: saved.removed_roots.clone(),
+            landed,
+        }
+    }
+
+    /// What ends for the libraries a save dropped from the settings, in this order, with no lock of
+    /// Core's held (it waits for the hub and looks at the disk): the library is marked as left
+    /// (see [`Inner::mark_left`]); its jobs, waiting ones too, are cancelled; its chat answers are
+    /// told to end and save nothing more; its search connection is closed (there is none to close:
+    /// a search or a reindex opens its own connection and closes it with the call, so once the
+    /// jobs and answers have ended no descriptor to the library is open); its queued and held
+    /// grades are dropped, and a grade already being sent finishes. Nothing of the library starts
+    /// afterwards: the hub's release of a job or an owed sync for it ends or does not run (see
+    /// [`JobRunner::leave`]), and a follow-up, auto-name or auto-update already on its way finds
+    /// the library gone when it asks.
+    ///
+    /// A folder that is still listed under another name (itself and a link to it) has not left:
+    /// none of this is done for it, and its grades are kept. A library listed again by a save that
+    /// came after (looked for on the disk just before each cancel) keeps what it started since.
+    ///
+    /// A running job is told to stop as `cancel_job` tells it: its worker looks between sources, so
+    /// a job in its commit finishes the commit and then ends cancelled. A library whose drive does
+    /// not answer holds the saving call here and not the settings lock: until it answers the
+    /// library's jobs and answers run on.
+    fn libraries_left(self: &Arc<Self>, removed: &[String], landed: u64) {
+        if removed.is_empty() {
+            return;
+        }
+        let gone = self.mark_left(removed, landed);
+        // The name the settings gave the library a job's folder belongs to, and the name the disk
+        // gives the folder, when that left.
+        let is_gone = |name: &Path| {
+            gone.iter()
+                .find(|(root, resolved)| name == root || chat::library_key(name) == *resolved)
+                .map(|(root, resolved)| (root.clone(), resolved.clone()))
+        };
+        // A library listed again by a later save is not touched.
+        let still_gone = |library: &Path| self.still_gone(library);
+        if !gone.is_empty() {
+            self.runner.cancel_left(&is_gone, &still_gone, landed);
+            for (root, resolved) in &gone {
+                if self.still_gone(root) {
+                    self.answers.cancel_library(root, resolved);
+                }
+            }
+        }
+        self.drop_grades_of(removed);
+    }
+
+    /// Marks each library of `removed` that has left as left, for the save numbered `landed`,
+    /// under the name the settings gave it and under the name the disk gives its folder, and gives
+    /// back the libraries it marked, each with that second name. A folder still listed under
+    /// another name has not left and gets no mark.
+    ///
+    /// The marks are made before the runner lists the tickets of the jobs to cancel, and that order
+    /// is what leaves no start unaccounted for: a start that has passed its last look but has no
+    /// ticket yet when the list is read is not in it, and its job, made after the marks, meets
+    /// them when it is released; a ticket made before the marks is in the list.
+    fn mark_left(&self, removed: &[String], landed: u64) -> Vec<(PathBuf, PathBuf)> {
+        let gone: Vec<(PathBuf, PathBuf)> = removed
+            .iter()
+            .map(PathBuf::from)
+            .filter(|root| !self.is_listed(root))
+            .map(|root| {
+                let resolved = chat::library_key(&root);
+                (root, resolved)
+            })
+            .collect();
+        for (root, resolved) in &gone {
+            self.runner.leave(root, root, resolved, landed);
+            self.runner.leave(resolved, root, resolved, landed);
+            // Asked after the marks, as `cancel_left` asks it after each of its own: a save that
+            // listed the folder, under any name, since the look above has made its `rejoin` before
+            // there was a mark to take back, so this save takes back its own. One that lists it
+            // after this look finds the marks and takes them back itself. The marks of a newer
+            // save, which dropped the library again, are not this save's to take back.
+            if !self.still_gone(root) {
+                self.runner.rejoin(root, landed);
+            }
+        }
+        gone
+    }
+
+    /// What follows a save that listed libraries the settings did not list before, with no lock of
+    /// Core's held. A folder that was removed under one name and is listed again under another
+    /// (itself, then a link to it, or the other way) has marks that [`JobRunner::rejoin`], which
+    /// compares names only while the settings are locked, did not match; the marks that carry the
+    /// name the disk gives its folder are taken back here, those of the saves before this one
+    /// (`landed` is this save's number). The disk is asked only for the libraries this save added,
+    /// and only while a mark exists, so a drive that does not answer holds no save that has
+    /// nothing to do with it.
+    ///
+    /// A save that drops the library again has a higher number: its marks are not taken back, whether
+    /// it marks before or after this, so nothing is read or marked again here.
+    fn libraries_added(&self, saved: &Saved, landed: u64) {
+        let listed_before = |path: &str| {
+            saved
+                .previous
+                .knowledge_roots
+                .iter()
+                .any(|library| library.path == path)
+        };
+        for library in &saved.settings.knowledge_roots {
+            if listed_before(&library.path) {
+                continue;
+            }
+            if !self.runner.has_left() {
+                return;
+            }
+            let name = self.resolve(Path::new(&library.path));
+            self.runner.rejoin(&name, landed - 1);
+        }
+    }
+
+    /// Whether the settings list no library that is this folder now, under this name or another.
+    /// Asks the disk, so no lock of Core's may be held.
+    fn still_gone(&self, library: &Path) -> bool {
+        !self.is_listed(library)
     }
 
     /// Sets the cap of running jobs to what the settings say, and starts what it frees. The

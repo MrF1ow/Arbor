@@ -169,7 +169,7 @@ const WRITES_A_FILE: &str = r#"    echo '{"type":"run_started"}'
 /// The body of a stand-in command that tells the test it has started and waits to be let go.
 fn pauses(started: &Fifo, go: &Fifo) -> String {
     format!(
-        "    echo x > '{}'\n    read go < '{}' || true",
+        "    printf x > '{}'\n    read go < '{}' || true",
         started.path().display(),
         go.path().display()
     )
@@ -903,6 +903,11 @@ fn a_missing_python_project_ends_the_job_failed_with_the_reason_as_its_last_line
     let line: serde_json::Value = serde_json::from_str(&stored[0]).unwrap();
     assert_eq!(line["type"], "error");
     assert_eq!(line["message"], summary);
+    assert!(
+        stored[0].starts_with(r#"{"message":"#),
+        "the keys in v0.6.3's order: {}",
+        stored[0]
+    );
     assert_eq!(stored[1], r#"{"type":"worker_exit","code":-1}"#);
     assert!(f.calls().is_empty());
     assert_eq!(
@@ -983,7 +988,7 @@ fn launch_ticket_runs_the_lock_wait_off_the_callers_thread() {
     let f = Fixture::new(
         3,
         &script(
-            &format!("    echo x > '{}'\n{RUNS_OK}", started.path().display()),
+            &format!("    printf x > '{}'\n{RUNS_OK}", started.path().display()),
             COMMITS_OK,
             SYNCS_OK,
         ),
@@ -1019,7 +1024,7 @@ fn launch_ticket_waits_out_a_running_sync_before_it_starts_the_job() {
     let f = Fixture::new(
         3,
         &script(
-            &format!("    echo x > '{}'\n{RUNS_OK}", started.path().display()),
+            &format!("    printf x > '{}'\n{RUNS_OK}", started.path().display()),
             COMMITS_OK,
             SYNCS_OK,
         ),
@@ -1213,7 +1218,7 @@ here="$(dirname "$0")"
 echo "$*" >> "$here/uv-calls"
 case "$1" in
   sync)
-    echo x > '{}'
+    printf x > '{}'
     read go < '{}' || true
     exit 0 ;;
   run)
@@ -1275,7 +1280,7 @@ fn cancelling_a_running_job_tells_its_worker_and_what_it_wrote_is_still_committe
     let pipes = Scratch::new();
     let started = Fifo::new(pipes.dir.path(), "started");
     let job = format!(
-        "    echo '{{\"type\":\"run_started\"}}'\n    echo x > '{}'\n{UNTIL_CANCELLED}\n    echo '{{\"type\":\"commit_paths\",\"paths\":[\"Bio/digests/a.md\"]}}'\n    echo '{{\"type\":\"cancelled\"}}'",
+        "    echo '{{\"type\":\"run_started\"}}'\n    printf x > '{}'\n{UNTIL_CANCELLED}\n    echo '{{\"type\":\"commit_paths\",\"paths\":[\"Bio/digests/a.md\"]}}'\n    echo '{{\"type\":\"cancelled\"}}'",
         started.path().display()
     );
     let f = Fixture::new(3, &script(&job, COMMITS_OK, SYNCS_OK));
@@ -1454,12 +1459,26 @@ const COMMITS_ONCE: &str = r#"    if [ -e "$here/ran" ]; then
     fi"#;
 
 fn owed(sync: &str) -> Owed {
+    owed_in(sync, |_| {})
+}
+
+/// [`owed`] for a library that `prepare` has changed before its first job starts.
+fn owed_in(sync: &str, prepare: impl FnOnce(&Path)) -> Owed {
     let pipes = Scratch::new();
     let started = Fifo::new(pipes.dir.path(), "started");
     let go = Fifo::new(pipes.dir.path(), "go");
     let body = format!("{}\n{COMMITS_ONCE}", pauses(&started, &go));
-    let f = Fixture::new(3, &script(&body, COMMITS_OK, sync));
+    let scratch = Scratch::new();
+    let program = sh(&scratch.root, "worker", &script(&body, COMMITS_OK, sync));
+    // No system-wide git configuration reaches the check the bridge makes of a library's remote.
+    let bridge = with_sh_worker(
+        PythonBridge::for_test(&scratch.root).with_env("GIT_CONFIG_NOSYSTEM", "1"),
+        &program,
+    )
+    .without_serve();
+    let f = Fixture::with_bridge(3, scratch, bridge);
     let root = f.library("bio");
+    prepare(&root);
     let first = f.update(&root, "Bio", 1);
     started.wait(WAIT);
     let second = f.update(&root, "Bio", 2);
@@ -1509,6 +1528,46 @@ impl Owed {
         self.go.signal(WAIT);
         self.f.wait_ended(&self.second);
     }
+}
+
+/// A library that is a real git repository whose sync remote is a relative path, which is refused.
+fn refuse_the_remote(root: &Path) {
+    fs::remove_dir_all(root.join(".git")).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "remote.arbor.url", "remotes/library.git"],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(status.success());
+    }
+}
+
+#[test]
+fn a_sync_owed_for_a_refused_remote_starts_no_worker_says_why_and_keeps_its_marker() {
+    let o = owed_in(SYNCS_OK, refuse_the_remote);
+    let marker = sync_owed_marker_path(&o.root).expect("a git library has a lock folder");
+    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    fs::write(&marker, b"1").unwrap();
+    o.run_to_the_end();
+    let said = "This library's remote isn't allowed: remotes/library.git";
+    // No worker: no `sync`, so nothing was fetched or pushed. Each try is shown as a failed sync
+    // is: the commit of the first job owed one, and the file left in the library makes the end of
+    // the second job try once more. Nothing tries after that.
+    assert_eq!(o.f.calls_to("sync"), Vec::<String>::new());
+    assert_eq!(o.warnings(), [said, said]);
+    let logged = o.f.log.lines().iter().filter(|l| l.contains(said)).count();
+    assert_eq!(logged, 2, "{:?}", o.f.log.lines());
+    // The file that says a sync is owed stays, for the next start to find.
+    assert!(marker.is_file());
+    // The failed sync released the library: both jobs ran.
+    assert_eq!(o.f.calls_to("update").len(), 2);
+    assert_eq!(o.f.end_of(&o.second).0, JobStatus::Succeeded);
+    assert_eq!(o.f.sync_states(&o.root).last(), Some(&SyncState::Idle));
 }
 
 #[test]
@@ -1710,7 +1769,7 @@ fn cancelling_a_waiting_job_starts_the_jobs_that_waited_behind_it() {
     // Only the first worker waits to be let go; the one that comes after it tells the test it
     // started and ends.
     let body = format!(
-        "    if mkdir \"$here/first\" 2>/dev/null; then\n{}\n    else\n    echo x > '{}'\n    fi",
+        "    if mkdir \"$here/first\" 2>/dev/null; then\n{}\n    else\n    printf x > '{}'\n    fi",
         pauses(&started, &go),
         started.path().display()
     );
@@ -1938,7 +1997,7 @@ fn quitting_cancels_every_job_and_none_of_them_is_notified() {
     let pipes = Scratch::new();
     let started = Fifo::new(pipes.dir.path(), "started");
     let job = format!(
-        "    echo x > '{}'\n{UNTIL_CANCELLED}\n    echo '{{\"type\":\"cancelled\"}}'",
+        "    printf x > '{}'\n{UNTIL_CANCELLED}\n    echo '{{\"type\":\"cancelled\"}}'",
         started.path().display()
     );
     let f = Fixture::new(3, &script(&job, COMMITS_OK, SYNCS_OK));
@@ -2011,7 +2070,7 @@ fn a_cancel_by_the_user_is_notified_and_a_cancel_by_the_quit_is_not() {
     let pipes = Scratch::new();
     let started = Fifo::new(pipes.dir.path(), "started");
     let job = format!(
-        "    echo x > '{}'\n{UNTIL_CANCELLED}\n    echo '{{\"type\":\"cancelled\"}}'",
+        "    printf x > '{}'\n{UNTIL_CANCELLED}\n    echo '{{\"type\":\"cancelled\"}}'",
         started.path().display()
     );
     let f = Fixture::new(3, &script(&job, COMMITS_OK, SYNCS_OK));
@@ -2081,11 +2140,18 @@ fn a_job_the_quit_stops_by_killing_its_worker_ends_cancelled_and_is_not_notified
     let root = f.library("bio");
     let id = f.update(&root, "Bio", 1);
     started.wait(WAIT);
-    // The worker listed the file before it said so, but the runner may not have read the line yet.
-    f.sink.wait_until("the listed file", |events| {
-        events
-            .iter()
-            .any(|event| matches!(event, CoreEvent::Progress { job: Some(job), .. } if job.as_str() == id))
+    // The worker printed the line before it said that it started, but the runner reads it in its
+    // own time, and a stopped call passes no more lines.
+    f.sink.wait_until("the file the worker listed", |events| {
+        events.iter().any(|event| {
+            matches!(
+                event,
+                CoreEvent::Progress {
+                    line: WorkerEvent::CommitPaths { .. },
+                    ..
+                }
+            )
+        })
     });
     f.runner.stop_for_quit();
     f.bridge.shutdown();
@@ -2352,7 +2418,7 @@ fn a_locked_database_does_not_slow_the_worker_and_every_line_is_stored_in_order_
       echo "{{\"type\":\"progress\",\"message\":\"line $i of padding padding padding padding\"}}"
       i=$((i+1))
     done
-    echo x > '{}'"#,
+    printf x > '{}'"#,
         pauses(&started, &go),
         wrote.path().display()
     );
@@ -2544,7 +2610,7 @@ fn a_quit_does_not_wait_for_a_locked_database_whatever_waits_in_the_queue() {
         3,
         &script(
             &format!(
-                "    echo x > '{}'\n{UNTIL_CANCELLED}\n    echo '{{\"type\":\"cancelled\"}}'",
+                "    printf x > '{}'\n{UNTIL_CANCELLED}\n    echo '{{\"type\":\"cancelled\"}}'",
                 started.path().display()
             ),
             COMMITS_OK,

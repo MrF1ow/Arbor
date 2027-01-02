@@ -112,6 +112,11 @@ pub struct Appended {
 }
 
 impl Appended {
+    /// Where the file ended after the add: the end of the last line added.
+    pub fn end(&self) -> u64 {
+        self.after
+    }
+
     /// Cuts the file back to what it was before the add, unless something else was added since:
     /// then nothing is cut, as the other program's lines are not ours to remove. A failure to cut
     /// is returned; the caller reports the error that led here, not this one.

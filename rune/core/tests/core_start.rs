@@ -1013,6 +1013,42 @@ fn a_search_database_that_cannot_open_still_starts_core_says_so_and_watches() {
 }
 
 #[test]
+fn a_start_on_a_library_whose_database_files_are_links_out_writes_nothing_there_and_says_so() {
+    // Core's own look at the active library's database, which no api function stands in front of.
+    for at in [
+        ".arbor/arbor.db",
+        ".arbor/arbor.db-wal",
+        ".arbor/arbor.db-shm",
+        ".arbor/arbor.db-journal",
+    ] {
+        let (setup, root) = Setup::new().with_library("bio", true);
+        let outside = common::link_out(&setup.scratch, &root, at);
+        let before = common::tree_of(&outside);
+        let run = setup.start();
+        run.events
+            .wait_until(&format!("the watch error for {at}"), |events| {
+                events
+                    .iter()
+                    .any(|e| watch_error_of(e, &root) == Some("Invalid path"))
+            });
+        assert!(
+            until(WAIT, || run.log().contains("can't be opened: Invalid path")),
+            "{at}: the log does not say so: {}",
+            run.log()
+        );
+        // Core still runs: it answers and saves.
+        assert_eq!(run.core.settings().unwrap().knowledge_roots.len(), 1);
+        edit(&run.core, |settings| settings.max_running_jobs = 2).unwrap();
+        run.core.shutdown();
+        assert_eq!(
+            common::tree_of(&outside),
+            before,
+            "{at}: Core wrote outside the library"
+        );
+    }
+}
+
+#[test]
 fn a_folder_nothing_can_be_made_in_still_starts_core_and_says_so() {
     // The folder exists but can't be opened: the database can't be made in it, and a watcher that
     // has to read it can't start where the system needs that.
@@ -1091,7 +1127,7 @@ done
 case "$1" in
   update|generate)
     echo $$ > "$here/job-pid"
-    echo x > '{}'
+    printf x > '{}'
     n=0
     while [ ! -e "$cancel" ] && [ $n -lt 3000 ]; do sleep 0.02; n=$((n+1)); done
     if [ -e "$cancel" ]; then echo x > "$here/saw-cancel"; fi

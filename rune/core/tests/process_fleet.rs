@@ -156,6 +156,29 @@ fn a_close_kills_the_children_that_are_not_spared_with_their_own_and_leaves_the_
     assert_eq!(stage.fleet.counts(), (0, 0));
 }
 
+/// The cause of a count that is not 0 straight after a close: `close` signals the children and
+/// returns, it waits for none of them. A child it killed stays entered, and counted, until the
+/// thread that owns it has waited for it, which is not at once on a machine under load. A test of
+/// what is left in the fleet after a close waits for the count to reach 0.
+#[test]
+fn a_child_that_a_close_killed_stays_counted_until_its_owner_has_waited_for_it() {
+    let stage = Stage::new();
+    // This thread owns the child and does not wait for it, as a thread that has not been given the
+    // processor yet does not.
+    let mut group = stage.command("held", false).start().unwrap().group;
+    let pid = group.pid();
+    assert_eq!(stage.fleet.counts(), (1, 0));
+
+    assert!(stage.fleet.close(Duration::from_secs(5)));
+    // Killed, and not waited for: still entered.
+    assert_eq!(stage.fleet.counts(), (1, 0), "close waited for a child");
+    assert!(not_yet_waited_for(pid));
+
+    let status = group.wait().unwrap();
+    assert_eq!(status.signal(), Some(9), "the close killed it");
+    assert_eq!(stage.fleet.counts(), (0, 0));
+}
+
 #[test]
 fn waiting_for_a_spared_child_ends_when_it_does_or_at_the_time_given() {
     let stage = Stage::new();

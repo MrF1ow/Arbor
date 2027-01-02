@@ -190,11 +190,14 @@ pub fn markdown_title(text: &str) -> Option<String> {
 
 /// Whether the window, told of `event`, may read digest titles that the event makes stale: a job
 /// ended (it may have committed), a library's files changed, a sync ended (it may have pulled
-/// files). A sync that has only begun or is waiting changes nothing yet.
+/// files), sources were renamed by auto-naming. A sync that has only begun or is waiting changes
+/// nothing yet.
 pub(crate) fn makes_titles_stale(event: &CoreEvent) -> bool {
     match event {
         CoreEvent::JobFinished { .. } | CoreEvent::FilesChanged { .. } => true,
         CoreEvent::SyncState(row) => matches!(row.state, SyncState::Idle | SyncState::Conflict),
+        // Sources that were moved are the library's files too.
+        CoreEvent::AutoNamed { moves, .. } => !moves.is_empty(),
         _ => false,
     }
 }
@@ -228,6 +231,25 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::channel;
     use std::sync::Barrier;
+
+    #[test]
+    fn auto_naming_makes_the_titles_stale_when_it_moved_a_source_and_not_when_it_only_failed() {
+        let event = |moves: Vec<(PathBuf, PathBuf)>, failures: Vec<String>| CoreEvent::AutoNamed {
+            root: PathBuf::from("/library"),
+            moves,
+            failures,
+        };
+        let moved = || vec![(PathBuf::from("Bio/a-2.pdf"), PathBuf::from("Bio/Cells.pdf"))];
+        assert!(makes_titles_stale(&event(moved(), vec![])));
+        assert!(makes_titles_stale(&event(
+            moved(),
+            vec!["one failed".into()]
+        )));
+        assert!(!makes_titles_stale(&event(
+            vec![],
+            vec!["one failed".into()]
+        )));
+    }
 
     #[test]
     fn a_value_is_kept_and_read_once() {

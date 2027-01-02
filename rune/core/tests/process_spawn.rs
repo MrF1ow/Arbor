@@ -492,7 +492,7 @@ fn lines_arrive_one_by_one_without_their_line_end_and_a_last_line_without_one_is
     let script = sh(
         &scratch.root,
         "lines.sh",
-        "printf 'one\\r\\ntwo\\n\\nthree\\xff\\xfe\\nlast'",
+        "printf 'one\\r\\ntwo\\n\\nthree\\377\\376\\nlast'",
     );
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut on_line = |line: &[u8]| lines.push(line.to_vec());

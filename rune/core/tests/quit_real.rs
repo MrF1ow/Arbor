@@ -11,13 +11,16 @@ mod core_support;
 
 use std::path::{Path, PathBuf};
 use std::process::Command as Git;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use arbor_core::job_args::commit_written_args;
-use arbor_core::process::Fleet;
+use arbor_core::process::{Fleet, StartStage};
 use arbor_core::python::PythonBridge;
 use common::real::{Home, Library};
-use common::standin::{sh, KillFleetOnDrop};
+use common::standin::{sh, with_sh_worker, KillFleetOnDrop};
 use core_support::{until, WAIT};
 
 const PROMPT: Duration = Duration::from_secs(120);
@@ -82,9 +85,7 @@ fn a_commit_whose_output_nobody_reads_is_whole_when_the_worker_ends() {
     let home = Home::new();
     let library = home.library();
     let (script, status, stderr) = worker_with_no_reader(&home);
-    let bridge = PythonBridge::for_test(&home.home)
-        .without_serve()
-        .with_worker_command(script, Vec::new());
+    let bridge = with_sh_worker(PythonBridge::for_test(&home.home).without_serve(), &script);
     // The answer never arrives: the pipe had no reader. What matters is on disk.
     let answer = bridge.run_json(&commit_args(&library), PROMPT);
     assert!(answer.is_err(), "{answer:?}");
@@ -171,9 +172,7 @@ fn a_sync_whose_output_nobody_reads_has_pushed_when_the_worker_ends() {
     let library = home.library();
     let remote = library_with_a_remote(&home, &library);
     let (script, status, stderr) = worker_with_no_reader(&home);
-    let bridge = PythonBridge::for_test(&home.home)
-        .without_serve()
-        .with_worker_command(script, Vec::new());
+    let bridge = with_sh_worker(PythonBridge::for_test(&home.home).without_serve(), &script);
     let args = vec!["sync".to_string(), "--root".to_string(), library.root()];
     let _ = bridge.run_json(&args, PROMPT);
     assert!(
@@ -202,6 +201,52 @@ fn a_real_sync_that_a_quit_finds_under_way_is_not_cut_short() {
     assert!(until(WAIT, || fleet.counts() == (1, 1)));
     bridge.stop_unspared();
     assert!(fleet.close(Duration::from_secs(5)));
+    let answer = calling.join().unwrap();
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(
+        git(&home, &remote, &["log", "--all", "--format=%s"]),
+        "Add the lecture"
+    );
+}
+
+/// The sync is under way from the look at the library's remote on: the quit comes while the first
+/// `git` of that look is being made.
+#[test]
+fn a_real_sync_whose_remote_a_quit_finds_being_looked_at_is_not_cut_short() {
+    let home = Home::new();
+    let library = home.library();
+    let remote = library_with_a_remote(&home, &library);
+    let fleet = Fleet::new();
+    let _ends_children = KillFleetOnDrop(fleet.clone());
+    let bridge = PythonBridge::for_test(&home.home).without_serve();
+    // `uv sync` is a start of its own: done before the hold, so the look's `git` is the next one.
+    let show = vec![
+        "sync".to_string(),
+        "--root".to_string(),
+        library.root(),
+        "--show".to_string(),
+    ];
+    bridge.run_json(&show, PROMPT).expect("the worker is ready");
+    bridge.connect_fleet(fleet.clone());
+    let (held_tx, held_rx) = channel();
+    let (make_tx, make_rx) = channel::<()>();
+    let make_rx = Mutex::new(make_rx);
+    let seen = AtomicBool::new(false);
+    fleet.on_start(move |stage| {
+        if stage == StartStage::Making && !seen.swap(true, Ordering::SeqCst) {
+            let _ = held_tx.send(());
+            let _ = make_rx.lock().unwrap().recv_timeout(WAIT);
+        }
+    });
+    let args = vec!["sync".to_string(), "--root".to_string(), library.root()];
+    let calling = {
+        let bridge = bridge.clone();
+        std::thread::spawn(move || bridge.run_json(&args, PROMPT))
+    };
+    held_rx.recv_timeout(WAIT).unwrap();
+    bridge.stop_unspared();
+    assert!(fleet.close(Duration::from_secs(5)));
+    make_tx.send(()).unwrap();
     let answer = calling.join().unwrap();
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(

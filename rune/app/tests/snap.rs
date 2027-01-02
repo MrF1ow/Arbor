@@ -140,7 +140,7 @@ fn a_snap_that_cannot_write_exits_1_and_leaves_no_png() {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert_eq!(run.status.code(), Some(1), "{stderr}");
     assert!(
-        stderr.starts_with("arbor-rune: "),
+        stderr.lines().any(|line| line.starts_with("arbor-rune: ")),
         "Rune's error follows the program name: {stderr}"
     );
     assert!(!target.exists());

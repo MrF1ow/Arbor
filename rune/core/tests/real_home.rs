@@ -11,7 +11,9 @@ use std::sync::Arc;
 use arbor_core::events::{CoreEvent, EventSink};
 use arbor_core::{EventBacklog, Level, LogWriter, SaveSettingsArgs, SettingsStore};
 
-use common::source::{code_only, field_values, first_argument, string_literals};
+use common::source::{
+    code_only, field_values, first_argument, names_path, string_literals, use_paths,
+};
 use common::{child_root, run_in_child, Scratch};
 
 /// The scenario every parent test below runs in a child: Core's pieces on `AppDirs::rooted`,
@@ -764,4 +766,144 @@ fn the_grade_and_job_file_check_refuses_every_other_place_and_passes_the_one_dir
         ),
         Vec::<String>::new()
     );
+}
+
+// --- the api reaches the owner's files, keys and programs only through Core --------------------------
+
+/// What a source of the api names that would reach the owner's settings, keys or programs by a way
+/// other than the `Core` it is given: a folder of the app (`AppDirs`), the Keychain, or a program
+/// started with the standard library instead of the fleet (where a stop and a quit reach it).
+fn api_source_problems(source: &str) -> Vec<String> {
+    let code = code_only(source);
+    let squeezed: String = code.split_whitespace().collect();
+    let mut problems = Vec::new();
+    for word in ["AppDirs", "KeychainStore", "keyring"] {
+        if code
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|w| w == word)
+        {
+            problems.push(format!("names {word}"));
+        }
+    }
+    // A way to a program or to the system's calls, written out or as an item of any `use`: whole
+    // (`use std::process::Command;`), in a group (`use std::{fs, process::Command};`), nested,
+    // renamed (`use std::process as p;`) or reached through `std` itself (`use std as s;`,
+    // `use std::*;`, `extern crate std as s;`).
+    for path in ["std::process", "tokio::process", "libc"] {
+        if names_path(&code, path) {
+            problems.push(format!("names {path}"));
+        }
+    }
+    for form in ["SettingsStore::new(", "externcrate"] {
+        if squeezed.contains(form) {
+            problems.push(format!("names {form}"));
+        }
+    }
+    for path in use_paths(&code) {
+        if matches!(path.as_str(), "std" | "std::*" | "tokio" | "tokio::*") {
+            problems.push(format!("names {path}, which reaches std::process"));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_api_sources_name_no_way_to_the_owners_settings_keys_or_programs_but_core() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("api");
+    let mut files = Vec::new();
+    rust_files(&folder, &mut files);
+    assert!(files.len() >= 7, "found the sources of the api: {files:?}");
+    for file in files {
+        let found = api_source_problems(&fs::read_to_string(&file).unwrap());
+        assert!(found.is_empty(), "{}: {found:?}", file.display());
+    }
+}
+
+#[test]
+fn the_api_source_check_flags_the_owners_settings_keys_and_programs_and_passes_core() {
+    for (what, sample) in [
+        (
+            "AppDirs",
+            "let dirs = AppDirs::new(ID); let s = fs::read(dirs.config().join(\"settings.json\"));",
+        ),
+        ("KeychainStore", "let store = KeychainStore::new();"),
+        (
+            "keyring",
+            "let entry = keyring::Entry::new(service, account);",
+        ),
+        (
+            "std::process",
+            "std::process::Command::new(program).spawn()",
+        ),
+        // Every way to write the import.
+        ("std::process", "use std::process::Command;"),
+        ("std::process", "use std::{fs, process::Command};"),
+        ("std::process", "use std::{process::Command, fs};"),
+        ("std::process", "use std::{fs, process};"),
+        (
+            "std::process",
+            "use std::{\n    fs,\n    process::Command,\n};",
+        ),
+        (
+            "std::process",
+            "use std::{io::{self, Read}, process::{Command, Stdio}};",
+        ),
+        (
+            "std::process",
+            "use std::{fs::{self, File}, {process::Command}};",
+        ),
+        ("std::process", "use std::process as p;"),
+        ("std::process", "pub use std::process::Child;"),
+        ("std::process", "pub(crate) use ::std::process::Command;"),
+        ("std::process", "fn f() { use std::process::exit; exit(1) }"),
+        ("std::process", "let c = ::std::process::Command::new(p);"),
+        ("tokio::process", "use tokio::{fs, process::Command};"),
+        ("tokio::process", "use tokio::process::Command;"),
+        ("libc", "use libc::{kill, SIGKILL};"),
+        ("libc", "use libc as c;"),
+        ("libc", "let r = libc::kill(pid, 9);"),
+        (
+            "std, which reaches",
+            "use std as s;\nlet c = s::process::Command::new(p);",
+        ),
+        ("std, which reaches", "use std::{self as s, fs};"),
+        (
+            "std::*, which reaches",
+            "use std::*;\nlet c = process::Command::new(p);",
+        ),
+        ("externcrate", "extern crate std as s;"),
+        (
+            "SettingsStore::new(",
+            "let store = SettingsStore::new(&dirs, log);",
+        ),
+    ] {
+        let found = api_source_problems(sample);
+        assert!(
+            found.iter().any(|p| p.contains(what)),
+            "missed {what:?}: {found:?}"
+        );
+    }
+    assert_eq!(
+        api_source_problems(
+            "let settings = core.settings()?;\nsecrets::set_provider_secret(core.secrets().as_ref(), core.log(), id, key)?;\nCommand::new(program).run(fleet)"
+        ),
+        Vec::<String>::new()
+    );
+    // A word in a comment or a string opens nothing, and a longer name is not the word.
+    assert_eq!(
+        api_source_problems("// AppDirs\nlet t = \"keyring\"; let a = AppDirsList::new();"),
+        Vec::<String>::new()
+    );
+    // Core's own process module, and the parts of std that start nothing, are fine in any shape.
+    for fine in [
+        "use crate::process::{self, End, Fleet, RunOptions};",
+        "use std::{fs, path::{Path, PathBuf}, time::Duration};",
+        "use std::ffi::OsString;\nlet c = process::Command::new(p);",
+        "// use std::process::Command;\nlet t = \"std::process\";",
+        "use std::{fs, processes::Command};",
+    ] {
+        assert_eq!(api_source_problems(fine), Vec::<String>::new(), "{fine}");
+    }
 }

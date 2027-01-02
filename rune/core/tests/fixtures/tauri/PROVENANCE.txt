@@ -33,3 +33,12 @@ digests in reading.json is a hash map's order in v0.6.3; this fixture happens to
 Nothing here has a real name, address, key or path: the library was "lib" in a neutral folder,
 the user is member@example.com, the class names are common school subjects. Job rows hold that
 folder's path as their knowledge_root.
+
+progress/: the flashcard and quiz progress files. `flashcards-input.json` and `quiz-input.json` are
+what a screen sends as `data` (keys in no order, an entry that is not an object, counts that are
+not whole numbers, fields a newer Arbor might add); `flashcards-v063.json` and `quiz-v063.json` are
+the files v0.6.3's `write_flashcard_progress` and `write_quiz_progress` made of them. They were
+made by running the lines of those two functions that build the bytes (`serde_json::to_vec_pretty`
+of the value, then a line break), copied from `commands.rs` at b8fd130, in a small program built
+with serde_json's default features as the v0.6.3 crate had them, not by the app (which the tests
+never run) and not by this crate's code.

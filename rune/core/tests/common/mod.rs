@@ -6,10 +6,12 @@
 //! [`AppDirs`] leaves them in the decoy, where [`Scratch::assert_decoy_empty`] sees them.
 #![allow(dead_code)]
 
+pub mod api_values;
 pub mod awkward;
 pub mod dictation;
 pub mod fds;
 pub mod files;
+pub mod import_world;
 pub mod log_pipe;
 pub mod real;
 pub mod scratch_home;
@@ -37,6 +39,24 @@ use tempfile::TempDir;
 pub const APP_ID: &str = "com.arbor.app";
 /// Set in the child process of [`run_in_child`]: the scratch folder it works in.
 pub const CHILD_ROOT_ENV: &str = "ARBOR_CORE_TEST_CHILD_ROOT";
+
+/// What a library a test makes has in its own git config so that no commit starts `git
+/// maintenance run --auto --detach`: that makes and removes files in `.git` while a test reads the
+/// tree. It is the library's config and not a global one, so Core's own git calls, their
+/// environment and the libraries Core makes are as they are, and the scratch `HOME` holds nothing
+/// of it.
+pub const NO_BACKGROUND_GIT: &str =
+    "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n\tautoDetach = false\n";
+
+/// Puts [`NO_BACKGROUND_GIT`] in the config of the library at `root`, after what is there.
+pub fn stop_background_git(root: &Path) {
+    use std::io::Write;
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join(".git").join("config"))
+        .unwrap();
+    config.write_all(NO_BACKGROUND_GIT.as_bytes()).unwrap();
+}
 
 /// A scratch folder with the pieces of a Core run in it. Dropping it deletes everything.
 pub struct Scratch {
@@ -86,6 +106,45 @@ pub fn library_in(scratch: &Scratch, name: &str) -> PathBuf {
     fs::create_dir_all(&path).unwrap();
     assert_library_is_scratch(scratch, &path);
     path
+}
+
+/// A folder outside the library, with an empty file in it (the one a database would be made in),
+/// and a link to what is in it where the library keeps `at` (`.arbor` itself, or a file in it).
+/// Returns the folder outside, for [`tree_of`].
+pub fn link_out(scratch: &Scratch, root: &Path, at: &str) -> PathBuf {
+    let outside = scratch
+        .dir
+        .path()
+        .join(format!("outside-{}", at.replace(['.', '/'], "_")));
+    fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("victim");
+    fs::write(&victim, "").unwrap();
+    let place = root.join(at);
+    fs::create_dir_all(place.parent().unwrap()).unwrap();
+    let target = if at == ".arbor" { &outside } else { &victim };
+    std::os::unix::fs::symlink(target, &place).unwrap();
+    outside
+}
+
+/// Every file under `dir` with its bytes, by name, and every folder: what a test compares to see
+/// that nothing was made, changed or removed there.
+pub fn tree_of(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    fn walk(dir: &Path, base: &Path, into: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(base).unwrap().to_path_buf();
+            if path.is_dir() {
+                into.push((name, None));
+                walk(&path, base, into);
+            } else {
+                into.push((name, Some(fs::read(&path).unwrap())));
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.sort();
+    found
 }
 
 /// `path` with `suffix` written after its text (`"/"` for a trailing slash): another spelling of

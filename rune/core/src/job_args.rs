@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::ApiError;
 use crate::job_scheduler::{Selection, SyncKind};
+use crate::json_keys::sorted_keys;
 use crate::names::validate_digest_path;
 
 /// The most characters of chat text a study job takes with `from-text`.
@@ -241,7 +242,7 @@ pub fn update_plan_json(
     plan_at_start: bool,
 ) -> String {
     let selections: &[Selection] = if plan_at_start { &[] } else { selections };
-    serde_json::json!({ "selections": selections, "courses": courses }).to_string()
+    sorted_keys(&serde_json::json!({ "selections": selections, "courses": courses })).to_string()
 }
 
 /// The worker call that commits a job's paths without syncing.

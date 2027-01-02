@@ -42,7 +42,7 @@ use arbor_core::dictation::{
 use arbor_core::events::{CoreEvent, DictationEvent};
 use arbor_core::{ErrorKind, MainThread};
 use common::dictation::{parts, Call, FakeMain, ManualTimers, Standin};
-use common::source::{code_only, word_positions};
+use common::source::{code_only, first_argument, word_positions};
 use common::standin::{pid_exists, sh};
 use common::{capture_log, Scratch};
 use core_support::Setup;
@@ -167,6 +167,7 @@ fn the_check_clears_a_program_that_declares_both_and_nothing_else() {
 // --- the real platform, in a test program --------------------------------------------------------
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "dictation is only on macOS")]
 fn a_start_in_a_test_program_gives_v063s_denied_message_and_lets_the_next_start_through() {
     // The tripwire: this program must not be a bundle that declares what dictation asks for, or
     // the real platform would be asked. A test program has no `Info.plist` of its own.
@@ -511,12 +512,175 @@ fn first_literal<'a>(source: &'a str, code: &str, open: usize) -> Option<&'a str
     Some(&source[quote + 1..end])
 }
 
+/// The pane of the api's form of the call, `open_privacy_settings(core, OpenPrivacySettingsArgs {
+/// pane: "x".into() })`: the literal, when the second argument is that struct literal, with the
+/// pane a string literal made with `.into()` and nothing else in it.
+fn api_pane<'a>(source: &'a str, code: &str, open: usize, end: usize) -> Option<&'a str> {
+    let inside = &code[open + 1..end - 1];
+    let first = first_argument(inside, 0);
+    let rest = inside[first.len()..].strip_prefix(',')?.trim_start();
+    let rest = rest
+        .strip_prefix("OpenPrivacySettingsArgs")?
+        .trim_start()
+        .strip_prefix('{')?
+        .trim_start()
+        .strip_prefix("pane")?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let quote = open + 1 + (inside.len() - rest.len());
+    let close = quote + 1 + rest[1..].find('"')?;
+    let after: String = code[close + 1..end - 1]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if ![".into()}", ".into(),}", ".into()},", ".into(),},"].contains(&after.as_str()) {
+        return None;
+    }
+    Some(&source[quote + 1..close])
+}
+
+/// The ways, besides `std::process` and a `Command`, that a test can start a program. A source
+/// that names `FolderOpener` or `OpenCommand` names none of them: what an opener is handed on a Mac
+/// is `/usr/bin/open`, and a test that starts it opens the owner's Finder, whether the opener or
+/// the test itself does so. A helper in another file is out of this rule's sight:
+/// [`OPENER_SOURCES`] is for that.
+const OTHER_WAYS_TO_START_A_PROGRAM: [&str; 13] = [
+    "libc",
+    "posix_spawn",
+    "posix_spawnp",
+    "run_opener",
+    "execv",
+    "execve",
+    "execvp",
+    "execl",
+    "execle",
+    "execlp",
+    "system",
+    "popen",
+    "vfork",
+];
+
+/// The test sources that may name `FolderOpener` or `OpenCommand`. An opener could hand its
+/// command to a helper in another file, which a look at one file can't see, so a new source that
+/// names one is flagged until someone has read where its command goes and added it here.
+const OPENER_SOURCES: [&str; 1] = ["core/tests/api_library.rs"];
+
+/// Whether `code` (as [`code_only`] gives it) names an opener or the command it is handed.
+fn names_an_opener(code: &str) -> bool {
+    ["FolderOpener", "OpenCommand"]
+        .iter()
+        .any(|name| !word_positions(code, name).is_empty())
+}
+
+/// What the test source `name` (its path under `rune/`) may not do: see [`test_problems`] and
+/// [`OPENER_SOURCES`].
+fn test_file_problems(name: &str, source: &str) -> Vec<String> {
+    let mut problems = test_problems(source);
+    if names_an_opener(&code_only(source)) && !OPENER_SOURCES.contains(&name) {
+        problems.push("names an opener and is not in OPENER_SOURCES".to_string());
+    }
+    problems
+}
+
+/// QA's planted file: the whole of a test whose own opener runs the program it is handed. Text only.
+const PLANTED_OPENER: &str = r####"// planted by QA, never compiled: a test's own opener that runs the system's program
+mod common;
+mod core_support;
+use common::library_in;
+use arbor_core::api::library::{open_command, open_folder, FolderOpener, OpenCommand, OpenFolderArgs};
+struct Real;
+impl FolderOpener for Real { fn open(&self, c: &OpenCommand, f: &Fleet) -> Result<(), ApiError> { std::process::Command::new(&c.program).args(&c.args).status().unwrap(); Ok(()) } }
+#[test]
+fn t() { let run = core_support::Setup::new().start(); let root = library_in(&run.scratch, "lib"); run.core.set_folder_opener(Arc::new(Real)); open_folder(&run.core, OpenFolderArgs { path: root.to_str().unwrap().into() }).unwrap(); }"####;
+
+/// QA's plant of the second review: the opener hands the command to a helper, which starts it.
+/// Text only.
+const PLANTED_HELPER: &str = r####"// planted by QA, never compiled: a test whose opener hands the command to a helper that starts it
+mod common;
+mod core_support;
+use common::library_in;
+use std::sync::Arc;
+use arbor_core::api::library::{open_folder, FolderOpener, OpenCommand, OpenFolderArgs};
+use arbor_core::process::Fleet;
+use arbor_core::ApiError;
+struct Real;
+impl FolderOpener for Real {
+    fn open(&self, c: &OpenCommand, _f: &Fleet) -> Result<(), ApiError> {
+        launch(c)
+    }
+}
+fn launch(c: &OpenCommand) -> Result<(), ApiError> {
+    let p = &c.program;
+    std::process::Command::new(p).args(&c.args).status().unwrap();
+    Ok(())
+}
+#[test]
+fn opens_for_real() {
+    let run = core_support::Setup::new().start();
+    run.core.set_folder_opener(Arc::new(Real));
+    let root = library_in(&run.scratch, "lib");
+    open_folder(&run.core, OpenFolderArgs { path: root.to_str().unwrap().into() }).unwrap();
+}"####;
+
+/// QA's other plant of the second review: a test records the command, then runs what it recorded.
+/// Text only.
+const PLANTED_RERUN: &str = r####"// planted by QA, never compiled: a test that records the command, then runs what it recorded
+mod common;
+mod core_support;
+use common::library_in;
+use std::sync::{Arc, Mutex};
+use arbor_core::api::library::{open_folder, FolderOpener, OpenCommand, OpenFolderArgs};
+use arbor_core::process::Fleet;
+use arbor_core::ApiError;
+#[derive(Default)]
+struct Recorder(Mutex<Vec<OpenCommand>>);
+impl FolderOpener for Recorder {
+    fn open(&self, command: &OpenCommand, _fleet: &Fleet) -> Result<(), ApiError> {
+        self.0.lock().unwrap().push(command.clone());
+        Ok(())
+    }
+}
+#[test]
+fn opens_what_it_saw() {
+    let run = core_support::Setup::new().start();
+    let recorder = Arc::new(Recorder::default());
+    run.core.set_folder_opener(recorder.clone());
+    let root = library_in(&run.scratch, "lib");
+    open_folder(&run.core, OpenFolderArgs { path: root.to_str().unwrap().into() }).unwrap();
+    let seen = recorder.0.lock().unwrap().clone();
+    let first = seen[0].clone();
+    let to_run = first.program;
+    std::process::Command::new(to_run).args(first.args).status().unwrap();
+}"####;
+
+/// A recorder that starts nothing, whose field is named like a word a list of names would flag.
+/// Text only.
+const HARMLESS_RECORDER: &str = r####"// QA's harmless recorder, never compiled: its field is called `output`
+use std::sync::{Arc, Mutex};
+use arbor_core::api::library::{FolderOpener, OpenCommand};
+use arbor_core::process::Fleet;
+use arbor_core::ApiError;
+#[derive(Default)]
+struct Recorder { output: Mutex<Vec<OpenCommand>> }
+impl FolderOpener for Recorder {
+    fn open(&self, command: &OpenCommand, _fleet: &Fleet) -> Result<(), ApiError> {
+        self.output.lock().unwrap().push(command.clone());
+        Ok(())
+    }
+}"####;
+
 /// What a test source names that would ask the system, or open System Settings. Comments and the
 /// insides of strings are not looked at, so a sample in a string is not a finding.
 ///
 /// * None of the system's classes or methods, nor the crates that bind them.
 /// * `open_privacy_settings` is called, as a method or a function, with a string literal that is
-///   no pane. A pane in a variable, or the name used as a value, may be any of the three.
+///   no pane; the api's form takes the core first and then `OpenPrivacySettingsArgs { pane:
+///   "<no pane>".into() }`, written out in the call. A pane in a variable, or the name used as a
+///   value, may be any of the three.
 /// * `privacy_command(…)` is followed by what reads its text or its error and nothing else, so
 ///   the command it makes never reaches `run_opener`. `OPENER` is not named, and no `Command` is
 ///   made of the program `open`.
@@ -532,8 +696,11 @@ fn test_problems(source: &str) -> Vec<String> {
         if is_declared(&code, at) {
             continue;
         }
-        let open = call_after(&code, at + "open_privacy_settings".len());
-        match open.and_then(|(open, _)| first_literal(source, &code, open)) {
+        let call = call_after(&code, at + "open_privacy_settings".len());
+        let pane = call.and_then(|(open, end)| {
+            first_literal(source, &code, open).or_else(|| api_pane(source, &code, open, end))
+        });
+        match pane {
             Some(pane) if !PANES.contains(&pane) => {}
             Some(pane) => problems.push(format!("opens the pane {pane}")),
             None => problems.push("opens a pane that is not a literal".to_string()),
@@ -567,24 +734,71 @@ fn test_problems(source: &str) -> Vec<String> {
             problems.push("starts the program open".to_string());
         }
     }
+    // A source that names an opener or the command it is handed starts no program of any kind:
+    // its openers only record. A test that needs git there takes it from the shared helper.
+    if names_an_opener(&code) {
+        if common::source::names_path(&code, "std::process") {
+            problems.push("names std::process where an opener is named".to_string());
+        }
+        if !word_positions(&code, "Command").is_empty() {
+            problems.push("names a Command where an opener is named".to_string());
+        }
+        for word in OTHER_WAYS_TO_START_A_PROGRAM {
+            if !word_positions(&code, word).is_empty() {
+                problems.push(format!("names {word} where an opener is named"));
+            }
+        }
+    }
     problems
 }
 
 #[test]
 fn no_test_asks_the_system_or_opens_system_settings() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut tests = Vec::new();
-    common::source::rust_files_under(&root.join("tests"), &mut tests);
-    assert!(tests.len() > 10, "the tests of the crate were not found");
+    // Every crate's tests: the app's can reach an opener as well as Core's.
+    let tests: Vec<_> = common::source::workspace_sources()
+        .into_iter()
+        .filter(|(name, _)| name.contains("/tests/"))
+        .collect();
+    for crate_tests in ["core/tests/", "app/tests/"] {
+        let count = tests.iter().filter(|t| t.0.starts_with(crate_tests));
+        assert!(count.count() > 5, "{crate_tests} was not found");
+    }
     let mut found = Vec::new();
-    for file in tests {
-        let source = fs::read_to_string(&file).unwrap();
-        let name = file.strip_prefix(root).unwrap().display().to_string();
-        for problem in test_problems(&source) {
+    for (name, source) in &tests {
+        for problem in test_file_problems(name, source) {
             found.push(format!("{name}: {problem}"));
         }
     }
     assert_eq!(found, Vec::<String>::new());
+    for name in OPENER_SOURCES {
+        let source = tests.iter().find(|t| t.0 == name);
+        assert!(
+            source.is_some_and(|(_, source)| names_an_opener(&code_only(source))),
+            "{name} names no opener any more: take it out of OPENER_SOURCES"
+        );
+    }
+}
+
+/// An opener that hands its command to a runner in another file, which names no opener itself.
+#[test]
+fn a_new_test_source_that_names_an_opener_is_flagged_until_it_is_listed() {
+    let split = "impl FolderOpener for Real { fn open(&self, c: &OpenCommand, _f: &Fleet) -> R { common::runner::run_it(&c.program, &c.args); Ok(()) } }";
+    assert_eq!(test_problems(split), Vec::<String>::new());
+    for name in ["core/tests/planted.rs", "app/tests/common/api_library.rs"] {
+        for source in [split, "fn f(c: &OpenCommand) { common::runner::run_it(c) }"] {
+            assert_eq!(
+                test_file_problems(name, source).len(),
+                1,
+                "{name}: {source}"
+            );
+        }
+        let unnamed = "// FolderOpener\nlet said = \"OpenCommand\";";
+        assert_eq!(test_file_problems(name, unnamed), Vec::<String>::new());
+    }
+    assert_eq!(
+        test_file_problems(OPENER_SOURCES[0], split),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -609,6 +823,14 @@ fn the_test_scan_flags_each_way_to_ask_or_open_and_passes_a_harmless_test() {
         "let open = Core::open_privacy_settings;\nopen(&core, \"camera\")",
         "Core::open_privacy_settings(&core, \"camera\")",
         "open_privacy_settings(\"speech\", &log)",
+        // The api's form, with a pane that opens, one that is not a literal, and a struct made
+        // elsewhere.
+        "open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: \"speech\".into() })",
+        "dictation::open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: \"dictation\".into() })",
+        "open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: pane.into() })",
+        "open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: \"camera\".into(), other })",
+        "open_privacy_settings(&core, OpenPrivacySettingsArgs { pane: \"camera\".to_string() })",
+        "open_privacy_settings(&core, args)",
         // What `privacy_command` makes, run by the opener.
         "run_opener(privacy_command(\"speech\").unwrap(), &log).unwrap();",
         "let command = privacy_command(\"speech\").unwrap();\nrun_opener(command, &log).unwrap();",
@@ -618,6 +840,20 @@ fn the_test_scan_flags_each_way_to_ask_or_open_and_passes_a_harmless_test() {
         "run_opener(Command::new(OPENER).arg(\"x\"), &log)",
         "run_opener(Command::new(\"open\").arg(\"x\"), &log)",
         "let c = arbor_core::process::Command::new(\"/usr/bin/open\");",
+        // A source that names an opener or its command and starts a program in any way: the
+        // program it was handed is `/usr/bin/open` on a Mac. The opener itself, a helper, the test
+        // body and a recorded command run again all count.
+        PLANTED_OPENER,
+        PLANTED_HELPER,
+        PLANTED_RERUN,
+        "use std::process::Command as C;\nimpl FolderOpener for Real { fn open(&self, c: &OpenCommand, _f: &Fleet) -> R { C::new(&c.program).spawn().unwrap(); Ok(()) } }",
+        "impl arbor_core::api::library::FolderOpener for Real { fn open(&self, c: &OpenCommand, f: &Fleet) -> R { arbor_core::process::run(Command::new(&c.program), o); Ok(()) } }",
+        "use std::{fs, process};\nlet o: Arc<dyn FolderOpener> = recorder;\nlet c = process::Command::new(x);",
+        "impl<T> FolderOpener for Real<T> { fn open(&self, c: &OpenCommand, f: &Fleet) -> R { unsafe { libc::execv(p, a) }; Ok(()) } }",
+        "let seen: Vec<OpenCommand> = recorder.0.lock().unwrap().clone();\nlet opened = Command::new(&seen[0].program).status();",
+        "let seen: Vec<OpenCommand> = recorder.0.lock().unwrap().clone();\nrun_opener(seen[0].clone(), &log);",
+        "let o: Arc<dyn FolderOpener> = r;\nunsafe { libc::posix_spawn(&mut pid, path, a, b, c, d) };",
+        "let o: Arc<dyn FolderOpener> = r;\nstd::process::exit(1);",
     ];
     for sample in bad {
         assert!(!test_problems(sample).is_empty(), "missed: {sample}");
@@ -625,6 +861,8 @@ fn the_test_scan_flags_each_way_to_ask_or_open_and_passes_a_harmless_test() {
     let fine = [
         "let error = run.core.open_privacy_settings(\"camera\").unwrap_err();",
         "assert_eq!(core.open_privacy_settings(\"nowhere\").unwrap_err().kind, ErrorKind::Invalid);",
+        "open_privacy_settings(&run.core, OpenPrivacySettingsArgs { pane: \"camera\".into() }).unwrap_err()",
+        "open_privacy_settings(\n    &run.core,\n    OpenPrivacySettingsArgs {\n        pane: \"camera\".into(),\n    },\n)",
         "assert_eq!(privacy_command(pane).unwrap().display(), format!(\"open {link}\"));",
         "let link = privacy_command(\"speech\").unwrap().display();",
         "let refused = privacy_command(\"camera\").unwrap_err();",
@@ -638,6 +876,14 @@ fn the_test_scan_flags_each_way_to_ask_or_open_and_passes_a_harmless_test() {
         "fn open_privacy_settings_unavailable_off_macos() {}",
         "let authorization_status_text = \"unknown\";",
         "let request_authorization_count = 2;",
+        // A test's own opener that records, and a test that reads what it recorded.
+        "impl FolderOpener for Recorder { fn open(&self, command: &OpenCommand, _fleet: &Fleet) -> Result<(), ApiError> { self.0.lock().unwrap().push(command.clone()); Ok(()) } }",
+        HARMLESS_RECORDER,
+        "let seen = recorder.0.lock().unwrap().clone();\nassert!(seen[0].program.is_absolute());\nlet o: Arc<dyn FolderOpener> = recorder;\nstd::thread::spawn(move || ());",
+        "// impl FolderOpener for Real { fn open() { Command::new(&c.program) } }",
+        "use arbor_core::api::library::{FolderOpener, OpenCommand};\nlet o: Arc<dyn FolderOpener> = recorder;",
+        // A source that names no opener may run what it likes (git, a stand-in).
+        "let git = Command::new(GIT).arg(\"init\");",
     ];
     for sample in fine {
         assert_eq!(test_problems(sample), Vec::<String>::new(), "{sample}");
@@ -788,6 +1034,7 @@ fn each_pane_is_opened_by_the_open_program_with_its_link() {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "macos"), ignore = "dictation is only on macOS")]
 fn an_unknown_pane_is_refused_before_any_child_is_started() {
     let run = Setup::new().start();
     let refused = run.core.open_privacy_settings("camera").unwrap_err();

@@ -1,5 +1,12 @@
 //! The Arbor Rune app: an empty window for now, drawn by Rune.
 
+#[expect(
+    dead_code,
+    reason = "no screen calls the backend yet, and nothing starts Core"
+)]
+mod backend;
+#[expect(dead_code, reason = "no screen holds a cache yet")]
+mod cache;
 mod cli;
 #[expect(
     dead_code,
@@ -7,6 +14,18 @@ mod cli;
 )]
 mod keychain;
 mod ui;
+
+// What a test starts a Core with: the same scratch set-up as the tests of `arbor-core`, stand-in
+// worker and fake watcher included.
+#[cfg(test)]
+#[path = "../../core/tests/api_support/mod.rs"]
+mod api_support;
+#[cfg(test)]
+#[path = "../../core/tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+#[path = "../../core/tests/core_support/mod.rs"]
+mod core_support;
 
 use std::process::ExitCode;
 

@@ -60,9 +60,9 @@ use std::time::Duration;
 use crate::worker_env::WorkerEnv;
 
 pub use drive::{End, Finished, RunOptions, DRAIN_GRACE, GENTLE_GRACE, OUTPUT_LIMIT, STDERR_KEEP};
-pub use fleet::Fleet;
 #[doc(hidden)]
 pub use fleet::StartStage;
+pub use fleet::{Fleet, Sequence};
 pub use group::Group;
 /// The write end of a long-lived child's standard input, for the one caller that keeps one.
 pub use std::process::ChildStdin;
@@ -139,6 +139,8 @@ pub struct Command {
     refused: Option<String>,
     /// The fleet the child is entered in, and whether a quit spares it.
     fleet: Option<(Fleet, bool)>,
+    /// Whether the child is a call of a [`Sequence`].
+    in_sequence: bool,
 }
 
 impl fmt::Debug for Command {
@@ -175,6 +177,7 @@ impl Command {
             stdin: Stdin::Null,
             refused: None,
             fleet: None,
+            in_sequence: false,
         }
     }
 
@@ -183,6 +186,14 @@ impl Command {
     /// fleet closed is not made: the start fails as [`SpawnError::Quitting`].
     pub fn in_fleet(mut self, fleet: &Fleet, spared: bool) -> Command {
         self.fleet = Some((fleet.clone(), spared));
+        self
+    }
+
+    /// Enters the child in the fleet of `sequence`, spared, as a call of that sequence: a quit
+    /// that comes while the sequence is held lets this call start and finish.
+    pub(crate) fn in_sequence(mut self, sequence: &Sequence) -> Command {
+        self.fleet = Some((sequence.fleet(), true));
+        self.in_sequence = true;
         self
     }
 
@@ -371,10 +382,13 @@ impl Command {
         let mut start = || command.spawn();
         let (mut child, lease) = match &self.fleet {
             Some((fleet, spared)) => {
-                let (child, lease) = fleet.start(*spared, start).map_err(|error| match error {
-                    fleet::StartError::Closed => SpawnError::Quitting,
-                    fleet::StartError::Spawn(e) => SpawnError::Start(e),
-                })?;
+                let (child, lease) =
+                    fleet
+                        .start(*spared, self.in_sequence, start)
+                        .map_err(|error| match error {
+                            fleet::StartError::Closed => SpawnError::Quitting,
+                            fleet::StartError::Spawn(e) => SpawnError::Start(e),
+                        })?;
                 (child, Some(lease))
             }
             None => (start().map_err(SpawnError::Start)?, None),

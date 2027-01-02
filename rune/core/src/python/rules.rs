@@ -20,8 +20,10 @@ pub fn worker_deadline(sub_args: &[String]) -> Duration {
         "sync" if sub_args.iter().any(|arg| arg == "--show") => 30,
         "sync" => 120,
         "reindex" => 300,
-        // Renames files, commits, then reindexes the class.
-        "rename-lecture" => 120,
+        // Each renames or removes files, commits once and reindexes the class (the auto-names
+        // commit once per file, so they may take longer).
+        "rename-lecture" | "replace-lecture" | "split-source" => 120,
+        "apply-auto-names" => 300,
         // Fingerprints every picked file that clashes with a source, page by page, so the time
         // grows with the page count; twice `reindex`'s.
         "classify-import" => 600,
@@ -50,6 +52,63 @@ pub fn serve_eligible(sub_args: &[String]) -> bool {
         "sync" => sub_args.iter().any(|arg| arg == "--show"),
         _ => false,
     }
+}
+
+/// The library a worker call is for: the value of its `--root`, or for `chat`, which reads its
+/// request from standard input, the request's `root`. `None` for a call that names none.
+pub fn library_of(sub_args: &[String], stdin: Option<&[u8]>) -> Option<String> {
+    if sub_command(sub_args) == "chat" {
+        let request: serde_json::Value = serde_json::from_slice(stdin?).ok()?;
+        return request.get("root")?.as_str().map(str::to_string);
+    }
+    let mut args = sub_args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--root" {
+            return args.next().cloned();
+        }
+        if let Some(value) = arg.strip_prefix("--root=") {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// Whether a call syncs the library with its remote: a `sync` that is not one of the four that
+/// only read or set something (`--show`, `--set-remote`, `--shared`, `--no-shared`, which the
+/// worker answers before it syncs), and `sync-continue`. `sync --if-enabled`, the owed sync, is
+/// one.
+pub fn is_sync_call(sub_args: &[String]) -> bool {
+    match sub_command(sub_args) {
+        "sync-continue" => true,
+        "sync" => !sub_args.iter().any(|arg| {
+            matches!(arg.as_str(), "--show" | "--shared" | "--no-shared")
+                || arg.starts_with("--set-remote")
+        }),
+        _ => false,
+    }
+}
+
+/// The address a call gives the worker to put in, or to clone from: the value of `--set-remote`
+/// of a `sync`, and of `--url` of a `library-join`.
+pub fn address_given(sub_args: &[String]) -> Option<&str> {
+    let flag = match sub_command(sub_args) {
+        "sync" => "--set-remote",
+        "library-join" => "--url",
+        _ => return None,
+    };
+    let mut args = sub_args.iter();
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            return args.next().map(String::as_str);
+        }
+        if let Some(value) = arg
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// Where the action of a `study-progress` call is: the first word after `--root <x>` and

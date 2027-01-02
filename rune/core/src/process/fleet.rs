@@ -33,6 +33,17 @@
 //! spared one included, ends that child itself. So a spared child that was being made when the
 //! last kill came does not outlive it.
 //!
+//! # A sequence of calls
+//!
+//! A commit made of several `git` calls (`git init`, then `git commit`) is cut in the middle by a
+//! quit that lets each call finish but refuses the next one: the repository is left with no
+//! commit. A [`Sequence`] is taken before the first call, while the fleet is open, and held until
+//! the last: it counts as a spared start for the whole time ([`Fleet::wait_spared_gone`] waits for
+//! it), and the calls made in it ([`Command::in_sequence`](super::Command::in_sequence)) are
+//! spared, and are made after a close too, until the last kill. Nothing else changes: a spared
+//! call that is not in a sequence is refused after a close, and so is a sequence that is taken
+//! after it.
+//!
 //! # Entries go before the child is waited for
 //!
 //! A group's number is only ours while its leader has not been waited for: afterwards it can be
@@ -128,6 +139,32 @@ impl Drop for Lease {
     }
 }
 
+/// A run of spared calls that a quit lets finish together: see the module's text. Clones share
+/// the one hold, which ends when the last of them is dropped.
+#[derive(Clone)]
+pub struct Sequence {
+    hold: Arc<SequenceHold>,
+}
+
+struct SequenceHold {
+    shared: Arc<Shared>,
+}
+
+impl Drop for SequenceHold {
+    fn drop(&mut self) {
+        self.shared.lock().spared_starts -= 1;
+        self.shared.gone.notify_all();
+    }
+}
+
+impl Sequence {
+    pub(super) fn fleet(&self) -> Fleet {
+        Fleet {
+            shared: self.hold.shared.clone(),
+        }
+    }
+}
+
 /// A spared start, from before it looks at the closed flag until its child is entered or it has
 /// none.
 struct SparedStart<'a>(&'a Shared);
@@ -202,18 +239,41 @@ impl Fleet {
         }
     }
 
+    /// Begins a sequence of spared calls (see the module's text). `None` when the fleet is closed:
+    /// nothing begins once a quit is past its grace.
+    pub(crate) fn sequence(&self) -> Option<Sequence> {
+        // Counted before the flag is looked at, as a spared start is: a quit that closes the fleet
+        // and then waits for the spared either finds the sequence counted, or the sequence finds
+        // the flag.
+        self.shared.lock().spared_starts += 1;
+        let sequence = Sequence {
+            hold: Arc::new(SequenceHold {
+                shared: self.shared.clone(),
+            }),
+        };
+        // Dropped here when closed, which takes the count back.
+        (!self.is_closed()).then_some(sequence)
+    }
+
     /// Makes a child with `spawn` and enters it, `spared` or not. Refused when the fleet is
-    /// closed.
+    /// closed, unless `in_sequence` (a call of a [`Sequence`], which is `spared` too): that one is
+    /// refused only after the last kill.
     pub(super) fn start(
         &self,
         spared: bool,
+        in_sequence: bool,
         spawn: impl FnOnce() -> io::Result<Child>,
     ) -> Result<(Child, Lease), StartError> {
         self.stage(StartStage::Before);
         // Counted before the flag is looked at: a quit that closes the fleet and then waits for
         // the spared either finds this start counted, or this start finds the flag.
         let _under_way = spared.then(|| SparedStart::new(&self.shared));
-        if self.is_closed() {
+        let refused = if in_sequence {
+            self.shared.killed_all.load(Ordering::SeqCst)
+        } else {
+            self.is_closed()
+        };
+        if refused {
             return Err(StartError::Closed);
         }
         self.stage(StartStage::Making);

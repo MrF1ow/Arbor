@@ -9,7 +9,7 @@ watches:
   - python/pyproject.toml
   - .github/workflows/test.yml
   - docs/superpowers/plans/2026-10-17-roadmap-completion/linux-live-run.md
-updated: "48b81e34b224329c4cd4fa2410c9b4dcf74657c7"
+updated: "84c9070d538b1e585df106f932a414f4c36538b8"
 ---
 
 # Run, test and verify Arbor
@@ -62,9 +62,9 @@ Four parts: `python/` (the `arbor-worker` CLI, uv), `desktop/` (React + Vite fro
 - **Marketplace pins:** a PR that moves a pin in `marketplace/index.json` must merge with a merge commit, or the pinned commit becomes unreachable.
 
 ## Rune app (`rune/`)
-- Its own Cargo workspace; it never touches `desktop/` or `python/`. Checks, from `rune/`, run on the Mac with the GPU scene tests: `timeout 600 cargo fmt --check`, `timeout 1800 cargo clippy --workspace --all-targets -- -D warnings`, `timeout 2400 cargo test --workspace`. Run `uv sync --project python` first (CI does): four test programs (`python_real`, `search_real`, `job_runner_real`, `quit_real`) run the real Python worker. Tests that wait for macOS's file events or start new programs can be slow on a busy Mac; a run that hits its limit with no failed test is run again.
+- Its own Cargo workspace; it never touches `desktop/` or `python/`. Checks, from `rune/`, run on the Mac with the GPU scene tests: `timeout 600 cargo fmt --check`, `timeout 1800 cargo clippy --workspace --all-targets -- -D warnings`, `timeout 2400 cargo test --workspace`. Run `uv sync --project python` first (CI does): sixteen test programs run the real Python worker (every `*_real`, `lecture_names`, `repo_locks`, `role`, one test of `isolation`). Tests that wait for macOS's file events or start new programs can be slow on a busy Mac; a run that hits its limit with no failed test is run again.
 - CI's `rune` job (`macos-latest`) runs the same with `RUNE_ALLOW_NO_GPU=1`, and `rune/scripts/ci-test.sh` runs the tests one at a time and lists each GPU scene that skipped, by test program and test name, in the log and the job summary. The Mac run is the gate; a PR from a `rune/` phase merges only on the owner's word.
-- Live runs are headless only, by the steps in `rune/LIVE-RUN.md`: scratch `HOME` and `GIT_CONFIG_GLOBAL`, a seeded `settings.json`, the built binary (`rune/scripts/bundle.sh`) run as `arbor-rune --script … --snap …`, and a teardown that kills only the PIDs the run started, then checks with `pgrep -x arbor-rune` that none is left. Never run `arbor-rune` without `--snap`, `--script` or `--tree`: it opens a window. No Xvfb, and nothing in `rune/` opens a window unless the owner asks.
+- Live runs are headless only, by the steps in `rune/LIVE-RUN.md`: scratch `HOME` and `GIT_CONFIG_GLOBAL`, a seeded `settings.json`, the built binary (`rune/scripts/bundle.sh`) run as `arbor-rune --script … --snap …`, and a teardown that kills only the PIDs the run started, then checks with `pgrep -x arbor-rune` that none is left. Never run `arbor-rune` without `--snap`, `--script` or `--tree`: it opens a window. No Xvfb, and no window unless the owner asks.
 - Claude Code has no login under a scratch `HOME` (it is in the Keychain), so a live run that needs the provider can't work there: use fakes. The doc's pre-check, `claude -p ok` on its own, uses the owner's normal login (its sections 3 and 4).
 
 ## Clean up

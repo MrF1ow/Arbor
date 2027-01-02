@@ -19,7 +19,7 @@ pub struct KeyAccess<'a> {
 }
 
 /// The variables for one worker command. Its `Debug` shows the names and never a value.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WorkerEnv {
     pairs: Vec<(String, String)>,
     denied: Vec<&'static str>,
@@ -33,6 +33,14 @@ impl WorkerEnv {
     /// The providers whose Keychain read was refused, so their key is not among the pairs.
     pub fn denied(&self) -> &[&'static str] {
         &self.denied
+    }
+
+    /// These variables and one more, `name` set to `value`: the last of a name is the one a worker
+    /// gets.
+    pub(crate) fn with_pair(&self, name: &str, value: &str) -> WorkerEnv {
+        let mut env = self.clone();
+        env.push(name, value);
+        env
     }
 
     fn push(&mut self, name: &str, value: &str) {

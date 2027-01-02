@@ -1,0 +1,32 @@
+{
+  "c1": {
+    "correct": 2,
+    "due_at": "2026-12-24T09:00:00Z",
+    "ease": 2.6,
+    "future": {
+      "a": {},
+      "z": [
+        1,
+        null,
+        "x"
+      ]
+    },
+    "interval_days": 4,
+    "seen": 3,
+    "wrong": 1
+  },
+  "c2": "odd",
+  "c3": {
+    "correct": 0,
+    "due_at": null,
+    "ease": 2.5,
+    "interval_days": 0,
+    "seen": 1,
+    "wrong": 1
+  },
+  "c4": {
+    "correct": 0,
+    "seen": 1.5,
+    "wrong": 0
+  }
+}

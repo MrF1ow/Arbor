@@ -9,9 +9,16 @@ arbor-core = { path = "../core" }
 keyring = { version = "3", features = ["apple-native"] }
 rune.workspace = true
 rune-kit.workspace = true
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 
 [features]
 tooling = ["rune/tooling"]
 
 [dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+libc = "0.2"
+notify = "6"
+rune-core.workspace = true
+rusqlite = { version = "0.30", features = ["bundled"] }
+tempfile = "3"
 toml = "1"

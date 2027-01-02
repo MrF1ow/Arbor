@@ -11,7 +11,7 @@ mod core_support;
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -93,7 +93,7 @@ esac
 fn commit_waiting_for(began: &Fifo, go: &Fifo) -> String {
     format!(
         r#"    echo $$ > "$here/commit-pid"
-    echo x > '{}'
+    printf x > '{}'
     read go < '{}' || true
     echo done > "$here/commit-done"
     exit 0"#,
@@ -414,6 +414,17 @@ fn a_call_that_does_not_end_is_left_at_the_end_of_the_grace() {
 /// it is under way like one that runs, and gets the same time.
 #[test]
 fn a_commit_whose_process_is_being_made_at_the_grace_is_let_finish_too() {
+    // The first process is the `git` that reads the library's remote, the second is the commit.
+    a_quit_while_a_process_of_a_commit_is_being_made(1);
+}
+
+/// The commit is under way from the look at the library's remote on, which comes just before it.
+#[test]
+fn a_commit_whose_remote_is_being_looked_at_at_the_grace_is_let_finish_too() {
+    a_quit_while_a_process_of_a_commit_is_being_made(0);
+}
+
+fn a_quit_while_a_process_of_a_commit_is_being_made(pass: usize) {
     let mut setup = Setup::new().with_timings(Timings {
         quit_ceiling: AN_HOUR,
         ..Timings::fast()
@@ -431,7 +442,7 @@ fn a_commit_whose_process_is_being_made_at_the_grace_is_let_finish_too() {
     let id = submit_update(&jobs.run.core, &jobs.hangme, "Bio", 1);
     assert!(is_own_child(jobs.pid("hang-pid")));
     let fleet = jobs.run.core.fleet().clone();
-    let (held, make) = hold_the_next_start(&fleet);
+    let (held, make) = hold_a_start(&fleet, pass);
     let_worker_end.signal(WAIT);
     held.recv_timeout(WAIT).unwrap();
     let (thread, done) = shut_down_on_a_thread(&jobs.run.core);
@@ -798,12 +809,17 @@ fn quit_now_twice_after_begin_quit_during_shutdown_and_from_two_threads_is_safe(
 /// Holds the next child's start where its process is made, as an exec that never returns, until
 /// the returned sender is used. The receiver says when the start is held; later starts pass.
 fn hold_the_next_start(fleet: &Fleet) -> (Receiver<()>, Sender<()>) {
+    hold_a_start(fleet, 0)
+}
+
+/// [`hold_the_next_start`] for the start after `pass` others, which are let through.
+fn hold_a_start(fleet: &Fleet, pass: usize) -> (Receiver<()>, Sender<()>) {
     let (inside_tx, inside_rx) = channel();
     let (go_tx, go_rx) = channel::<()>();
     let go_rx = Mutex::new(go_rx);
-    let held = AtomicBool::new(false);
+    let seen = AtomicUsize::new(0);
     fleet.on_start(move |stage| {
-        if stage == StartStage::Making && !held.swap(true, Ordering::SeqCst) {
+        if stage == StartStage::Making && seen.fetch_add(1, Ordering::SeqCst) == pass {
             let _ = inside_tx.send(());
             let _ = go_rx.lock().unwrap().recv_timeout(WAIT);
         }

@@ -586,3 +586,55 @@ fn the_real_files_pass() {
         "{got:?}"
     );
 }
+
+/// Each row of the logic Core owns (U5.2, U5.3, U5.4 and U5.8) has a proof, not `pending`. How many
+/// other rows are filled is not held: a screen's rows are filled when its tests exist.
+#[test]
+fn each_row_of_the_logic_core_owns_has_a_proof() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let parity = std::fs::read_to_string(root.join("PARITY.md")).unwrap();
+    let owned = ["U5.2.", "U5.3.", "U5.4.", "U5.8."];
+    let mut filled = 0;
+    for line in parity.lines().filter(|l| l.starts_with("| U")) {
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let (id, proof) = (cells[0], cells[3]);
+        if owned.iter().any(|prefix| id.starts_with(prefix)) {
+            assert_ne!(
+                proof, "pending",
+                "{id} is the logic Core owns and has no proof"
+            );
+            filled += 1;
+        }
+    }
+    for prefix in owned {
+        assert!(
+            parity
+                .lines()
+                .any(|line| line.starts_with(&format!("| {prefix}"))),
+            "{prefix}: no sub-row"
+        );
+    }
+    assert!(filled > 0, "no row of the logic Core owns was found");
+}
+
+/// What the port does differently from v0.6.3 is written down once each, in lines that begin
+/// `A known difference from v0.6.3`: naming a refused lecture, the folder opener, a class made in
+/// a library that is gone, a study file whose fields are not of the types the app reads, and the
+/// words for a provider the app does not know.
+#[test]
+fn the_known_differences_from_v063_are_each_written_down() {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../PARITY.md"))
+        .unwrap();
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let known = flat.matches("**A known difference from v0.6.3**").count();
+    assert_eq!(known, 5, "the lines of known differences");
+    for said in [
+        "when naming a lecture is refused",
+        "\"open folder\" waits for the system's program",
+        "\"Library folder not found: <path>\"",
+        "a study file whose fields are not of the types the app reads is an error",
+        "\"Unknown provider: x\", where v0.6.3 showed \"unknown provider: 'x'\"",
+    ] {
+        assert!(flat.contains(said), "PARITY.md says nothing like: {said}");
+    }
+}

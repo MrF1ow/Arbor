@@ -200,6 +200,40 @@ fn a_key_is_hidden_in_every_form_in_the_answer_of_a_one_shot_call() {
     }
 }
 
+#[test]
+fn a_key_is_hidden_in_every_form_in_the_lines_of_a_chat() {
+    for key in KEYS {
+        let scratch = Scratch::new();
+        let bridge = connected(&scratch, WORKER, key);
+        let mut lines = Vec::new();
+        let code = bridge
+            .run_chat("openai_api", b"{}", &CancelToken::new(), &mut |line, _| {
+                lines.push(line.to_string())
+            })
+            .unwrap();
+        assert_eq!(code, Some(0));
+        assert!(lines.len() > 3, "{lines:?}");
+        assert_hidden("a chat's lines", key, &lines.join("\n"));
+        assert!(lines[0].contains("***"), "{lines:?}");
+    }
+}
+
+#[test]
+fn a_key_is_hidden_in_every_form_in_both_streams_of_a_captured_call() {
+    for key in KEYS {
+        let scratch = Scratch::new();
+        let bridge = connected(&scratch, WORKER, key);
+        let output = bridge
+            .run_captured(&args(&["update", "--provider", "openai_api"]), PROMPT)
+            .unwrap();
+        assert_eq!(output.code, Some(0));
+        assert_hidden("a captured call's stdout", key, &output.stdout);
+        assert_hidden("a captured call's stderr", key, &output.stderr);
+        assert!(output.stdout.contains("***"), "{output:?}");
+        assert!(output.stderr.contains("***"), "{output:?}");
+    }
+}
+
 /// Lines and an answer with no key in them, with the awkward things a rewrite could change:
 /// escapes, other letters, a number with a fraction, a long one, the order of the fields.
 const PLAIN: &str = r#"

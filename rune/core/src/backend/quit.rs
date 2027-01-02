@@ -9,10 +9,11 @@
 //! # `begin_quit`
 //!
 //! Before it waits for anything, on the caller's thread, `begin_quit` makes the saves
-//! ([`Inner::save_first`]: the grade queue's file; the chat answers that are being written are to
-//! join it there, see the last section), and only then does new work get `Busy` "Arbor is
-//! quitting." A save waits for the queue's lock and the file's at most [`SAVE_WAIT`] each (a change
-//! holds the first while its closure runs), and one that was not made is tried again at the end of
+//! ([`Inner::save_first`]: the grade queue's file, and a line in the thread's file for each chat
+//! answer that is going, the text so far and a note that it was cut short), and only then does new
+//! work get `Busy` "Arbor is quitting." A save waits for the queue's lock and the file's at most
+//! [`SAVE_WAIT`] each (a change holds the first while its closure runs), the chat answers' saves
+//! together at most [`SAVE_WAIT`], and a queue save that was not made is tried again at the end of
 //! `shutdown`. A second call does nothing. The rest runs on a thread of Core's, in this order, and
 //! every step is bounded:
 //!
@@ -24,10 +25,16 @@
 //!    runner's gate (a cancel file on a volume that does not answer), the app's own code. The quit's
 //!    thread waits for it no longer than the end of the grace, and goes on whether it has ended or
 //!    not;
-//! 2. the running jobs, and every api call that is at work
-//!    ([`Calls::wait_idle`](crate::calls::Calls::wait_idle)), get [`CoreConfig::quit_grace`] to
-//!    end. A child that serves neither (the login shell that is asked for the `PATH`, a check of
-//!    the sign-in, the idle `serve` worker) holds the quit up for no time;
+//! 2. the running jobs, every api call that is at work
+//!    ([`Calls::wait_idle`](crate::calls::Calls::wait_idle)), every chat answer and every grade
+//!    write that is on its way get [`CoreConfig::quit_grace`] to end. No grade write begins after
+//!    the quit has: the writes still in the queue stay in its file for the next start. A child
+//!    that serves none of them (the login shell that is asked for the `PATH`, a check of the
+//!    sign-in, the idle `serve` worker) holds the quit up for no time. An answer that ends in
+//!    time replaces its cut-short line with the whole answer. One that is still going when the
+//!    grace is over has its cut-short line rewritten with the text it has by then
+//!    ([`Inner::save_late_chat_answers`], bounded by [`SAVE_WAIT`]), and what its worker says
+//!    after that is not saved;
 //! 3. the grace is over, whatever the asking is stuck on: no commit or sync begins, and every child
 //!    is killed with its process group except a commit or sync that is already under way (a worker
 //!    running `commit-written` or `sync`, a `git` that changes the repository). Nothing waits for
@@ -69,7 +76,8 @@
 //!
 //! 1. the same saves as `begin_quit`: each of the queue's lock and the file's waited for at most
 //!    [`SAVE_WAIT`] (a change whose closure does not return, or a write that does not end, costs
-//!    that and no more, and a line in the log), then one file write;
+//!    that and no more, and a line in the log), then one file write; and the chat answers' lines,
+//!    written on a thread of their own that is waited for at most [`SAVE_WAIT`] in all;
 //! 2. new work is refused (a flag), the runner starts no job and the bridge no call (flags);
 //! 3. [`Fleet::close`]: the fleet's flag is set, and its lock, which is held only to enter or take
 //!    out one child or to send the signals (never while a process is made), is waited for at most
@@ -77,35 +85,24 @@
 //!    that is still making its process holds nothing up, and ends its own child when it has it);
 //! 4. one log line, if the log is free at that moment.
 //!
-//! So the longest path is `S + CLOSE_WAIT + K`: S two waits of [`SAVE_WAIT`] and a file write, K the
-//! `killpg` calls, a few microseconds each. A commit or sync under way is left running, as in a
+//! So the longest path is `S + CLOSE_WAIT + K`: S three waits of [`SAVE_WAIT`] (the queue's lock,
+//! the queue's file, the chat answers) and a file write, K the `killpg` calls, a few microseconds
+//! each. A commit or sync under way is left running, as in a
 //! normal quit; it ends by itself. Its output is read by nobody then, and a worker that finds its
 //! output closed has made its commit or its push before it prints (`tests/quit_real.rs` runs the
 //! real worker with no reader and finds the commit whole and the push done); it exits 120 and
 //! skips what comes after the first line it could not print: for `commit-written` the search
 //! index of what it committed and the sync it would have started.
 //!
-//! # Where the later saves hook in
+//! # Where the saves hook in
 //!
 //! The grade queue (its lanes, retries and holds) changes the store through
-//! [`Core::pending_writes`], so `save_first` already writes what it holds. There is no chat runner
-//! yet; when one is added, its save of each answering chat's text so far, with the cut-short note,
-//! is to be made in `save_first` too, but only as a save that is over at a set time, as
-//! [`PendingWrites::save_within`] is: `save_first` runs on the UI thread, inside `quit_now`'s two
-//! seconds, so a save there
-//!
-//! * waits for each lock and each file for a set time at most, and gives up when it is not free
-//!   (a chat write in [`crate::chat_threads`] takes the chat index's lock with no limit, which a
-//!   write that another thread is in the middle of holds for as long as that takes);
-//! * knows the user's folder before the quit begins, found once and kept, and starts no `git` to
-//!   find it (a chat write may run `git config user.email`, a child that can wait on a library
-//!   that does not answer);
-//! * holds nothing that waits without limit for something else.
-//!
-//! The chat runner's final save of an answer that goes on belongs between steps 2 and 3, while the
-//! fleet is still open.
-//!
-//! [`PendingWrites::save_within`]: crate::pending_writes::PendingWrites::save_within
+//! [`Core::pending_writes`], so `save_first` writes what it holds. The chat runner saves
+//! each answering chat's text so far, with the cut-short note, in `save_first` too (the user's
+//! folder name is found when an answer begins, so the save starts no `git`), and its save of an
+//! answer that goes on is the end of step 2, while the fleet is still open and the worker is not
+//! yet ended. A save that fails ends the answer with `ChatFailed` from the answer's own thread,
+//! never from the thread that quits.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -234,6 +231,7 @@ impl Core {
         }
         inner.save_first();
         inner.quit.refusing.store(true, Ordering::SeqCst);
+        inner.grades.quit_began();
         let steps = inner.clone();
         let started = std::thread::Builder::new()
             .name("arbor-quit".to_string())
@@ -256,7 +254,8 @@ impl Core {
     /// twice, from two threads, and right after `start`: a second call waits for the first, then
     /// returns. It returns by [`THREAD_WAIT`] past the ceiling (counted from the start of the quit),
     /// or past its own call when that comes later, whatever hangs: that is one deadline, and what
-    /// is done after the ceiling waits for what is left of it.
+    /// is done after the ceiling waits for what is left of it. Never from the app's sink or from a
+    /// thread of Core's: it would wait for itself until its deadline; there, `begin_quit`.
     pub fn shutdown(&self) {
         let inner = &self.inner;
         let mut done = lock(&inner.shut_down);
@@ -308,8 +307,8 @@ impl Core {
 
 impl Inner {
     /// The saves that come first, before anything waits: the grade queue, which holds a write that
-    /// failed to save too and is tried again. The chats' saves are to be added here (see the
-    /// module's text).
+    /// failed to save too and is tried again, and the cut-short line of every chat answer that is
+    /// going (see the module's text).
     fn save_first(&self) {
         if !self.pending.save_within(SAVE_WAIT) {
             self.log.log_if_free(
@@ -318,6 +317,7 @@ impl Inner {
                 "the pending writes are not saved yet: the write is tried again at the end",
             );
         }
+        self.save_chat_answers_cut_short();
     }
 
     /// What a quit does when nothing can be waited for: no new job or call, every child ended but
@@ -325,6 +325,7 @@ impl Inner {
     pub(super) fn quit_now(&self) {
         self.save_first();
         self.quit.refusing.store(true, Ordering::SeqCst);
+        self.grades.quit_began();
         self.end_without_waiting_for_syncs();
         self.log
             .log_if_free(Level::Info, "quit", "quit_now: the children are ended");
@@ -414,6 +415,13 @@ impl Inner {
             self.runner
                 .wait_idle(grace_end.saturating_duration_since(Instant::now()));
             self.calls.wait_idle(grace_end);
+            self.wait_for_chat_answers(grace_end);
+            self.grades.wait_idle(grace_end);
+        });
+        // The fleet is still open: what an answer that goes on has by now is saved before its
+        // worker is ended.
+        step("saving the chat answers that are still going", &|| {
+            self.save_late_chat_answers()
         });
         // The kill comes before anything is written, and whatever the asking is stuck on.
         step("ending the children", &|| {
