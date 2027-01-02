@@ -7,8 +7,8 @@ use super::widgets::{button, checkbox, chip, label, tag, Tone};
 use super::{overview, read, route_placeholder};
 use crate::icons;
 use crate::lectures::{
-    count_lectures, filter_lectures, pick_read_target, scope_label, to_course_digest, LectureBadge,
-    LectureFilter, LectureRow, UnitRows,
+    count_lectures, filter_lectures, scope_label, to_course_digest, LectureBadge, LectureFilter,
+    LectureRow, UnitRows,
 };
 use crate::route::ClassTab;
 use crate::state::State;
@@ -160,11 +160,7 @@ impl Class<'_> {
                 digest: Some(digest),
                 ..
             } => Some(digest.clone()),
-            _ => {
-                let none = Default::default();
-                let reading = self.state.cached_reading_state(self.root).unwrap_or(&none);
-                pick_read_target(self.rows.as_deref().unwrap_or(&[]), reading)
-            }
+            _ => self.state.read_target(self.root, self.course),
         };
         let read = read.map(|digest| {
             self.open(ClassTab::Read {
@@ -215,10 +211,11 @@ impl Class<'_> {
 
     /// The bar over Overview, Read and Map.
     fn bar(&self, narrow: bool) -> El {
+        let tight = self.state.content_tight();
         let mut bar = row()
             .key("class-bar")
             .w_full()
-            .px(40.0)
+            .px(if narrow || tight { 16.0 } else { 40.0 })
             .pt(16.0)
             .gap(8.0)
             .items_center();
@@ -234,7 +231,7 @@ impl Class<'_> {
             ));
         }
         bar = bar.child(self.tabs()).child(row().grow(1.0));
-        if *self.tab == ClassTab::Overview && !narrow {
+        if *self.tab == ClassTab::Overview && !narrow && !tight {
             let n = self.rows.iter().flatten().map(|g| g.lectures.len()).sum();
             let muted = self.theme.muted_foreground;
             bar = bar.child(label(lectures(n), 12.0, 400.0, muted));

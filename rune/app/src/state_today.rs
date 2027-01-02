@@ -580,6 +580,7 @@ impl State {
             QueryKey::Library { root: r }
             | QueryKey::Courses { root: r }
             | QueryKey::Digests { root: r, .. }
+            | QueryKey::Markdown { root: r, .. }
             | QueryKey::CourseMeta { root: r } => r == root,
             _ => false,
         });

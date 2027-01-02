@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use arbor_core::api::jobs::ListJobsArgs;
-use arbor_core::events::{CoreEvent, SyncState, SyncStateRow};
+use arbor_core::events::{CoreEvent, JobId, JobStatus, SyncState, SyncStateRow};
 use arbor_core::settings::Appearance;
 use rune::Tx;
 
@@ -16,7 +16,7 @@ use crate::review::ClashPick;
 use crate::route::{ClassTab, Route};
 use crate::runtime::{AppEventSink, UiMainThread};
 use crate::scenes_class_jobs::{answers, clashes, review_plan};
-use crate::state::State;
+use crate::state::{LibrarySearchHit, State};
 use crate::state_jobs::{FullRunKind, HeldAction};
 use crate::ui_state::{UiState, UiStateStore};
 
@@ -317,6 +317,86 @@ fn u5_1_job_lines_reach_the_log_and_events_open_dialogs() {
         plan: review_plan(),
     });
     assert!(s.review.is_some());
+}
+
+#[test]
+fn replace_on_a_held_row_asks_then_resets_that_lecture() {
+    let (mut s, fake) = seeded(|_| {});
+    s.show_review(ROOT, review_plan(), None, "manual");
+    s.ask_replace(&format!("{ROOT}/{COURSE}/lecture-03.pdf"));
+    let target = s.review.as_ref().unwrap().replace.clone().unwrap();
+    assert_eq!(target.digest, "digests/enzyme-kinetics.md");
+    assert!(fake.calls_to("replace_lecture").is_empty());
+    s.confirm_replace();
+    assert!(args_of(&fake, "replace_lecture").contains("digests/enzyme-kinetics.md"));
+}
+
+#[test]
+fn read_returns_to_the_lecture_opened_last() {
+    let (mut s, _) = seeded(|_| {});
+    assert_ne!(s.read_target(ROOT, COURSE).unwrap(), KINETICS);
+    s.open_lecture(ROOT, COURSE, KINETICS.into(), None);
+    s.open_class_tab(ROOT, COURSE, ClassTab::Overview);
+    assert_eq!(s.read_target(ROOT, COURSE).unwrap(), KINETICS);
+}
+
+#[test]
+fn a_refreshed_class_forgets_the_progress_marks_of_its_own_lectures() {
+    let (mut s, _) = seeded(|a| a.read_reading_state.returns(Ok(Default::default())));
+    let other = "Linear Algebra/digests/rank.md";
+    for digest in [KINETICS, other] {
+        let key = format!("{ROOT}::{digest}");
+        s.read.last_saved_fraction.insert(key, 0.8);
+    }
+    s.refresh_class(ROOT, COURSE);
+    assert_eq!(s.saved_reading_fraction(ROOT, KINETICS), 0.0);
+    assert_eq!(s.saved_reading_fraction(ROOT, other), 0.8);
+}
+
+#[test]
+fn changed_files_bring_the_course_notes_again() {
+    let (mut s, fake) = seeded(|_| {});
+    let before = fake.calls_to("read_markdown").len();
+    s.apply_event(CoreEvent::FilesChanged {
+        root: PathBuf::from(ROOT),
+    });
+    assert_eq!(fake.calls_to("read_markdown").len(), before + 1);
+}
+
+#[test]
+fn a_finished_job_drops_its_live_lines() {
+    let (mut s, _) = seeded(|_| {});
+    s.add_live_line("job-3", "one");
+    s.apply_event(CoreEvent::JobFinished {
+        job: JobId("job-3".into()),
+        status: JobStatus::Succeeded,
+        summary: String::new(),
+        operation: "flashcards".into(),
+        root: PathBuf::from(ROOT),
+        course: Some(COURSE.into()),
+    });
+    assert!(s.jobs.live_lines.is_empty());
+}
+
+#[test]
+fn a_search_hit_makes_its_library_the_active_one() {
+    let (mut s, fake) = seeded(|a| {
+        a.save_settings.returns(Ok(()));
+        a.start_folder_watch.returns(Ok(()));
+    });
+    let other = "/demo/Other";
+    s.search.hits = vec![LibrarySearchHit {
+        root: other.into(),
+        library_name: "Other".into(),
+        hit: serde_json::from_value(serde_json::json!({
+            "course": "Algebra", "path": "Algebra/digests/rank.md", "kind": "digest",
+            "title": "Rank", "snippet": ""
+        }))
+        .unwrap(),
+    }];
+    s.activate_search_hit_at(0);
+    assert!(matches!(&s.route, Route::Class { root, .. } if root == other));
+    assert!(args_of(&fake, "save_settings").contains("/demo/Other"));
 }
 
 fn core_state(run: &crate::core_support::Running) -> State {

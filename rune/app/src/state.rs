@@ -795,7 +795,12 @@ impl State {
             return;
         };
         let target = search_hit_target(&item.root, &item.hit, &self.search.debounced_query);
+        let root = item.root.clone();
         self.close_search();
+        if let Err(msg) = self.switch_active_root(&root) {
+            self.push_toast(ToastVariant::Error, msg, None);
+            return;
+        }
         self.navigate(target.route);
         if let Some(msg) = target.fallback_toast {
             self.push_toast(ToastVariant::Info, msg, None);
@@ -1279,6 +1284,13 @@ impl State {
                 self.invalidate_after_job_finished(&root_str, course.as_deref());
                 self.ensure_today_loaded();
                 self.reload_open_screen();
+                // an open log keeps its lines until the stored ones land
+                if self
+                    .selected_job()
+                    .is_none_or(|open| open.id != job.as_str())
+                {
+                    self.jobs.live_lines.remove(job.as_str());
+                }
             }
             CoreEvent::FilesChanged { root } => {
                 let root_str = root.display().to_string();

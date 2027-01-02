@@ -14,7 +14,7 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
     let mut files = col()
         .key("conflict-files")
         .w(220.0)
-        .h(380.0)
+        .h(330.0)
         .gap(2.0)
         .scroll(ScrollSpec::default());
     for (at, file) in open.conflict.iter().flat_map(|c| &c.files).enumerate() {
@@ -30,12 +30,16 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
                 .fill(if on { theme.selected } else { theme.popover })
                 .hover(theme.muted)
                 .on_press(move |s: &mut State| s.select_conflict_file(at))
-                .child(label(
-                    format!("{}{done}", file.path),
-                    12.0,
-                    400.0,
-                    theme.foreground,
-                )),
+                .child(
+                    label(
+                        format!("{}{done}", file.path),
+                        12.0,
+                        400.0,
+                        theme.foreground,
+                    )
+                    .truncate()
+                    .w_full(),
+                ),
         );
     }
     let name = library_name_for_root(&open.root, &state.configured_roots());
@@ -90,7 +94,7 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
 }
 
 fn detail(open: &ConflictDialog, theme: &Theme) -> El {
-    let mut out = col().grow(1.0).w(0.0).gap(10.0);
+    let out = col().grow(1.0).w(0.0).gap(10.0);
     let Some(file) = open
         .conflict
         .as_ref()
@@ -108,19 +112,19 @@ fn detail(open: &ConflictDialog, theme: &Theme) -> El {
             move |s, _| s.resolve_conflict(side),
         )
     };
-    let mut sides = row()
+    if file.binary {
+        return out.child(note("Arbor does not resolve binary conflicts.", theme));
+    }
+    let sides = row()
         .gap(8.0)
         .child(pick("conflict-mine", "Use mine", "mine"))
-        .child(pick("conflict-theirs", "Use theirs", "theirs"));
-    if file.binary {
-        out = out.child(note("Arbor does not resolve binary conflicts.", theme));
-        return out.child(sides);
-    }
-    sides = sides.child(pick("conflict-edit", "Use edit", "edit"));
+        .child(pick("conflict-theirs", "Use theirs", "theirs"))
+        .child(pick("conflict-edit", "Use edit", "edit"));
     let mine = file.mine.as_deref().unwrap_or("");
     let theirs = file.theirs.as_deref().unwrap_or("");
     let input = text_input(&open.edit, TextStyle::new(12.0, 400.0).family(Family::Mono))
         .key("conflict-edit-input")
+        .label("Resolved text")
         .w_full()
         .return_inserts_newline(true)
         .color(theme.foreground)
@@ -131,7 +135,7 @@ fn detail(open: &ConflictDialog, theme: &Theme) -> El {
     let edit = col()
         .key("conflict-edit-box")
         .w_full()
-        .h(140.0)
+        .h(110.0)
         .padding(8.0)
         .radius(RADIUS_MD)
         .border(1.0, theme.input)
@@ -157,7 +161,7 @@ fn pane(theme: &Theme, key: &str, title: &str, content: &str) -> El {
     let frame = col()
         .key(key.to_string())
         .w_full()
-        .h(150.0)
+        .h(120.0)
         .padding(8.0)
         .radius(RADIUS_MD)
         .fill(theme.muted)

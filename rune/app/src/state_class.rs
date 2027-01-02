@@ -23,7 +23,8 @@ use rune::{TextEdit, Tx};
 use crate::backend::{provider_and_model, Backend};
 use crate::cache::{QueryKey, QueryValue};
 use crate::lectures::{
-    build_lecture_rows, build_voice_prompt, to_course_digest, LectureFilter, UnitRows,
+    build_lecture_rows, build_voice_prompt, pick_read_target, to_course_digest, LectureFilter,
+    UnitRows,
 };
 use crate::route::{AskParams, ClassTab, Route};
 use crate::state::{State, ToastVariant};
@@ -397,6 +398,11 @@ impl State {
         self.workspace_width() - column
     }
 
+    /// No room for three stat cards side by side.
+    pub fn content_tight(&self) -> bool {
+        self.content_width() < 520.0
+    }
+
     pub fn workspace_narrow(&self, tab: &ClassTab) -> bool {
         let below = if matches!(tab, ClassTab::Read { .. }) {
             READ_SHEET_BELOW
@@ -480,11 +486,30 @@ impl State {
         );
     }
 
+    /// What the Read tab opens: the lecture opened last, else the one the library remembers.
+    pub fn read_target(&self, root: &str, course: &str) -> Option<String> {
+        let rows = self.lecture_rows(root, course)?;
+        let here = (root.to_string(), course.to_string());
+        let last = self.read.last_opened_digest.get(&here);
+        let listed = |d: &&String| {
+            rows.iter()
+                .any(|g| g.lectures.iter().any(|l| l.digest == **d))
+        };
+        if let Some(last) = last.filter(listed) {
+            return Some(last.clone());
+        }
+        let none = Default::default();
+        pick_read_target(&rows, self.cached_reading_state(root).unwrap_or(&none))
+    }
+
     /// Reads a class's lectures, notes and overview again.
     pub fn refresh_class(&mut self, root: &str, course: &str) {
         let notes = format!("{course}/");
+        self.forget_reading_marks(root, &notes);
         self.cache.invalidate_matching(|key| match key {
-            QueryKey::Courses { root: r } | QueryKey::CourseMeta { root: r } => r == root,
+            QueryKey::Courses { root: r }
+            | QueryKey::CourseMeta { root: r }
+            | QueryKey::ReadingState { root: r } => r == root,
             QueryKey::Digests { root: r, course: c }
             | QueryKey::StudyProgress {
                 root: r, course: c, ..
