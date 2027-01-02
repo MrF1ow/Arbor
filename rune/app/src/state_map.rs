@@ -11,7 +11,7 @@ use crate::cache::QueryKey;
 use crate::graph::{
     digest_key, fit_scale, layout_for_graph, note_path_for_study_digest,
     parse_concept_graph_from_study_file, ConceptGraph, ConceptNode, DEFAULT_CANVAS_WIDTH,
-    FIT_MIN_SCALE,
+    FIT_MIN_SCALE, NODE_HEIGHT,
 };
 use crate::route::{ClassTab, Route};
 use crate::state::{State, ToastVariant};
@@ -30,6 +30,7 @@ pub struct MapUiState {
     pub canvas_viewport: (f32, f32),
     pub fit_class_key: Option<(String, String)>,
     pub pending_fit: bool,
+    pub pending_reveal: Option<String>,
     pub generating: bool,
     pub model_hint: Option<String>,
 }
@@ -42,6 +43,7 @@ impl Default for MapUiState {
             canvas_viewport: (DEFAULT_CANVAS_WIDTH as f32, 420.0),
             fit_class_key: None,
             pending_fit: false,
+            pending_reveal: None,
             generating: false,
             model_hint: None,
         }
@@ -85,6 +87,32 @@ pub fn map_scope_line(graph: &ConceptGraph, lit_count: usize, scope_size: usize)
         "{lit_count} of {} concepts in the {scope_word}",
         graph.nodes.len()
     )
+}
+
+/// Viewport pan delta `[dx, dy]` needed to bring a pill's screen rect `[tl, br]` inside
+/// `(0..viewport.0, 0..viewport.1)` with `margin` room, moving as little as possible.
+pub fn reveal_pan_delta(
+    tl: [f32; 2],
+    br: [f32; 2],
+    viewport: (f32, f32),
+    margin: f32,
+) -> [f32; 2] {
+    let axis = |min: f32, max: f32, size: f32| -> f32 {
+        if size <= 0.0 {
+            return 0.0;
+        }
+        if min < margin {
+            margin - min
+        } else if max > size - margin {
+            (size - margin) - max
+        } else {
+            0.0
+        }
+    };
+    [
+        axis(tl[0], br[0], viewport.0),
+        axis(tl[1], br[1], viewport.1),
+    ]
 }
 
 pub fn concept_row_title(node: &ConceptNode) -> String {
@@ -156,14 +184,15 @@ impl State {
         graph.nodes.first().map(|n| n.id.as_str())
     }
 
-    /// Selects a concept in the active Map route.
+    /// Selects a concept in the active Map route and queues panning it into view if offscreen.
     pub fn map_select_concept(&mut self, id: String) {
         if let Route::Class {
             tab: ClassTab::Map { concept },
             ..
         } = &mut self.route
         {
-            *concept = Some(id);
+            *concept = Some(id.clone());
+            self.map.pending_reveal = Some(id);
         }
     }
 
@@ -255,13 +284,50 @@ impl State {
         }
     }
 
-    /// Drains any deferred Map canvas viewport work (initial readable Fit) during `State::poll`.
+    /// Pans the Map canvas minimally so the concept pill `id` is inside the viewport.
+    pub fn map_reveal_concept(&mut self, id: &str, tx: &mut Tx) -> bool {
+        let Route::Class {
+            root,
+            course,
+            tab: ClassTab::Map { .. },
+            ..
+        } = &self.route
+        else {
+            return false;
+        };
+        let MapGraphStatus::Ready(graph) = self.map_graph_status(root, course) else {
+            return false;
+        };
+        let layout = layout_for_graph(&graph, self.map.canvas_width);
+        let Some(box_) = layout.positions.get(id) else {
+            return false;
+        };
+        let tl = self.map.zoom.world_to_screen([box_.x as f32, box_.y as f32]);
+        let br = self.map.zoom.world_to_screen([
+            (box_.x + box_.width) as f32,
+            (box_.y + NODE_HEIGHT) as f32,
+        ]);
+        let delta = reveal_pan_delta(tl, br, self.map.canvas_viewport, 16.0);
+        if delta[0].abs() > 0.5 || delta[1].abs() > 0.5 {
+            self.map.zoom.pan_by(delta, tx)
+        } else {
+            false
+        }
+    }
+
+    /// Drains any deferred Map canvas viewport work (initial readable Fit, reveal selected pill).
     pub fn poll_map(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
         if self.map.pending_fit {
             self.map_zoom_fit(tx);
-            return true;
+            changed = true;
         }
-        false
+        if let Some(id) = self.map.pending_reveal.take() {
+            if self.map_reveal_concept(&id, tx) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Opens a concept source digest in Read, jumping to its heading if present.

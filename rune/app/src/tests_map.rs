@@ -292,3 +292,24 @@ fn core_backend_scratch_library_loads_concept_graph_on_map() {
     assert_eq!(graph.edges.len(), 1);
     assert_eq!(graph.nodes[0].name, "Glycolysis");
 }
+
+#[test]
+fn map_reveal_pan_delta_moves_offscreen_pills_into_view() {
+    use crate::state_map::reveal_pan_delta;
+    let vp = (500.0, 400.0);
+    // Already inside margins -> no pan.
+    assert_eq!(
+        reveal_pan_delta([40.0, 40.0], [180.0, 73.0], vp, 16.0),
+        [0.0, 0.0]
+    );
+    // Offscreen below -> pans up (negative dy).
+    assert_eq!(
+        reveal_pan_delta([40.0, 500.0], [180.0, 533.0], vp, 16.0),
+        [0.0, -149.0]
+    );
+    // Offscreen above and left -> pans right and down (positive dx, dy).
+    assert_eq!(
+        reveal_pan_delta([-30.0, -10.0], [80.0, 23.0], vp, 16.0),
+        [46.0, 26.0]
+    );
+}
