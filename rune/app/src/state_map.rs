@@ -91,12 +91,7 @@ pub fn map_scope_line(graph: &ConceptGraph, lit_count: usize, scope_size: usize)
 
 /// Viewport pan delta `[dx, dy]` needed to bring a pill's screen rect `[tl, br]` inside
 /// `(0..viewport.0, 0..viewport.1)` with `margin` room, moving as little as possible.
-pub fn reveal_pan_delta(
-    tl: [f32; 2],
-    br: [f32; 2],
-    viewport: (f32, f32),
-    margin: f32,
-) -> [f32; 2] {
+pub fn reveal_pan_delta(tl: [f32; 2], br: [f32; 2], viewport: (f32, f32), margin: f32) -> [f32; 2] {
     let axis = |min: f32, max: f32, size: f32| -> f32 {
         if size <= 0.0 {
             return 0.0;
@@ -302,11 +297,14 @@ impl State {
         let Some(box_) = layout.positions.get(id) else {
             return false;
         };
-        let tl = self.map.zoom.world_to_screen([box_.x as f32, box_.y as f32]);
-        let br = self.map.zoom.world_to_screen([
-            (box_.x + box_.width) as f32,
-            (box_.y + NODE_HEIGHT) as f32,
-        ]);
+        let tl = self
+            .map
+            .zoom
+            .world_to_screen([box_.x as f32, box_.y as f32]);
+        let br = self
+            .map
+            .zoom
+            .world_to_screen([(box_.x + box_.width) as f32, (box_.y + NODE_HEIGHT) as f32]);
         let delta = reveal_pan_delta(tl, br, self.map.canvas_viewport, 16.0);
         if delta[0].abs() > 0.5 || delta[1].abs() > 0.5 {
             self.map.zoom.pan_by(delta, tx)

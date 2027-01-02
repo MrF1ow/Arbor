@@ -173,7 +173,7 @@ fn handle_key_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Route::Class {
             tab: ClassTab::Map { .. },
             ..
-        } => {
+        } if tx.focused() != Some("log-drawer-resize-handle") => {
             if let Some(action) = resolve_map_key(ev, ctx) {
                 return match action {
                     MapKey::Previous => state.map_step_concept(-1),
