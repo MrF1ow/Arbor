@@ -62,8 +62,7 @@ fn loading_view(theme: &Theme) -> El {
 fn empty_view(state: &State, theme: &Theme, root: &str, course: &str) -> El {
     let display_name = course_display_name(course);
     let viewer = state.read_is_viewer(root);
-    let concepts_disabled = state.map_job_busy(root, course, "concepts") || viewer;
-    let diagrams_disabled = state.map_job_busy(root, course, "diagrams") || viewer;
+    let disabled = state.map_job_busy(root, course) || viewer;
     let r1 = root.to_string();
     let c1 = course.to_string();
     let r2 = root.to_string();
@@ -82,7 +81,7 @@ fn empty_view(state: &State, theme: &Theme, root: &str, course: &str) -> El {
                 "map-generate-concepts",
                 "Generate concepts",
                 Tone::Primary,
-                !concepts_disabled,
+                !disabled,
                 move |s: &mut State, _: &mut Tx| s.start_map_job(&r1, &c1, "concepts", false),
             ))
             .child(button(
@@ -90,7 +89,7 @@ fn empty_view(state: &State, theme: &Theme, root: &str, course: &str) -> El {
                 "map-generate-diagrams",
                 "Generate diagrams",
                 Tone::Outline,
-                !diagrams_disabled,
+                !disabled,
                 move |s: &mut State, _: &mut Tx| s.start_map_job(&r2, &c2, "diagrams", false),
             )),
     );
@@ -561,8 +560,7 @@ fn source_row(
 
 fn actions_footer(state: &State, theme: &Theme, root: &str, course: &str, stale: bool) -> El {
     let viewer = state.read_is_viewer(root);
-    let concepts_disabled = state.map_job_busy(root, course, "concepts") || viewer;
-    let diagrams_disabled = state.map_job_busy(root, course, "diagrams") || viewer;
+    let disabled = state.map_job_busy(root, course) || viewer;
     let mut footer = col().key("map-actions").w_full().gap(6.0);
 
     if stale {
@@ -593,7 +591,7 @@ fn actions_footer(state: &State, theme: &Theme, root: &str, course: &str, stale:
             "map-refresh-concepts",
             &icons::REFRESH,
             "Refresh concepts",
-            !concepts_disabled,
+            !disabled,
             move |s: &mut State, _: &mut Tx| s.start_map_job(&r1, &c1, "concepts", true),
         ))
         .child(compact_action(
@@ -601,7 +599,7 @@ fn actions_footer(state: &State, theme: &Theme, root: &str, course: &str, stale:
             "map-generate-diagrams",
             &icons::IMAGE_PLUS,
             "Generate diagrams",
-            !diagrams_disabled,
+            !disabled,
             move |s: &mut State, _: &mut Tx| s.start_map_job(&r2, &c2, "diagrams", false),
         ))
         .child(compact_action(
@@ -609,7 +607,7 @@ fn actions_footer(state: &State, theme: &Theme, root: &str, course: &str, stale:
             "map-refresh-diagrams",
             &icons::REFRESH,
             "Refresh diagrams",
-            !diagrams_disabled,
+            !disabled,
             move |s: &mut State, _: &mut Tx| s.start_map_job(&r3, &c3, "diagrams", true),
         ));
 

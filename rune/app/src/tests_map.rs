@@ -117,12 +117,18 @@ fn u2_21_map_loads_selects_highlights_opens_sources_and_starts_jobs() {
     );
 
     // Launching concepts & diagrams jobs calls start_study_job with right skill and force,
-    // and blocks duplicate refresh while the job is already queued/running.
+    // and consistently blocks any further Map study job while one is already queued/running.
     state.start_map_job(ROOT, COURSE, "concepts", true);
     settle(&mut state);
-    // Second forced concepts refresh while first is still live must be ignored.
+    // Both a duplicate concepts refresh and a diagrams job are blocked while concepts is live.
     state.start_map_job(ROOT, COURSE, "concepts", true);
     settle(&mut state);
+    state.start_map_job(ROOT, COURSE, "diagrams", false);
+    settle(&mut state);
+    assert_eq!(fake.calls_to("start_study_job").len(), 1);
+
+    // Once the live study job finishes, a diagrams job can start.
+    state.live_jobs.clear();
     state.start_map_job(ROOT, COURSE, "diagrams", false);
     settle(&mut state);
     state.start_map_job(ROOT, COURSE, "diagrams", true);

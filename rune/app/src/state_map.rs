@@ -330,20 +330,20 @@ impl State {
 
     /// True while a Map study job (`concepts` or `diagrams`, or any study job for this class)
     /// is already being started, queued, or running.
-    pub fn map_job_busy(&self, root: &str, course: &str, skill: &str) -> bool {
+    pub fn map_job_busy(&self, root: &str, course: &str) -> bool {
         if self.map.generating {
             return true;
         }
         self.live_jobs.iter().any(|j| {
             j.root == root
                 && j.course.as_deref() == Some(course)
-                && (j.kind == "study" || j.kind == skill)
+                && matches!(j.kind.as_str(), "study" | "concepts" | "diagrams")
         })
     }
 
     /// Launches a `concepts` or `diagrams` study job for `(root, course)`.
     pub fn start_map_job(&mut self, root: &str, course: &str, skill: &'static str, force: bool) {
-        if self.map_job_busy(root, course, skill) || self.read_is_viewer(root) {
+        if self.map_job_busy(root, course) || self.read_is_viewer(root) {
             return;
         }
         let settings = self.settings.clone().unwrap_or_default();
@@ -360,7 +360,6 @@ impl State {
         let skill_s = skill.to_string();
         let root_land = root_s.clone();
         let course_land = course_s.clone();
-        let skill_land = skill_s.clone();
         let label = if skill == "diagrams" {
             "Diagram"
         } else {
@@ -391,7 +390,7 @@ impl State {
                                 id: job_id.clone(),
                                 root: root_land,
                                 course: Some(course_land),
-                                kind: skill_land,
+                                kind: "study".to_string(),
                                 queued: true,
                                 step: None,
                                 completed: None,
