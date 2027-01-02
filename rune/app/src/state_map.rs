@@ -25,9 +25,11 @@ const WIDTH_STEP: f32 = 8.0;
 #[derive(Debug)]
 pub struct MapUiState {
     pub zoom: ZoomPan,
+    pub active_class: Option<(String, String)>,
     pub canvas_width: f64,
     pub canvas_viewport: (f32, f32),
     pub pending_reveal: Option<String>,
+    pub last_revealed_concept: Option<String>,
     pub generating: bool,
     pub model_hint: Option<String>,
 }
@@ -36,9 +38,11 @@ impl Default for MapUiState {
     fn default() -> Self {
         Self {
             zoom: ZoomPan::new(),
+            active_class: None,
             canvas_width: DEFAULT_CANVAS_WIDTH,
             canvas_viewport: (DEFAULT_CANVAS_WIDTH as f32, 420.0),
             pending_reveal: None,
+            last_revealed_concept: None,
             generating: false,
             model_hint: None,
         }
@@ -115,8 +119,17 @@ pub fn concept_row_title(node: &ConceptNode) -> String {
 impl State {
     /// Fetches `concepts.json`, `citations.json`, and staleness for the Map screen.
     pub fn ensure_map_data(&mut self, root: &str, course: &str, concept_param: Option<&str>) {
+        let class_key = (root.to_string(), course.to_string());
+        if self.map.active_class.as_ref() != Some(&class_key) {
+            self.map.active_class = Some(class_key);
+            self.map.zoom = ZoomPan::new();
+            self.map.last_revealed_concept = None;
+        }
         if let Some(id) = concept_param {
-            self.map.pending_reveal = Some(id.to_string());
+            if self.map.last_revealed_concept.as_deref() != Some(id) {
+                self.map.pending_reveal = Some(id.to_string());
+                self.map.last_revealed_concept = Some(id.to_string());
+            }
         }
         self.fetch(QueryKey::StudyJson {
             root: root.to_string(),
@@ -185,7 +198,8 @@ impl State {
         } = &mut self.route
         {
             *concept = Some(id.clone());
-            self.map.pending_reveal = Some(id);
+            self.map.pending_reveal = Some(id.clone());
+            self.map.last_revealed_concept = Some(id);
         }
     }
 

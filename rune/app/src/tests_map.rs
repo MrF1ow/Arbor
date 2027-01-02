@@ -330,4 +330,16 @@ fn map_reveal_pan_delta_moves_offscreen_pills_into_view() {
         tick: vec![],
     });
     assert_eq!(state.map.pending_reveal.as_deref(), Some("pyruvate"));
+
+    // A background refresh (e.g. job completion) with the same selection must not re-queue reveal.
+    state.map.pending_reveal = None;
+    state.ensure_map_data(ROOT, COURSE, Some("pyruvate"));
+    assert_eq!(state.map.pending_reveal, None);
+
+    // Switching to another class resets the canvas ZoomPan state and tracks the new class.
+    state.ensure_map_data(ROOT, "Chemistry 101", None);
+    assert_eq!(
+        state.map.active_class,
+        Some((ROOT.to_string(), "Chemistry 101".to_string()))
+    );
 }
