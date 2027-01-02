@@ -4,7 +4,7 @@
 use rune::{col, el, icon, row, Cursor, Cx, El, ScrollSpec, Tx};
 
 use super::widgets::{button, checkbox, chip, label, tag, Tone};
-use super::{ask, overview, read, route_placeholder};
+use super::{ask, map, overview, read, route_placeholder};
 use crate::icons;
 use crate::lectures::{
     count_lectures, filter_lectures, scope_label, to_course_digest, LectureBadge, LectureFilter,
@@ -63,6 +63,7 @@ pub fn view(
         ClassTab::Overview => overview::view(state, theme, root, course),
         ClassTab::Cards { .. } => crate::ui::cards::view(state, theme, root, course),
         ClassTab::Quiz { .. } => crate::ui::quiz::view(state, theme, root, course),
+        ClassTab::Map { concept } => map::view(state, cx, theme, root, course, concept.as_deref()),
         _ => route_placeholder(state, theme),
     };
     let mut main = col().key("workspace-main").grow(1.0).w(0.0).h_full();
@@ -241,6 +242,11 @@ impl Class<'_> {
             let n = self.rows.iter().flatten().map(|g| g.lectures.len()).sum();
             let muted = self.theme.muted_foreground;
             bar = bar.child(label(lectures(n), 12.0, 400.0, muted));
+        } else if matches!(self.tab, ClassTab::Map { .. }) && !narrow && !tight {
+            if let Some(summary) = self.state.map_bar_summary(self.root, self.course) {
+                let muted = self.theme.muted_foreground;
+                bar = bar.child(label(summary, 12.0, 400.0, muted));
+            }
         }
         bar.child(self.voice_prompt())
     }

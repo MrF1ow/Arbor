@@ -53,7 +53,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U2.18 | Overview | P6 | class-overview, class-overview-dark, u2_18_overview_loads_and_saves_the_exam_date_and_plan_ticks |
 | U2.19 | Cards | P8 | flashcards, flashcards-dark, flashcards-flipped, flashcards-flipped-dark, no-deck, no-deck-dark, u2_19_cards_flip_grade_modes_sessions_restart_and_anki_export, core_backend_scratch_library_exports_anki_from_cards |
 | U2.20 | Quiz | P8 | quiz, quiz-dark, quiz-answered, quiz-answered-dark, u2_20_quiz_select_submit_score_navigation_and_restart |
-| U2.21 | Map | P10 | pending |
+| U2.21 | Map | P10 | map, map-dark, map-empty, map-empty-dark, map-highlighted, b45_graph_layout_matches_typescript_golden_fixtures, u2_21_map_loads_selects_highlights_opens_sources_and_starts_jobs, core_backend_scratch_library_loads_concept_graph_on_map |
 | U2.22 | Ask | P9 | ask, ask-dark, ask-streaming, ask-streaming-dark, ask-slash, ask-dictation, ask-rename, u2_22_chats_are_renamed_deleted_and_hidden, u2_22_answers_cite_make_study_jobs_and_drop_the_scope, u2_22_a_notes_citation_scrolls_to_its_heading_or_to_the_notes, u2_22_the_focus_passage_goes_with_one_question, u2_22_drafts_stay_with_their_chat, u2_22_dictation_writes_into_the_draft_and_cancels |
 | U2.23 | Jobs | P7 | jobs, jobs-dark, u2_23_jobs_filter_select_cancel_and_copy_log, core_backend_jobs_on_scratch_library |
 | U2.24 | Update review dialog | P7 | update-review, update-review-replace, u2_24_review_sends_its_ranges_and_held_rows_act |
@@ -67,7 +67,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U3.1 | Global keys | P4 | global_shortcuts_match_u3_1, typing_and_modal_guards_follow_b40, escape_closes_search_status_menu_and_mobile_sidebar_in_order |
 | U3.2 | Cards keys | P8 | u3_2_cards_keys_flip_navigate_grade_and_respect_guards |
 | U3.3 | Quiz keys | P8 | u3_3_quiz_keys_select_submit_advance_navigate_and_respect_guards |
-| U3.4 | Map keys | P10 | pending |
+| U3.4 | Map keys | P10 | u3_4_map_keys_move_between_concepts_without_wrapping_and_respect_guards |
 | U3.5 | Composer keys | P9 | u3_5_composer_keys_switch_mode_drive_the_slash_list_and_hold_enter |
 | U3.6.1 | Range box Enter and Esc | P7 | u3_6_1_range_box_enter_moves_on_then_confirms_and_esc_cancels |
 | U3.6.2 | Add class Enter and Esc | P5 | u3_6_2_add_class_enter_creates_and_esc_closes |

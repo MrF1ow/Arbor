@@ -541,7 +541,7 @@ exec /bin/mv "$@"
                 "the Rune rev is gone",
                 |t| {
                     t.edit_manifest(
-                        "rev = \"c20a856f\", features = [\"native-file-dialog\"]",
+                        "rev = \"c20a856f\", features = [\"native-file-dialog\", \"woff2\"]",
                         b"",
                     )
                 },
@@ -1094,8 +1094,8 @@ exec /bin/mv "$@"
         ];
         let fields: [(&str, &str, &str); 3] = [
             ("version = \"0.6.3\"", "version = \"{}\"", "cannot read the workspace version"),
-            ("git = \"https://github.com/anomalyco/rune\", rev = \"c20a856f\", features = [\"native-file-dialog\"]", "git = \"https://github.com/anomalyco/rune\", rev = \"{}\", features = [\"native-file-dialog\"]", "cannot read the Rune rev"),
-            ("git = \"https://github.com/anomalyco/rune\", rev = \"c20a856f\", features = [\"native-file-dialog\"]", "git = \"{}\", rev = \"c20a856f\", features = [\"native-file-dialog\"]", "cannot read the Rune git URL"),
+            ("git = \"https://github.com/anomalyco/rune\", rev = \"c20a856f\", features = [\"native-file-dialog\", \"woff2\"]", "git = \"https://github.com/anomalyco/rune\", rev = \"{}\", features = [\"native-file-dialog\", \"woff2\"]", "cannot read the Rune rev"),
+            ("git = \"https://github.com/anomalyco/rune\", rev = \"c20a856f\", features = [\"native-file-dialog\", \"woff2\"]", "git = \"{}\", rev = \"c20a856f\", features = [\"native-file-dialog\", \"woff2\"]", "cannot read the Rune git URL"),
         ];
         for (from, template, message) in fields {
             for (what, value) in &values {

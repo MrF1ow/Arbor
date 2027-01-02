@@ -1,0 +1,22 @@
+{
+  "canvas_width": 490,
+  "nodes": [
+    {
+      "id": "only",
+      "label": "Only"
+    }
+  ],
+  "edges": [],
+  "expected": {
+    "width": 107,
+    "height": 81,
+    "positions": {
+      "only": {
+        "x": 24,
+        "y": 24,
+        "width": 59
+      }
+    },
+    "routes": []
+  }
+}

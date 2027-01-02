@@ -258,6 +258,7 @@ pub struct State {
     pub courses_by_root: Vec<(String, String, Vec<String>)>,
     pub read: ReadState,
     pub study: crate::state_study::StudyUiState,
+    pub map: crate::state_map::MapUiState,
     pub ask: crate::state_ask::AskState,
 
     /// Answers of background calls, applied on the next frame.
@@ -405,6 +406,7 @@ impl State {
             courses_by_root: Vec::new(),
             read: ReadState::default(),
             study: crate::state_study::StudyUiState::default(),
+            map: crate::state_map::MapUiState::default(),
             ask: crate::state_ask::AskState::default(),
             landings: Landings::default(),
             workspace: WorkspaceState::default(),
@@ -617,6 +619,15 @@ impl State {
             });
             self.ui_state.mark_dirty(self.clock);
         }
+        if !matches!(
+            route,
+            Route::Class {
+                tab: ClassTab::Map { .. },
+                ..
+            }
+        ) {
+            self.map.last_revealed_concept = None;
+        }
         let was_today = matches!(self.route, Route::Today);
         let was_read = matches!(
             self.route,
@@ -704,6 +715,24 @@ impl State {
             } => {
                 self.study.cards_flushing_for = None;
                 self.ensure_quiz_data(&root, &course, question.as_deref());
+            }
+            Route::Class {
+                root,
+                course,
+                tab: ClassTab::Map { concept },
+                ..
+            } => {
+                self.study.cards_flushing_for = None;
+                self.study.quiz_flushing_for = None;
+                self.ensure_map_data(&root, &course, concept.as_deref());
+            }
+            Route::Class {
+                tab: ClassTab::Overview,
+                ..
+            } => {
+                self.study.cards_flushing_for = None;
+                self.study.quiz_flushing_for = None;
+                self.retry_unsaved_grades();
             }
             _ => {
                 self.study.cards_flushing_for = None;
@@ -1453,6 +1482,9 @@ impl State {
             changed = true;
         }
         if self.poll_ask(tx) {
+            changed = true;
+        }
+        if self.poll_map(tx) {
             changed = true;
         }
 

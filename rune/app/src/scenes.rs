@@ -22,6 +22,7 @@ use crate::route::{ClassTab, Route};
 use crate::runtime::{AppEventSink, UiMainThread};
 use crate::scenes_ask as ask_scenes;
 use crate::scenes_class_jobs as class_jobs;
+use crate::scenes_map as map_scenes;
 use crate::scenes_study as study_scenes;
 use crate::state::{LiveJob, State, ToastAction, ToastVariant};
 use crate::ui_state::{UiState, UiStateStore};
@@ -83,6 +84,11 @@ pub const SCENES: &[SceneEntry] = &[
     ("ask-slash", ask_scenes::ask_slash),
     ("ask-dictation", ask_scenes::ask_dictation),
     ("ask-rename", ask_scenes::ask_rename),
+    ("map", map_scenes::map),
+    ("map-dark", map_scenes::map_dark),
+    ("map-empty", map_scenes::map_empty),
+    ("map-empty-dark", map_scenes::map_empty_dark),
+    ("map-highlighted", map_scenes::map_highlighted),
 ];
 
 fn demo_study_today() -> StudyToday {
@@ -651,7 +657,7 @@ mod tests {
 
     #[test]
     fn all_registered_scenes_initialize_cleanly_without_touching_real_libraries() {
-        assert_eq!(SCENES.len(), 51);
+        assert_eq!(SCENES.len(), 56);
         for (name, init) in SCENES {
             let mut state = State::with_start_error("uninitialized");
             init(&mut state);

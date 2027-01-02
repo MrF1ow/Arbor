@@ -63,6 +63,11 @@ SCENES=(
   "ask-slash:1100x760:light"
   "ask-dictation:1100x760:light"
   "ask-rename:1100x760:light"
+  "map:1100x760:light"
+  "map-dark:1100x760:dark"
+  "map-empty:1100x760:light"
+  "map-empty-dark:1100x760:dark"
+  "map-highlighted:1100x760:light"
 )
 
 for entry in "${SCENES[@]}"; do

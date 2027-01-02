@@ -64,6 +64,11 @@ const SCENES: &[&str] = &[
     "ask-slash",
     "ask-dictation",
     "ask-rename",
+    "map",
+    "map-dark",
+    "map-empty",
+    "map-empty-dark",
+    "map-highlighted",
 ];
 
 const INVENTORY: &str = "# Inventory\nProse with a number, 3. not an item.\n\n\
