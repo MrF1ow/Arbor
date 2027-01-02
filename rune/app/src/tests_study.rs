@@ -212,8 +212,23 @@ fn u2_19_cards_flip_grade_modes_sessions_restart_and_anki_export() {
     assert!(!s.modal_open());
     assert_eq!(s.study.cards_active.as_ref().unwrap().review.index, 0);
 
-    // Scoping to lec1 keeps only fc_1 and separates session from whole class.
+    // Restart in Due mode does not resurrect already-graded fc_1.
+    s.cards_switch_mode(DeckMode::Due);
+    s.open_restart_confirm(RestartTarget::Cards {
+        root: ROOT.into(),
+        course: COURSE.into(),
+    });
+    s.confirm_restart();
+    assert_eq!(
+        s.study.cards_active.as_ref().unwrap().due_ids,
+        vec!["fc_2".to_string()]
+    );
+
+    // Scoping to lec1 has 0 due cards (fc_1 was mastered), and 1 card in Full deck;
+    // scoping to lec2 keeps fc_2 in Due mode and separates session from whole class.
     s.set_ticked(ROOT, COURSE, vec!["digests/lec1.md".into()]);
+    assert_eq!(s.study.cards_active.as_ref().unwrap().review.cards.len(), 0);
+    s.cards_switch_mode(DeckMode::Full);
     assert_eq!(s.study.cards_active.as_ref().unwrap().review.cards.len(), 1);
     assert_eq!(
         s.study
@@ -226,6 +241,40 @@ fn u2_19_cards_flip_grade_modes_sessions_restart_and_anki_export() {
             .id,
         "fc_1"
     );
+    s.set_ticked(ROOT, COURSE, vec!["digests/lec2.md".into()]);
+    assert_eq!(s.study.cards_active.as_ref().unwrap().review.cards.len(), 1);
+    assert_eq!(
+        s.study
+            .cards_active
+            .as_ref()
+            .unwrap()
+            .review
+            .current()
+            .unwrap()
+            .id,
+        "fc_2"
+    );
+
+    // Citation parser reads the worker schema's `path` field.
+    let cit_file: StudyFile = serde_json::from_value(json!({
+        "schema_version": 1,
+        "course": COURSE,
+        "failures": [{
+            "path": "study/flashcards.json",
+            "id": "fc_2",
+            "reason": "Heading not found"
+        }]
+    }))
+    .unwrap();
+    let parsed_cit = crate::study::parse_citation_failures(&cit_file, "study/flashcards.json");
+    assert_eq!(
+        parsed_cit.get("fc_2").map(String::as_str),
+        Some("Heading not found")
+    );
+
+    // Opening a class with no deck clears cards_active so shortcuts cannot grade the previous class.
+    s.reconcile_cards_session(ROOT, "empty-class", None);
+    assert!(s.study.cards_active.is_none());
 
     // Export to Anki toasts count and path (D15).
     s.export_anki_to_dir(ROOT, COURSE, "/demo/Export");

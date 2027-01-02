@@ -855,13 +855,14 @@ impl State {
             root: root.clone(),
             course: course.clone(),
             action: "due".into(),
+            digest: None,
+            heading: None,
         };
         if let Some(Ok(QueryValue::StudyProgress(StudyProgress::Due(existing)))) =
             self.cache.get(&due_key).cloned()
         {
             let mut updated = existing;
             updated.due_ids = apply_grade_to_due_ids(&updated.due_ids, &card.id, grade);
-            updated.due_count = updated.due_ids.len() as u64;
             self.cache.invalidate(&due_key);
             if let Some(tok) = self.cache.ensure(&due_key) {
                 self.cache.land(
@@ -930,6 +931,10 @@ impl State {
     }
 
     pub fn cards_open_next_review_class(&mut self, next: NextReviewClass) {
+        if let Err(msg) = self.switch_active_root(&next.root) {
+            self.push_toast(ToastVariant::Error, msg, None);
+            return;
+        }
         self.study
             .sessions
             .reset_class_deck(&next.root, &next.course);
