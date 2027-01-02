@@ -294,6 +294,20 @@ impl State {
         )
     }
 
+    /// Empty offline state for headless runs (`--snap`, `--script`, `--tree`, `--help`) so
+    /// Rune's initializer never starts `Core` or touches configured libraries before a scene
+    /// installs its deterministic `FakeBackend`.
+    pub fn new_headless() -> Self {
+        Self::from_parts(
+            None,
+            None,
+            AppEventSink::new(),
+            UiMainThread::new(),
+            UiStateStore::memory(UiState::default()),
+            None,
+        )
+    }
+
     fn from_parts(
         backend: Option<Arc<dyn Backend>>,
         core: Option<Arc<Core>>,

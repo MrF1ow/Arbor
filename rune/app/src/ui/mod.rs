@@ -46,12 +46,15 @@ pub fn spec_with_init(init: fn() -> State) -> AppSpec<State> {
 }
 
 /// The app for a checked run. A headless run (`--snap`, `--script`, `--tree`) gets `CpuFirst::Off`
-/// so a host with no GPU exits 1 rather than silently falling back to CPU.
+/// so a host with no GPU exits 1 rather than silently falling back to CPU, and uses an offline
+/// placeholder initializer so demo snapshots never start `Core` or touch configured libraries.
 pub fn app(run: Run) -> App<State> {
-    let app = app_from_spec(spec());
     match run {
-        Run::Headless => app.cpu_first(CpuFirst::Off),
-        Run::Window | Run::Help => app,
+        Run::Headless => {
+            app_from_spec(spec_with_init(State::new_headless)).cpu_first(CpuFirst::Off)
+        }
+        Run::Help => app_from_spec(spec_with_init(State::new_headless)),
+        Run::Window => app_from_spec(spec()),
     }
 }
 
