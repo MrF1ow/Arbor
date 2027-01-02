@@ -23,9 +23,9 @@ pub fn overlay(state: &State, theme: &Theme) -> Option<El> {
 }
 
 fn note(content: impl Into<String>, theme: &Theme) -> El {
-    label(content, 12.0, 400.0, theme.muted_foreground)
+    label(content, 12.0, 400.0, theme.muted_foreground).wrap()
 }
 
 fn problem(content: &str, theme: &Theme) -> El {
-    label(content, 12.5, 500.0, theme.destructive)
+    label(content, 12.5, 500.0, theme.destructive).wrap()
 }

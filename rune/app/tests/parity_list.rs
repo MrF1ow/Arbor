@@ -31,6 +31,20 @@ const SCENES: &[&str] = &[
     "settings-error",
     "class-read",
     "class-read-dark",
+    "class-overview",
+    "class-overview-dark",
+    "class-selection",
+    "class-narrow",
+    "rename-lecture",
+    "jobs",
+    "jobs-dark",
+    "update-review",
+    "update-review-replace",
+    "same-name",
+    "same-name-replace",
+    "build-full",
+    "sync-conflict",
+    "sync-conflict-banner",
 ];
 
 const INVENTORY: &str = "# Inventory\nProse with a number, 3. not an item.\n\n\

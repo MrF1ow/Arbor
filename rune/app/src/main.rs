@@ -24,6 +24,8 @@ mod state_class;
 mod state_jobs;
 mod state_read;
 mod state_today;
+#[cfg(test)]
+mod tests_class_jobs;
 mod theme;
 mod today_model;
 mod ui;

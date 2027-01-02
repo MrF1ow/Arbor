@@ -12,11 +12,11 @@ use crate::lectures::{
 };
 use crate::route::ClassTab;
 use crate::state::State;
+use crate::state_class::LECTURE_COLUMN_WIDTH;
 use crate::state_jobs::FullRunKind;
 use crate::theme::{Theme, RADIUS_LG, RADIUS_MD, RADIUS_PILL};
 use crate::today_model::{course_display_name, digest_slug_from_path, format_exam_date};
 
-const COLUMN_WIDTH: f32 = 340.0;
 const TRAY_ROOM: f32 = 80.0;
 /// Mastery from here up reads as good.
 const GOOD_MASTERY: u32 = 85;
@@ -351,7 +351,7 @@ impl Class<'_> {
             } else {
                 "lecture-column"
             })
-            .w(COLUMN_WIDTH)
+            .w(LECTURE_COLUMN_WIDTH)
             .h_full()
             .fill(t.background)
             .border_sides([0.0, 1.0, 0.0, 0.0], t.border)

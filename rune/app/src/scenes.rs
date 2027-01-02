@@ -17,7 +17,7 @@ use arbor_core::search::SearchHit;
 use arbor_core::settings::{Appearance, KnowledgeKind, KnowledgeRootEntry, Settings};
 use arbor_core::ApiError;
 
-use crate::backend::{Answers, FakeBackend};
+use crate::backend::{Answers, Backend, FakeBackend};
 use crate::route::{ClassTab, Route};
 use crate::runtime::{AppEventSink, UiMainThread};
 use crate::scenes_class_jobs as class_jobs;
@@ -158,6 +158,13 @@ fn seeded_state(appearance: Appearance) -> State {
 
 /// The seeded library, with `more` answers set over the usual ones.
 pub(crate) fn seeded_with(appearance: Appearance, more: impl FnOnce(&mut Answers)) -> State {
+    seeded_parts(appearance, more).0
+}
+
+pub(crate) fn seeded_parts(
+    appearance: Appearance,
+    more: impl FnOnce(&mut Answers),
+) -> (State, Arc<FakeBackend>) {
     let fake = Arc::new(FakeBackend::new());
     let settings = Settings {
         appearance,
@@ -255,14 +262,14 @@ pub(crate) fn seeded_with(appearance: Appearance, more: impl FnOnce(&mut Answers
     fake.given(more);
 
     let mut state = State::with_backend(
-        fake,
+        Arc::clone(&fake) as Arc<dyn Backend>,
         None,
         AppEventSink::new(),
         UiMainThread::new(),
         UiStateStore::memory(UiState::default()),
     );
     state.today_date_override = Some("Thursday, Nov 7".into());
-    state
+    (state, fake)
 }
 
 fn seeded_first_run(appearance: Appearance) -> State {

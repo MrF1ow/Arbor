@@ -29,9 +29,9 @@ proof name must match a `fn` under `rune/` or a scene.
 | U1.1 | Today, or First run with no library, and the settings read error | P5 | today, today-dark, first-run, first-run-dark, settings-error, u1_1_settings_error_shows_retry_and_recovers_to_today_or_first_run |
 | U1.2 | First run | P5 | first-run, first-run-dark, u2_9_first_run_choose_folder_add_class_and_join_shared_library |
 | U1.3 | Library Ask | P9 | pending |
-| U1.4 | Jobs | P7 | pending |
+| U1.4 | Jobs | P7 | jobs, jobs-dark, u2_23_jobs_filter_select_cancel_and_copy_log |
 | U1.5 | Settings | P11 | pending |
-| U1.6 | Class workspace | P6 | pending |
+| U1.6 | Class workspace | P6 | class-overview, class-overview-dark, class-read, u2_11_class_tabs_open_their_screens_and_read_picks_the_last_opened |
 | U1.7 | The `prompt` deep link | P9 | pending |
 | U2.1 | Top bar | P4 | shell, shell-dark, the_window_is_titled_arbor_sized_1100_by_760_and_centred |
 | U2.2 | Sidebar | P5 | today, today-library-menu, today-library-menu-dark, u2_2_sidebar_add_class_remove_library_and_icon_picker |
@@ -39,25 +39,25 @@ proof name must match a `fn` under `rune/` or a scene.
 | U2.4 | Status pill and its menu | P4 | shell-status-menu, status_pill_transitions_match_library_status_spec |
 | U2.5 | Log drawer | P4 | shell-log-open, log_lines_are_capped_at_5000_and_track_unread |
 | U2.6 | Toasts | P4 | shell-log-open, failed_job_toast_action_opens_log_drawer_and_dismisses_toast |
-| U2.7 | Sync-conflict banner and dialog | P7 | pending |
+| U2.7 | Sync-conflict banner and dialog | P7 | sync-conflict, sync-conflict-banner, u2_7_sync_conflict_opens_resolves_each_file_and_continues, u2_7_a_sync_can_be_aborted |
 | U2.8 | Today | P5 | today, today-dark, u2_8_today_start_review_flushes_refreshes_and_opens_nearest_exam_cards |
 | U2.9 | First run actions | P5 | first-run, first-run-dark, u2_9_first_run_choose_folder_add_class_and_join_shared_library, core_backend_first_run_choose_folder_and_create_course_on_scratch_library |
-| U2.10 | Lecture column | P6 | pending |
-| U2.11 | Class tabs | P6 | pending |
-| U2.12 | Selection tray | P6 | pending |
-| U2.13 | Voice prompt button | P6 | pending |
-| U2.14 | Narrow class workspace | P6 | pending |
-| U2.15 | Add files | P7 | pending |
+| U2.10 | Lecture column | P6 | class-overview, rename-lecture, u2_10_lecture_column_filters_ticks_and_renames, core_backend_class_workspace_on_scratch_library |
+| U2.11 | Class tabs | P6 | class-overview, u2_11_class_tabs_open_their_screens_and_read_picks_the_last_opened |
+| U2.12 | Selection tray | P6 | class-selection, u2_12_ticks_make_the_scope_and_clear |
+| U2.13 | Voice prompt button | P6 | u2_13_voice_prompt_is_copied_for_the_ticked_lectures |
+| U2.14 | Narrow class workspace | P6 | class-narrow, u2_14_the_column_becomes_a_sheet_when_narrow |
+| U2.15 | Add files | P7 | u2_15_add_files_imports_and_reports |
 | U2.16 | No digests yet | P6 | u2_16_read_empty_digests_state |
 | U2.17 | Read | P6 | class-read, class-read-dark, u2_17_read_loads_digest_chips_concepts_stats_and_links, u2_17_read_progress_restores_and_writes_forward_only_throttled, u2_17_read_selection_toolbar_make_card_and_ask_about_this, u2_17_read_long_250_block_document_selection_and_block_keys, core_backend_read_markdown_and_reading_state_on_scratch_library |
-| U2.18 | Overview | P6 | pending |
+| U2.18 | Overview | P6 | class-overview, class-overview-dark, u2_18_overview_loads_and_saves_the_exam_date_and_plan_ticks |
 | U2.19 | Cards | P8 | pending |
 | U2.20 | Quiz | P8 | pending |
 | U2.21 | Map | P10 | pending |
 | U2.22 | Ask | P9 | pending |
-| U2.23 | Jobs | P7 | pending |
-| U2.24 | Update review dialog | P7 | pending |
-| U2.25 | Same-name dialog | P7 | pending |
+| U2.23 | Jobs | P7 | jobs, jobs-dark, u2_23_jobs_filter_select_cancel_and_copy_log, core_backend_jobs_on_scratch_library |
+| U2.24 | Update review dialog | P7 | update-review, update-review-replace, u2_24_review_sends_its_ranges_and_held_rows_act |
+| U2.25 | Same-name dialog | P7 | same-name, same-name-replace, u2_25_same_name_warns_before_a_replace_and_imports_the_choices |
 | U2.26 | Search | P4 | search-open, search-open-dark, search_palette_debounces_groups_navigates_and_opens_target_route, search_hit_targets_match_desktop_routes |
 | U2.27 | Settings › General | P11 | pending |
 | U2.28 | Settings › Provider | P11 | pending |
@@ -69,15 +69,15 @@ proof name must match a `fn` under `rune/` or a scene.
 | U3.3 | Quiz keys | P8 | pending |
 | U3.4 | Map keys | P10 | pending |
 | U3.5 | Composer keys | P9 | pending |
-| U3.6.1 | Range box Enter and Esc | P7 | pending |
+| U3.6.1 | Range box Enter and Esc | P7 | u3_6_1_range_box_enter_moves_on_then_confirms_and_esc_cancels |
 | U3.6.2 | Add class Enter and Esc | P5 | u3_6_2_add_class_enter_creates_and_esc_closes |
-| U3.6.3 | Rename lecture dialog Enter | P6 | pending |
+| U3.6.3 | Rename lecture dialog Enter | P6 | rename-lecture, u3_6_3_enter_in_rename_saves |
 | U3.6.4 | Log handle ↑ and ↓ (Shift for bigger steps) | P4 | log_handle_arrow_steps_match_u3_6_4 |
 | U3.6.5 | Base URL Enter | P11 | pending |
 | U3.6.6 | Search arrows, Enter and Esc | P4 | search_palette_debounces_groups_navigates_and_opens_target_route |
 | U3.6.7 | Dialogs Esc | P5 | u3_6_7_dialogs_close_on_esc |
 | U3.6.8 | Rename chat dialog Enter | P9 | pending |
-| U5.1 | Job events | P7 | pending |
+| U5.1 | Job events | P7 | u5_1_job_lines_reach_the_log_and_events_open_dialogs |
 | U5.2.1 | Flashcards start after an Update that succeeds, when flashcards are on | P3 | flashcards_and_then_the_quiz_follow_an_update_with_no_window |
 | U5.2.2 | The quiz starts once the flashcards job succeeded, or at once when flashcards are off, and not twice | P3 | the_quiz_is_made_at_once_when_flashcards_is_off, flashcards_the_user_queued_are_not_started_again_and_the_quiz_waits_for_them, a_quiz_of_the_class_that_is_waiting_is_not_started_again |
 | U5.2.3 | Nothing starts when both are off, the Update failed or no model is chosen | P3 | neither_is_made_when_neither_is_on_or_the_update_failed_or_no_model_is_chosen |

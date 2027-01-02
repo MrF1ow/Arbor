@@ -161,7 +161,7 @@ pub(crate) fn answers(a: &mut Answers) {
     ]));
     a.read_provider_usage.returns(Ok(from::<UsageLimits>(json!({
         "checked_at": "2026-11-06T17:00:00Z",
-        "windows": [{"id": "w", "kind": "weekly", "label": "weekly limit", "used_percent": 36.0}]
+        "windows": [{"id": "w", "kind": "weekly", "label": "Weekly", "used_percent": 36.0}]
     }))));
     a.read_sync_conflict.returns(Ok(from::<SyncConflict>(json!({
         "strategy": "rebase", "upstream": "origin/main", "branch": "main", "files": [

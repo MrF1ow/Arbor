@@ -150,7 +150,10 @@ fn detail(open: &ConflictDialog, theme: &Theme) -> El {
 
 fn pane(theme: &Theme, key: &str, title: &str, content: &str) -> El {
     let mono = TextStyle::new(11.5, 400.0).family(Family::Mono);
-    let words = text(content.to_string()).font(mono).color(theme.foreground);
+    let words = text(content.to_string())
+        .font(mono)
+        .color(theme.foreground)
+        .wrap();
     let frame = col()
         .key(key.to_string())
         .w_full()
@@ -195,7 +198,12 @@ pub fn banners(state: &State, theme: &Theme) -> El {
                 .items_center()
                 .fill(theme.destructive_surface)
                 .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
-                .child(label(words, 13.0, 400.0, theme.destructive).grow(1.0))
+                .child(
+                    label(words, 13.0, 400.0, theme.destructive)
+                        .wrap()
+                        .w(0.0)
+                        .grow(1.0),
+                )
                 .child(resolve),
         );
     }

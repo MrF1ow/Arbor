@@ -27,7 +27,7 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
             }
             for lecture in check.lectures.iter().take(1) {
                 let warning = replace_warning(&lecture.title);
-                body = body.child(label(warning, 13.0, 400.0, theme.foreground));
+                body = body.child(label(warning, 13.0, 400.0, theme.foreground).wrap());
             }
         }
         let back = button(theme, "clash-back", "Back", Tone::Outline, true, |s, _| {
@@ -100,7 +100,7 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
             }
             item = item.child(picks).child(note(model.pick.note(), theme));
             for reason in reasons {
-                item = item.child(label(reason, 12.0, 400.0, theme.faint_foreground));
+                item = item.child(label(reason, 12.0, 400.0, theme.faint_foreground).wrap());
             }
         }
         list = list.child(item);

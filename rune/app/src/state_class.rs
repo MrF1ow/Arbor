@@ -34,6 +34,7 @@ pub const VIEWER_WRITE_REASON: &str =
     "Your role on this library is viewer. An owner can change it in Settings → Library.";
 pub const SELECT_MODEL: &str = "Select a model in Settings.";
 pub const RENAME_MAX_CHARS: usize = 120;
+pub const LECTURE_COLUMN_WIDTH: f32 = 340.0;
 /// Below these widths the lecture column becomes a sheet.
 const READ_SHEET_BELOW: f32 = 960.0;
 const SHEET_BELOW: f32 = 704.0;
@@ -378,18 +379,31 @@ impl State {
         }));
     }
 
-    pub fn workspace_narrow(&self, tab: &ClassTab) -> bool {
-        let sidebar = if !self.is_mobile() && self.sidebar_visible() {
-            SIDEBAR_WIDTH
+    fn workspace_width(&self) -> f32 {
+        if !self.is_mobile() && self.sidebar_visible() {
+            self.window_size.0 - SIDEBAR_WIDTH
         } else {
+            self.window_size.0
+        }
+    }
+
+    /// The width Overview has beside the lecture column.
+    pub fn content_width(&self) -> f32 {
+        let column = if self.workspace_narrow(&ClassTab::Overview) {
             0.0
+        } else {
+            LECTURE_COLUMN_WIDTH
         };
+        self.workspace_width() - column
+    }
+
+    pub fn workspace_narrow(&self, tab: &ClassTab) -> bool {
         let below = if matches!(tab, ClassTab::Read { .. }) {
             READ_SHEET_BELOW
         } else {
             SHEET_BELOW
         };
-        self.window_size.0 - sidebar < below
+        self.workspace_width() < below
     }
 
     // --- rename --------------------------------------------------------------------------------

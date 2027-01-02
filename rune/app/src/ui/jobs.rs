@@ -314,6 +314,7 @@ fn log_panel(state: &State, theme: &Theme, root: &str, job: Option<&JobSummary>)
                 text(line)
                     .font(mono())
                     .color(theme.foreground)
+                    .wrap()
                     .w(0.0)
                     .grow(1.0),
             ),

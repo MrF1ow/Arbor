@@ -93,7 +93,7 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
 }
 
 fn replace(title: &str, idle: bool, theme: &Theme) -> El {
-    let warning = label(replace_warning(title), 13.0, 400.0, theme.foreground);
+    let warning = label(replace_warning(title), 13.0, 400.0, theme.foreground).wrap();
     let body = col()
         .gap(8.0)
         .child(note("This can't be undone.", theme))

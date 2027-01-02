@@ -18,6 +18,9 @@ use crate::today_model::{
     review_minutes,
 };
 
+/// Narrower than this the plan sits over the weak topics.
+const TWO_COLUMNS_FROM: f32 = 720.0;
+
 pub fn view(state: &State, theme: &Theme, root: &str, course: &str) -> El {
     let exam = state.exam_date(root, course);
     let count = state.cached_digests(root, course).len();
@@ -25,12 +28,21 @@ pub fn view(state: &State, theme: &Theme, root: &str, course: &str) -> El {
     if let Some(date) = exam {
         about = format!("{about} · exam {}", format_exam_date(&date.to_string()));
     }
+    let stacked = state.content_width() < TWO_COLUMNS_FROM;
     let side = col()
-        .w(0.0)
-        .grow(1.0)
         .gap(16.0)
         .child(weak(state, theme, root, course))
         .child(recommended(state, theme, root, course));
+    let plan = plan(state, theme, root, course, exam);
+    let columns = if stacked {
+        col().child(plan.w_full()).child(side.w_full())
+    } else {
+        row()
+            .items_start()
+            .child(plan.w(0.0).grow(1.0))
+            .child(side.w(0.0).grow(1.0))
+    };
+    let columns = columns.w_full().gap(16.0);
     let mut page = col()
         .key("overview-pane")
         .w_full()
@@ -48,14 +60,7 @@ pub fn view(state: &State, theme: &Theme, root: &str, course: &str) -> El {
                 .child(label(about, 12.0, 400.0, theme.muted_foreground)),
         )
         .child(stats(state, theme, root, course, exam))
-        .child(
-            row()
-                .w_full()
-                .gap(16.0)
-                .items_start()
-                .child(plan(state, theme, root, course, exam))
-                .child(side),
-        );
+        .child(columns);
     if let Some(notes) = state.course_notes(root, course) {
         page = page.child(course_notes(state, theme, root, course, notes));
     }
@@ -63,7 +68,7 @@ pub fn view(state: &State, theme: &Theme, root: &str, course: &str) -> El {
 }
 
 fn muted(words: impl Into<String>, theme: &Theme) -> El {
-    label(words, 13.0, 400.0, theme.muted_foreground)
+    label(words, 13.0, 400.0, theme.muted_foreground).wrap()
 }
 
 fn stats(state: &State, theme: &Theme, root: &str, course: &str, exam: Option<NaiveDate>) -> El {
@@ -73,7 +78,7 @@ fn stats(state: &State, theme: &Theme, root: &str, course: &str, exam: Option<Na
             .grow(1.0)
             .child(label(name, 11.0, 600.0, theme.muted_foreground))
             .child(label(value, 24.0, 600.0, theme.foreground))
-            .child(label(caption, 12.0, 400.0, theme.muted_foreground))
+            .child(label(caption, 12.0, 400.0, theme.muted_foreground).wrap())
     };
     let mut out = row().w_full().gap(16.0);
     if let Some(Ok(data)) = state.class_overview(root, course) {
@@ -141,7 +146,7 @@ fn plan(state: &State, theme: &Theme, root: &str, course: &str, exam: Option<Nai
         ready,
         move |s, _| s.generate_plan(&r, &c),
     ));
-    let mut out = card(theme, "overview-plan").w(0.0).grow(1.0).child(head);
+    let mut out = card(theme, "overview-plan").child(head);
     if tasks.is_empty() {
         out = out.child(muted("No study plan yet.", theme));
     }
@@ -157,7 +162,7 @@ fn plan(state: &State, theme: &Theme, root: &str, course: &str, exam: Option<Nai
                 .child(checkbox(theme, format!("plan-task-{id}"), done, move |s| {
                     s.toggle_plan_task(&r, &c, &id, !done)
                 }))
-                .child(words.w(0.0).grow(1.0)),
+                .child(words.wrap().w(0.0).grow(1.0)),
         );
     }
     let caption = exam.map_or_else(
@@ -190,7 +195,7 @@ fn plan(state: &State, theme: &Theme, root: &str, course: &str, exam: Option<Nai
     }
     if state.workspace.exam_error {
         let words = "Could not save the exam date. Pick the date again to try again.";
-        out = out.child(label(words, 13.0, 400.0, theme.destructive));
+        out = out.child(label(words, 13.0, 400.0, theme.destructive).wrap());
     }
     if let Some(((r, c), words)) = &state.workspace.plan_status {
         if r == root && c == course {
