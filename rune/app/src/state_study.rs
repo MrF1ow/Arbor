@@ -1,7 +1,7 @@
 //! P8 state for Cards, Quiz, in-memory study sessions, Export to Anki, and grade queue UI
 //! integration (U2.19, U2.20, U5.7, D15).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::time::Duration;
 
 use arbor_core::api::digests::{
@@ -94,6 +94,10 @@ pub struct StudyUiState {
     pub today_refresh_due: HashMap<String, f64>,
     /// Whether `start_study_job` (Refresh / Generate) is currently in flight.
     pub generating: bool,
+    /// FIFO queue of card grades waiting to be submitted to Core, drained one at a time so rapid
+    /// grades for the same card cannot overtake each other on background threads.
+    pub pending_grades: VecDeque<StudyProgressArgs>,
+    pub grade_in_flight: bool,
 }
 
 impl State {
@@ -875,27 +879,16 @@ impl State {
             .as_ref()
             .map(|s| s.heading.clone())
             .filter(|h| !h.is_empty());
-        let root_s = root.clone();
-        let course_s = course.clone();
-        let card_id = card.id.clone();
-        self.background(
-            move |backend| {
-                backend
-                    .study_progress(StudyProgressArgs {
-                        root: root_s,
-                        course: course_s,
-                        action: "grade".into(),
-                        id: Some(card_id),
-                        result: Some(grade.as_str().into()),
-                        digest,
-                        heading,
-                        write_id: None,
-                    })
-                    .map(|_| ())
-                    .map_err(|e| e.message)
-            },
-            |_s, _res| {},
-        );
+        self.enqueue_grade_submission(StudyProgressArgs {
+            root: root.clone(),
+            course,
+            action: "grade".into(),
+            id: Some(card.id),
+            result: Some(grade.as_str().into()),
+            digest,
+            heading,
+            write_id: None,
+        });
 
         self.schedule_today_refresh_after_grade(&root);
         if became_empty_due {
@@ -907,6 +900,33 @@ impl State {
             }
         }
         true
+    }
+
+    fn enqueue_grade_submission(&mut self, args: StudyProgressArgs) {
+        self.study.pending_grades.push_back(args);
+        self.pump_grade_submissions();
+    }
+
+    fn pump_grade_submissions(&mut self) {
+        if self.study.grade_in_flight {
+            return;
+        }
+        let Some(args) = self.study.pending_grades.pop_front() else {
+            return;
+        };
+        self.study.grade_in_flight = true;
+        self.background(
+            move |backend| {
+                backend
+                    .study_progress(args)
+                    .map(|_| ())
+                    .map_err(|e| e.message)
+            },
+            |s, _res| {
+                s.study.grade_in_flight = false;
+                s.pump_grade_submissions();
+            },
+        );
     }
 
     pub fn cards_open_next_review_class(&mut self, next: NextReviewClass) {
