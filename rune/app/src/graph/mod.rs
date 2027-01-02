@@ -8,11 +8,11 @@ use arbor_core::api::digests::StudyFile;
 use serde_json::Value;
 
 pub use layout::{
-    fit_scale, layout_concepts, GraphLayout, LayoutEdge, LayoutNode, DEFAULT_CANVAS_WIDTH,
-    FIT_MIN_SCALE, NODE_HEIGHT,
+    layout_concepts, GraphLayout, LayoutEdge, LayoutNode, DEFAULT_CANVAS_WIDTH, FIT_MIN_SCALE,
+    NODE_HEIGHT,
 };
 #[cfg(test)]
-pub use layout::{node_width, reveal_scroll, row_budget, NodeBox};
+pub use layout::{fit_scale, node_width, reveal_scroll, row_budget, NodeBox};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConceptKind {

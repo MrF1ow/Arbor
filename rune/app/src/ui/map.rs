@@ -10,7 +10,7 @@ use rune_kit::Canvas;
 
 use crate::graph::{
     highlighted_node_ids, layout_for_graph, neighbors, ConceptGraph, ConceptKind, ConceptNode,
-    ConceptSource, GraphLayout, NODE_HEIGHT,
+    ConceptSource, GraphLayout, FIT_MIN_SCALE, NODE_HEIGHT,
 };
 use crate::icons;
 use crate::state::State;
@@ -22,7 +22,6 @@ use crate::ui::study_common::unverified_badge;
 use crate::ui::widgets::{button, label, Tone};
 
 const CANVAS_KEY: &str = "map-canvas-viewport";
-const ZOOM_MIN: f32 = 0.3;
 const ZOOM_MAX: f32 = 2.5;
 
 pub fn view(
@@ -260,7 +259,7 @@ fn graph_canvas_card(
     let canvas_el = Canvas::new(|s: &mut State| &mut s.map.zoom, content_size, graph_content)
         .key(CANVAS_KEY)
         .label("Concept map")
-        .min_scale(ZOOM_MIN)
+        .min_scale(FIT_MIN_SCALE as f32)
         .max_scale(ZOOM_MAX)
         .build(&state.map.zoom, viewport_size)
         .on_layout(|s: &mut State, rect: [f32; 4]| {

@@ -9,9 +9,8 @@ use rune_kit::ZoomPan;
 use crate::backend::provider_and_model;
 use crate::cache::QueryKey;
 use crate::graph::{
-    digest_key, fit_scale, layout_for_graph, note_path_for_study_digest,
-    parse_concept_graph_from_study_file, ConceptGraph, ConceptNode, DEFAULT_CANVAS_WIDTH,
-    FIT_MIN_SCALE, NODE_HEIGHT,
+    digest_key, layout_for_graph, note_path_for_study_digest, parse_concept_graph_from_study_file,
+    ConceptGraph, ConceptNode, DEFAULT_CANVAS_WIDTH, NODE_HEIGHT,
 };
 use crate::route::{ClassTab, Route};
 use crate::state::{State, ToastVariant};
@@ -29,7 +28,6 @@ pub struct MapUiState {
     pub canvas_width: f64,
     pub canvas_viewport: (f32, f32),
     pub fit_class_key: Option<(String, String)>,
-    pub pending_fit: bool,
     pub pending_reveal: Option<String>,
     pub generating: bool,
     pub model_hint: Option<String>,
@@ -42,7 +40,6 @@ impl Default for MapUiState {
             canvas_width: DEFAULT_CANVAS_WIDTH,
             canvas_viewport: (DEFAULT_CANVAS_WIDTH as f32, 420.0),
             fit_class_key: None,
-            pending_fit: false,
             pending_reveal: None,
             generating: false,
             model_hint: None,
@@ -229,31 +226,7 @@ impl State {
     }
 
     pub fn map_zoom_fit(&mut self, tx: &mut Tx) {
-        self.map.pending_fit = false;
         self.map.zoom.fit(tx);
-        let target = self.map_target_fit_scale();
-        if target > self.map.zoom.scale() + 0.005 {
-            self.map.zoom.zoom_at(target, [0.0, 0.0], tx);
-        }
-    }
-
-    /// Computes desktop's readable Fit floor (`>= FIT_MIN_SCALE`, `<= 1.0`) for the active graph.
-    pub fn map_target_fit_scale(&self) -> f32 {
-        let Route::Class {
-            root,
-            course,
-            tab: ClassTab::Map { .. },
-            ..
-        } = &self.route
-        else {
-            return FIT_MIN_SCALE as f32;
-        };
-        let MapGraphStatus::Ready(graph) = self.map_graph_status(root, course) else {
-            return FIT_MIN_SCALE as f32;
-        };
-        let layout = layout_for_graph(&graph, self.map.canvas_width);
-        let (vw, vh) = self.map.canvas_viewport;
-        fit_scale(vw.max(1.0) as f64, vh.max(1.0) as f64, &layout) as f32
     }
 
     pub fn map_update_canvas_viewport(&mut self, viewport_width: f32, viewport_height: f32) {
@@ -263,19 +236,6 @@ impl State {
         let room = (((viewport_width - SCROLLBAR_ROOM) / WIDTH_STEP).floor() * WIDTH_STEP) as f64;
         if room > 0.0 && (room - self.map.canvas_width).abs() >= 1.0 {
             self.map.canvas_width = room;
-        }
-        if let Route::Class {
-            root,
-            course,
-            tab: ClassTab::Map { .. },
-            ..
-        } = &self.route
-        {
-            let key = (root.clone(), course.clone());
-            if self.map.fit_class_key.as_ref() != Some(&key) {
-                self.map.fit_class_key = Some(key);
-                self.map.pending_fit = true;
-            }
         }
     }
 
@@ -313,19 +273,12 @@ impl State {
         }
     }
 
-    /// Drains any deferred Map canvas viewport work (initial readable Fit, reveal selected pill).
+    /// Drains any deferred Map canvas viewport work (reveal selected pill) during `State::poll`.
     pub fn poll_map(&mut self, tx: &mut Tx) -> bool {
-        let mut changed = false;
-        if self.map.pending_fit {
-            self.map_zoom_fit(tx);
-            changed = true;
-        }
         if let Some(id) = self.map.pending_reveal.take() {
-            if self.map_reveal_concept(&id, tx) {
-                changed = true;
-            }
+            return self.map_reveal_concept(&id, tx);
         }
-        changed
+        false
     }
 
     /// Opens a concept source digest in Read, jumping to its heading if present.

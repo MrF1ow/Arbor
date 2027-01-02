@@ -158,6 +158,7 @@ pub fn node_width(label: &str) -> f64 {
 }
 
 /// The zoom that fits the whole layout in the viewport (never above 100%, never below `FIT_MIN_SCALE`).
+#[cfg(test)]
 pub fn fit_scale(viewport_width: f64, viewport_height: f64, layout: &GraphLayout) -> f64 {
     let fit = (viewport_width / layout.width)
         .min(viewport_height / layout.height)
