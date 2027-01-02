@@ -211,6 +211,24 @@ impl QueryCache {
         entry.fresh = false;
     }
 
+    /// Marks every existing entry whose key matches `predicate` stale and bumps its generation.
+    pub fn invalidate_matching(&mut self, mut predicate: impl FnMut(&QueryKey) -> bool) {
+        for (key, entry) in &mut self.entries {
+            if predicate(key) {
+                entry.generation += 1;
+                entry.fetching = false;
+                entry.fresh = false;
+            }
+        }
+    }
+
+    /// Whether a fetch for `key` is currently in flight and no answer has landed yet.
+    pub fn is_loading(&self, key: &QueryKey) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.fetching && entry.result.is_none())
+    }
+
     /// The last answer of `key`, current or stale.
     pub fn get(&self, key: &QueryKey) -> Option<&Result<QueryValue, ApiError>> {
         self.entries.get(key)?.result.as_ref()

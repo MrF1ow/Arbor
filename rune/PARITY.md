@@ -26,22 +26,22 @@ proof name must match a `fn` under `rune/` or a scene.
 
 | id | item | phase | proof |
 |---|---|---|---|
-| U1.1 | Today, or First run with no library, and the settings read error | P5 | pending |
-| U1.2 | First run | P5 | pending |
+| U1.1 | Today, or First run with no library, and the settings read error | P5 | today, today-dark, first-run, first-run-dark, settings-error, u1_1_settings_error_shows_retry_and_recovers_to_today_or_first_run |
+| U1.2 | First run | P5 | first-run, first-run-dark, u2_9_first_run_choose_folder_add_class_and_join_shared_library |
 | U1.3 | Library Ask | P9 | pending |
 | U1.4 | Jobs | P7 | pending |
 | U1.5 | Settings | P11 | pending |
 | U1.6 | Class workspace | P6 | pending |
 | U1.7 | The `prompt` deep link | P9 | pending |
 | U2.1 | Top bar | P4 | shell, shell-dark, the_window_is_titled_arbor_sized_1100_by_760_and_centred |
-| U2.2 | Sidebar | P5 | pending |
+| U2.2 | Sidebar | P5 | today, today-library-menu, today-library-menu-dark, u2_2_sidebar_add_class_remove_library_and_icon_picker |
 | U2.3 | Sidebar state | P4 | shell, shell-narrow, shell-narrow-dark, effective_sidebar_open_respects_1024_breakpoint_until_toggled, round_trip_persists_all_fields |
 | U2.4 | Status pill and its menu | P4 | shell-status-menu, status_pill_transitions_match_library_status_spec |
 | U2.5 | Log drawer | P4 | shell-log-open, log_lines_are_capped_at_5000_and_track_unread |
 | U2.6 | Toasts | P4 | shell-log-open, failed_job_toast_action_opens_log_drawer_and_dismisses_toast |
 | U2.7 | Sync-conflict banner and dialog | P7 | pending |
-| U2.8 | Today | P5 | pending |
-| U2.9 | First run actions | P5 | pending |
+| U2.8 | Today | P5 | today, today-dark, u2_8_today_start_review_flushes_refreshes_and_opens_nearest_exam_cards |
+| U2.9 | First run actions | P5 | first-run, first-run-dark, u2_9_first_run_choose_folder_add_class_and_join_shared_library, core_backend_first_run_choose_folder_and_create_course_on_scratch_library |
 | U2.10 | Lecture column | P6 | pending |
 | U2.11 | Class tabs | P6 | pending |
 | U2.12 | Selection tray | P6 | pending |
@@ -70,12 +70,12 @@ proof name must match a `fn` under `rune/` or a scene.
 | U3.4 | Map keys | P10 | pending |
 | U3.5 | Composer keys | P9 | pending |
 | U3.6.1 | Range box Enter and Esc | P7 | pending |
-| U3.6.2 | Add class Enter and Esc | P5 | pending |
+| U3.6.2 | Add class Enter and Esc | P5 | u3_6_2_add_class_enter_creates_and_esc_closes |
 | U3.6.3 | Rename lecture dialog Enter | P6 | pending |
 | U3.6.4 | Log handle ↑ and ↓ (Shift for bigger steps) | P4 | log_handle_arrow_steps_match_u3_6_4 |
 | U3.6.5 | Base URL Enter | P11 | pending |
 | U3.6.6 | Search arrows, Enter and Esc | P4 | search_palette_debounces_groups_navigates_and_opens_target_route |
-| U3.6.7 | Dialogs Esc | P5 | pending |
+| U3.6.7 | Dialogs Esc | P5 | u3_6_7_dialogs_close_on_esc |
 | U3.6.8 | Rename chat dialog Enter | P9 | pending |
 | U5.1 | Job events | P7 | pending |
 | U5.2.1 | Flashcards start after an Update that succeeds, when flashcards are on | P3 | flashcards_and_then_the_quiz_follow_an_update_with_no_window |
@@ -103,7 +103,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U5.4.5 | A library is asked one naming call at a time, and a job that ends while one is out asks once more when it returns | P3 | a_call_that_is_out_is_not_doubled_and_an_edge_meanwhile_asks_when_it_returns, only_a_job_arms_the_edge_from_busy_to_idle |
 | U5.4.6 | A call that a sync kept out is asked again when the hold ends, and not when a command's own busy period ends | P3 | a_call_that_was_kept_out_by_a_sync_asks_again_when_the_hold_ends_and_not_for_a_command |
 | U5.4.7 | A naming call keeps the watch window only when it moved a file | P3 | an_auto_name_that_moved_nothing_takes_its_own_window_back |
-| U5.5 | Job-finished refresh | P5 | pending |
+| U5.5 | Job-finished refresh | P5 | u5_5_job_finished_refreshes_only_owning_library_today, o4_core_backend_job_finished_in_library_a_refreshes_only_a_today |
 | U5.6 | The chat runner | P9 | pending |
 | U5.7 | The grade queue | P8 | pending |
 | U5.8.1 | The provider is the library's override, else the shared library's, else the settings', with the model that goes with it | P3 | the_choice_is_the_override_then_the_librarys_provider_then_the_settings_each_missing_empty_or_unreadable, with_no_provider_a_job_runs_with_the_override_then_the_librarys_provider_then_the_settings_after_a_check, the_provider_goes_with_the_model_of_that_provider_and_never_the_settings_model |
@@ -111,4 +111,4 @@ proof name must match a `fn` under `rune/` or a scene.
 | U5.8.3 | A chat checks sign-in first, and a signed-out provider fails it with the signed-out text, which the log also holds | P3 | a_provider_that_is_signed_out_is_auth_with_v063s_text_and_the_place_is_free_after, a_chat_for_a_signed_out_provider_fails_as_auth_and_the_log_says_the_signed_out_text |
 | U5.8.4 | A study plan checks sign-in first, and a signed-out provider fails it with the signed-out text | P3 | a_study_plan_for_a_signed_out_provider_fails_as_auth_and_asks_the_worker_nothing |
 | U5.8.5 | A follow-up or an auto-update checks sign-in first, and says the signed-out text in the log | P3 | a_provider_that_is_signed_out_starts_nothing_and_says_v063s_text_to_the_app_and_the_log, a_provider_that_is_signed_out_sends_the_whole_plan_to_the_review_with_the_waiting_line |
-| U5.9 | Library switching | P5 | pending |
+| U5.9 | Library switching | P5 | u5_9_library_switch_serializes_flushes_resets_jobs_and_warns_on_watch_error |
