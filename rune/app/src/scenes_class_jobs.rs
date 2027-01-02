@@ -88,7 +88,10 @@ pub(crate) fn answers(a: &mut Answers) {
                     "Unit 2",
                     "2026-11-05",
                 ),
-                lecture("enzyme-kinetics", "Enzyme Kinetics", "Unit 2", "2026-11-06"),
+                DigestInfo {
+                    source_path: Some(format!("{COURSE}/lecture-03.pdf")),
+                    ..lecture("enzyme-kinetics", "Enzyme Kinetics", "Unit 2", "2026-11-06")
+                },
                 lecture("membranes", "Membrane Transport", "Unit 1", "2026-10-20"),
             ],
             _ => Vec::new(),
@@ -247,14 +250,7 @@ pub fn update_review(state: &mut State) {
 
 pub fn update_review_replace(state: &mut State) {
     update_review(state);
-    if let Some(dialog) = state.review.as_mut() {
-        dialog.replace = Some(crate::state_jobs::ReplaceTarget {
-            path: format!("{ROOT}/{COURSE}/lecture-03.pdf"),
-            course: COURSE.into(),
-            digest: "digests/enzyme-kinetics.md".into(),
-            title: "Enzyme Kinetics".into(),
-        });
-    }
+    state.ask_replace(&format!("{ROOT}/{COURSE}/lecture-03.pdf"));
 }
 
 pub(crate) fn clashes() -> Vec<ImportCheck> {

@@ -13,6 +13,7 @@ pub fn rename(state: &State, theme: &Theme) -> Option<El> {
     let open = state.workspace.rename.as_ref()?;
     let input = text_input(&open.title, TextStyle::new(13.0, 400.0))
         .key("rename-lecture-input")
+        .label("Lecture name")
         .grow(1.0)
         .color(theme.foreground)
         .on_edit(|s: &mut State| match s.workspace.rename.as_mut() {

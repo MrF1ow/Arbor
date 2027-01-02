@@ -164,6 +164,7 @@ fn file_row(theme: &Theme, open: &ReviewDialog, at: usize, item: &ReviewRow, vie
 fn range_box(theme: &Theme, at: usize, edit: &TextEdit, bad: bool) -> El {
     let input = text_input(edit, TextStyle::new(13.0, 400.0))
         .key(format!("review-range-{at}-input"))
+        .label("Page ranges")
         .grow(1.0)
         .color(theme.foreground)
         .placeholder("all", theme.faint_foreground)

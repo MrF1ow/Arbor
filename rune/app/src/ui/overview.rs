@@ -72,15 +72,19 @@ fn muted(words: impl Into<String>, theme: &Theme) -> El {
 }
 
 fn stats(state: &State, theme: &Theme, root: &str, course: &str, exam: Option<NaiveDate>) -> El {
+    let tight = state.content_tight();
     let stat = |key: &str, name: &str, value: String, caption: String| {
-        card(theme, key)
-            .w(0.0)
-            .grow(1.0)
-            .child(label(name, 11.0, 600.0, theme.muted_foreground))
+        let card = card(theme, key);
+        let card = if tight {
+            card.w_full()
+        } else {
+            card.w(0.0).grow(1.0)
+        };
+        card.child(label(name, 11.0, 600.0, theme.muted_foreground))
             .child(label(value, 24.0, 600.0, theme.foreground))
             .child(label(caption, 12.0, 400.0, theme.muted_foreground).wrap())
     };
-    let mut out = row().w_full().gap(16.0);
+    let mut out = if tight { col() } else { row() }.w_full().gap(16.0);
     if let Some(Ok(data)) = state.class_overview(root, course) {
         let (due, deck) = (data.due.count as usize, data.due.deck_count);
         if deck > 0 {
