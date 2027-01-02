@@ -76,13 +76,22 @@ pub fn overlay(state: &State, _cx: &mut Cx<State>, theme: &Theme) -> El {
 
     if let Some(err) = state.search.error.as_ref() {
         results = results.child(
-            row().padding(12.0).child(
-                text(err.clone())
-                    .font(TextStyle::new(13.0, 400.0))
-                    .color(theme.destructive),
-            ),
+            row()
+                .key("search-palette-error")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(RADIUS_SM)
+                .fill(theme.destructive_surface)
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(theme.destructive),
+                ),
         );
-    } else if state.search.input.text.trim().is_empty() {
+    }
+
+    if state.search.input.text.trim().is_empty() {
         results = results.child(
             row().padding(16.0).justify_center().child(
                 text("Type to search digests, cards, concepts, and class overviews.")
@@ -98,7 +107,7 @@ pub fn overlay(state: &State, _cx: &mut Cx<State>, theme: &Theme) -> El {
                     .color(theme.muted_foreground),
             ),
         );
-    } else if ordered.is_empty() {
+    } else if ordered.is_empty() && state.search.error.is_none() {
         results = results.child(
             row().padding(16.0).justify_center().child(
                 text(format!(
@@ -109,7 +118,7 @@ pub fn overlay(state: &State, _cx: &mut Cx<State>, theme: &Theme) -> El {
                 .color(theme.muted_foreground),
             ),
         );
-    } else {
+    } else if !ordered.is_empty() {
         let mut current_group: Option<SearchGroupKind> = None;
         for (idx, (group, item)) in ordered.iter().enumerate() {
             if current_group != Some(*group) {
