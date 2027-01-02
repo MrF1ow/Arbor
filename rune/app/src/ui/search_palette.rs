@@ -31,9 +31,15 @@ pub fn overlay(state: &State, _cx: &mut Cx<State>, theme: &Theme) -> El {
         )
         .on_edit(|s: &mut State| &mut s.search.input)
         .on_submit(|s: &mut State, _| s.activate_selected_search_hit())
-        .chain_on_key_preview(|s: &mut State, ev: &KeyEvent, _| {
+        .chain_on_key_preview(|s: &mut State, ev: &KeyEvent, tx| {
             if let Some(key) = resolve_search_key(ev) {
                 s.handle_search_key(key);
+                if matches!(key, SearchKey::Up | SearchKey::Down) && !s.search.hits.is_empty() {
+                    tx.scroll_into_view_in(
+                        "search-palette-results",
+                        format!("search-hit-{}", s.search.selected),
+                    );
+                }
                 true
             } else {
                 false
