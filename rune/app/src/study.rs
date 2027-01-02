@@ -248,7 +248,7 @@ pub fn parse_citation_failures(file: &StudyFile, target_file: &str) -> HashMap<S
         let Some(obj) = entry.as_object() else {
             continue;
         };
-        let f = obj.get("file").and_then(Value::as_str).unwrap_or_default();
+        let f = obj.get("path").and_then(Value::as_str).unwrap_or_default();
         if f != target_file {
             continue;
         }
