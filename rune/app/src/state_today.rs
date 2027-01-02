@@ -599,7 +599,7 @@ impl State {
         self.restore_live_jobs_for_root(root);
         self.library_switch.history.push(root.to_string());
         self.cache.invalidate(&QueryKey::Settings {});
-        self.ensure_today_loaded();
+        self.handle_files_changed(root);
         Ok(true)
     }
 
