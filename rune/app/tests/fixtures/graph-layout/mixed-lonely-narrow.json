@@ -1,0 +1,202 @@
+{
+  "canvas_width": 320,
+  "nodes": [
+    {
+      "id": "g1a",
+      "label": "ATP synthase"
+    },
+    {
+      "id": "g1b",
+      "label": "Proton gradient (Δp)"
+    },
+    {
+      "id": "g1c",
+      "label": "Oxidative phosphorylation"
+    },
+    {
+      "id": "g1d",
+      "label": "Ωmega & Μu"
+    },
+    {
+      "id": "g2a",
+      "label": "细胞膜 (Membrane)"
+    },
+    {
+      "id": "g2b",
+      "label": "Кириллица"
+    },
+    {
+      "id": "l1",
+      "label": "WWW@100%"
+    },
+    {
+      "id": "l2",
+      "label": "Lonely 🧬"
+    },
+    {
+      "id": "l3",
+      "label": "Isolated concept"
+    }
+  ],
+  "edges": [
+    {
+      "from": "g1a",
+      "to": "g1b"
+    },
+    {
+      "from": "g1b",
+      "to": "g1c"
+    },
+    {
+      "from": "g1a",
+      "to": "g1c"
+    },
+    {
+      "from": "g1c",
+      "to": "g1d"
+    },
+    {
+      "from": "g2a",
+      "to": "g2b"
+    },
+    {
+      "from": "g1a",
+      "to": "ghost"
+    },
+    {
+      "from": "g1a",
+      "to": "g1a"
+    }
+  ],
+  "expected": {
+    "width": 376,
+    "height": 577,
+    "positions": {
+      "g1c": {
+        "x": 85,
+        "y": 24,
+        "width": 214
+      },
+      "g1a": {
+        "x": 62,
+        "y": 113,
+        "width": 117
+      },
+      "g1b": {
+        "x": 78,
+        "y": 202,
+        "width": 178
+      },
+      "g1d": {
+        "x": 203,
+        "y": 113,
+        "width": 111
+      },
+      "g2a": {
+        "x": 110,
+        "y": 291,
+        "width": 157
+      },
+      "g2b": {
+        "x": 140,
+        "y": 380,
+        "width": 97
+      },
+      "l1": {
+        "x": 76,
+        "y": 469,
+        "width": 113
+      },
+      "l2": {
+        "x": 207,
+        "y": 469,
+        "width": 94
+      },
+      "l3": {
+        "x": 116,
+        "y": 520,
+        "width": 144
+      }
+    },
+    "routes": [
+      {
+        "from": "g1a",
+        "to": "g1b",
+        "points": [
+          [
+            120.5,
+            146
+          ],
+          [
+            167,
+            202
+          ]
+        ]
+      },
+      {
+        "from": "g1b",
+        "to": "g1c",
+        "points": [
+          [
+            192,
+            57
+          ],
+          [
+            191,
+            113
+          ],
+          [
+            191,
+            146
+          ],
+          [
+            167,
+            202
+          ]
+        ]
+      },
+      {
+        "from": "g1a",
+        "to": "g1c",
+        "points": [
+          [
+            192,
+            57
+          ],
+          [
+            120.5,
+            113
+          ]
+        ]
+      },
+      {
+        "from": "g1c",
+        "to": "g1d",
+        "points": [
+          [
+            192,
+            57
+          ],
+          [
+            258.5,
+            113
+          ]
+        ]
+      },
+      {
+        "from": "g2a",
+        "to": "g2b",
+        "points": [
+          [
+            188.5,
+            324
+          ],
+          [
+            188.5,
+            380
+          ]
+        ]
+      }
+    ]
+  }
+}

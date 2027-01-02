@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use arbor_core::api::chat::{ListChatThreadsArgs, ReadChatThreadArgs};
 use arbor_core::api::courses::{ReadCourseMetaArgs, SetCourseMetaArgs};
 use arbor_core::api::digests::{
-    DigestInfo, ListDigestsArgs, ReadMarkdownArgs, ReadReadingStateArgs,
+    DigestInfo, ListDigestsArgs, ReadMarkdownArgs, ReadReadingStateArgs, ReadStudyJsonArgs,
+    StudyArtifactStaleArgs,
 };
 use arbor_core::api::jobs::{GetJobEventsArgs, ListJobsArgs};
 use arbor_core::api::lectures::RenameLectureArgs;
@@ -175,6 +176,20 @@ fn read_query(backend: &dyn Backend, key: QueryKey) -> Result<QueryValue, ApiErr
                 thread,
             })
             .map(V::ChatThread),
+        QueryKey::StudyJson { root, course, file } => backend
+            .read_study_json(ReadStudyJsonArgs { root, course, file })
+            .map(V::StudyJson),
+        QueryKey::StudyArtifactStale {
+            root,
+            course,
+            skill,
+        } => backend
+            .study_artifact_stale(StudyArtifactStaleArgs {
+                root,
+                course,
+                skill,
+            })
+            .map(V::StudyArtifactStale),
         other => unreachable!("{} is not fetched here", other.variant()),
     }
 }
@@ -284,6 +299,8 @@ impl State {
                         root,
                         relative_path: format!("{course}/course.md"),
                     });
+                } else if let ClassTab::Map { concept } = tab {
+                    self.ensure_map_data(&root, &course, concept.as_deref());
                 }
             }
             Route::Jobs { .. } => self.ensure_jobs_data(),
@@ -605,6 +622,14 @@ impl State {
                 ..
             } => {
                 self.ensure_quiz_data(&root, &course, question.as_deref());
+            }
+            Route::Class {
+                root,
+                course,
+                tab: ClassTab::Map { concept },
+                ..
+            } => {
+                self.ensure_map_data(&root, &course, concept.as_deref());
             }
             _ => {}
         }

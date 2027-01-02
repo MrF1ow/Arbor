@@ -1,0 +1,292 @@
+//! Knowledge Map screen state, queries, zoom/pan, and job launching (U2.21, U3.4).
+
+use std::collections::HashSet;
+
+use arbor_core::api::jobs::StartStudyJobArgs;
+use rune::Tx;
+use rune_kit::ZoomPan;
+
+use crate::backend::provider_and_model;
+use crate::cache::QueryKey;
+use crate::graph::{
+    digest_key, note_path_for_study_digest, parse_concept_graph_from_study_file, ConceptGraph,
+    ConceptNode, DEFAULT_CANVAS_WIDTH,
+};
+use crate::route::{ClassTab, Route};
+use crate::state::{State, ToastVariant};
+use crate::state_class::SELECT_MODEL;
+
+const ZOOM_STEP: f32 = 1.25;
+/// Room a vertical scrollbar can take from the viewport.
+const SCROLLBAR_ROOM: f32 = 16.0;
+/// Measured width is rounded down to a multiple of this so resize doesn't re-layout every pixel.
+const WIDTH_STEP: f32 = 8.0;
+
+#[derive(Debug)]
+pub struct MapUiState {
+    pub zoom: ZoomPan,
+    pub canvas_width: f64,
+    pub generating: bool,
+    pub model_hint: Option<String>,
+}
+
+impl Default for MapUiState {
+    fn default() -> Self {
+        Self {
+            zoom: ZoomPan::new(),
+            canvas_width: DEFAULT_CANVAS_WIDTH,
+            generating: false,
+            model_hint: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapGraphStatus {
+    Loading,
+    Missing,
+    Ready(ConceptGraph),
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// `"14 concepts · 21 links · from 13 digests"` (totals stay put while lectures are ticked).
+pub fn map_summary_line(graph: &ConceptGraph) -> String {
+    let digests: HashSet<String> = graph
+        .nodes
+        .iter()
+        .flat_map(|node| node.sources.iter().map(|s| digest_key(&s.digest)))
+        .collect();
+    format!(
+        "{} · {} · from {}",
+        plural(graph.nodes.len(), "concept", "concepts"),
+        plural(graph.edges.len(), "link", "links"),
+        plural(digests.len(), "digest", "digests"),
+    )
+}
+
+/// `"11 of 14 concepts in the 3 selected lectures"`.
+pub fn map_scope_line(graph: &ConceptGraph, lit_count: usize, scope_size: usize) -> String {
+    let scope_word = if scope_size == 1 {
+        "selected lecture".to_string()
+    } else {
+        format!("{scope_size} selected lectures")
+    };
+    format!(
+        "{lit_count} of {} concepts in the {scope_word}",
+        graph.nodes.len()
+    )
+}
+
+pub fn concept_row_title(node: &ConceptNode) -> String {
+    match node.kind {
+        crate::graph::ConceptKind::Figure => format!("Figure · {}", node.name),
+        crate::graph::ConceptKind::Concept => node.name.clone(),
+    }
+}
+
+impl State {
+    /// Fetches `concepts.json`, `citations.json`, and staleness for the Map screen.
+    pub fn ensure_map_data(&mut self, root: &str, course: &str, _concept_param: Option<&str>) {
+        self.fetch(QueryKey::StudyJson {
+            root: root.to_string(),
+            course: course.to_string(),
+            file: "concepts.json".to_string(),
+        });
+        self.fetch(QueryKey::StudyJson {
+            root: root.to_string(),
+            course: course.to_string(),
+            file: "citations.json".to_string(),
+        });
+        self.fetch(QueryKey::StudyArtifactStale {
+            root: root.to_string(),
+            course: course.to_string(),
+            skill: "concepts".to_string(),
+        });
+    }
+
+    /// Current parsed concept graph status for `(root, course)`.
+    pub fn map_graph_status(&self, root: &str, course: &str) -> MapGraphStatus {
+        let key = QueryKey::StudyJson {
+            root: root.to_string(),
+            course: course.to_string(),
+            file: "concepts.json".to_string(),
+        };
+        match self.cache.get(&key) {
+            None => MapGraphStatus::Loading,
+            Some(Err(_)) => MapGraphStatus::Missing,
+            Some(Ok(crate::cache::QueryValue::StudyJson(file))) => {
+                match parse_concept_graph_from_study_file(file) {
+                    Ok(graph) if graph.course == course => MapGraphStatus::Ready(graph),
+                    _ => MapGraphStatus::Missing,
+                }
+            }
+            Some(Ok(_)) => MapGraphStatus::Missing,
+        }
+    }
+
+    /// Summary line for the class preview bar when a concept graph is ready.
+    pub fn map_bar_summary(&self, root: &str, course: &str) -> Option<String> {
+        match self.map_graph_status(root, course) {
+            MapGraphStatus::Ready(graph) => Some(map_summary_line(&graph)),
+            _ => None,
+        }
+    }
+
+    /// Resolves which concept ID is currently selected (param if valid, else first node).
+    pub fn map_selected_id<'a>(
+        &self,
+        graph: &'a ConceptGraph,
+        concept_param: Option<&'a str>,
+    ) -> Option<&'a str> {
+        if let Some(id) = concept_param {
+            if graph.nodes.iter().any(|n| n.id == id) {
+                return Some(id);
+            }
+        }
+        graph.nodes.first().map(|n| n.id.as_str())
+    }
+
+    /// Selects a concept in the active Map route.
+    pub fn map_select_concept(&mut self, id: String) {
+        if let Route::Class {
+            tab: ClassTab::Map { concept },
+            ..
+        } = &mut self.route
+        {
+            *concept = Some(id);
+        }
+    }
+
+    /// Moves selection up (`-1`) or down (`+1`) in node order (U3.4). Does not wrap.
+    pub fn map_step_concept(&mut self, delta: isize) -> bool {
+        let Route::Class {
+            root,
+            course,
+            tab: ClassTab::Map { concept },
+            ..
+        } = self.route.clone()
+        else {
+            return false;
+        };
+        let MapGraphStatus::Ready(graph) = self.map_graph_status(&root, &course) else {
+            return false;
+        };
+        let Some(current) = self.map_selected_id(&graph, concept.as_deref()) else {
+            return false;
+        };
+        let Some(idx) = graph.nodes.iter().position(|n| n.id == current) else {
+            return false;
+        };
+        let next_idx = idx as isize + delta;
+        if next_idx < 0 || (next_idx as usize) >= graph.nodes.len() {
+            return false;
+        }
+        let next_id = graph.nodes[next_idx as usize].id.clone();
+        self.map_select_concept(next_id);
+        true
+    }
+
+    pub fn map_zoom_in(&mut self, tx: &mut Tx) {
+        self.map.zoom.zoom_by(ZOOM_STEP, tx);
+    }
+
+    pub fn map_zoom_out(&mut self, tx: &mut Tx) {
+        self.map.zoom.zoom_by(1.0 / ZOOM_STEP, tx);
+    }
+
+    pub fn map_zoom_fit(&mut self, tx: &mut Tx) {
+        self.map.zoom.fit(tx);
+    }
+
+    pub fn map_update_canvas_width(&mut self, viewport_width: f32) {
+        let room = (((viewport_width - SCROLLBAR_ROOM) / WIDTH_STEP).floor() * WIDTH_STEP) as f64;
+        if room > 0.0 && (room - self.map.canvas_width).abs() >= 1.0 {
+            self.map.canvas_width = room;
+        }
+    }
+
+    /// Opens a concept source digest in Read, jumping to its heading if present.
+    pub fn map_open_source(
+        &mut self,
+        root: &str,
+        course: &str,
+        digest: &str,
+        heading: Option<String>,
+    ) {
+        let target_key = digest_key(digest);
+        let digests = self.cached_digests(root, course);
+        let resolved = digests
+            .iter()
+            .find(|d| digest_key(&d.path) == target_key)
+            .map(|d| d.path.clone())
+            .unwrap_or_else(|| note_path_for_study_digest(course, digest));
+        self.open_class_tab(
+            root,
+            course,
+            ClassTab::Read {
+                digest: Some(resolved),
+                heading: heading.filter(|h| !h.trim().is_empty()),
+                search: None,
+            },
+        );
+    }
+
+    /// Launches a `concepts` or `diagrams` study job for `(root, course)`.
+    pub fn start_map_job(&mut self, root: &str, course: &str, skill: &'static str, force: bool) {
+        if self.map.generating || self.read_is_viewer(root) {
+            return;
+        }
+        let settings = self.settings.clone().unwrap_or_default();
+        let chosen = provider_and_model(&settings, root);
+        let Some(model) = chosen.model.filter(|m| !m.trim().is_empty()) else {
+            self.map.model_hint = Some(SELECT_MODEL.to_string());
+            self.push_toast(ToastVariant::Error, SELECT_MODEL, None);
+            return;
+        };
+        self.map.model_hint = None;
+        self.map.generating = true;
+        let root_s = root.to_string();
+        let course_s = course.to_string();
+        let skill_s = skill.to_string();
+        let label = if skill == "diagrams" {
+            "Diagram"
+        } else {
+            "Concept"
+        };
+        self.background(
+            move |backend| {
+                backend
+                    .start_study_job(StartStudyJobArgs {
+                        root: root_s,
+                        course: course_s,
+                        skill: skill_s,
+                        force: Some(force),
+                        model: Some(model),
+                        provider: Some(chosen.provider),
+                        digests: None,
+                        from_text: None,
+                        thorough: None,
+                    })
+                    .map_err(|e| e.message)
+            },
+            move |s, res| {
+                s.map.generating = false;
+                match res {
+                    Ok(job_id) => {
+                        s.push_toast(
+                            ToastVariant::Info,
+                            format!("{label} job {job_id} started."),
+                            None,
+                        );
+                    }
+                    Err(msg) => {
+                        s.push_toast(ToastVariant::Error, msg, None);
+                    }
+                }
+            },
+        );
+    }
+}

@@ -98,9 +98,14 @@ pub fn overlay(state: &State, _cx: &mut Cx<State>, theme: &Theme) -> El {
     }
 
     if state.search.input.text.trim().is_empty() {
+        let prompt = if state.configured_roots().is_empty() {
+            "Add a library first to search across your classes."
+        } else {
+            "Type to search digests, cards, concepts, and class overviews."
+        };
         results = results.child(
             row().padding(16.0).justify_center().child(
-                text("Type to search digests, cards, concepts, and class overviews.")
+                text(prompt)
                     .font(TextStyle::new(13.0, 400.0))
                     .color(theme.muted_foreground),
             ),
@@ -114,14 +119,19 @@ pub fn overlay(state: &State, _cx: &mut Cx<State>, theme: &Theme) -> El {
             ),
         );
     } else if ordered.is_empty() && state.search.error.is_none() {
+        let empty_msg = if state.search.debounced_query.contains(char::is_whitespace) {
+            format!(
+                "No results for \"{}\" — try fewer words.",
+                state.search.debounced_query
+            )
+        } else {
+            format!("No results for \"{}\"", state.search.debounced_query)
+        };
         results = results.child(
             row().padding(16.0).justify_center().child(
-                text(format!(
-                    "No results for \"{}\"",
-                    state.search.debounced_query
-                ))
-                .font(TextStyle::new(13.0, 400.0))
-                .color(theme.muted_foreground),
+                text(empty_msg)
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(theme.muted_foreground),
             ),
         );
     } else if !ordered.is_empty() {

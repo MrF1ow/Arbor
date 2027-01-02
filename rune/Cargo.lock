@@ -719,6 +719,11 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=c20a856f#c20a856f3f91e8344a0a6bc63214376fc182a825"
 
 [[package]]
+name = "rune-brotli"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=c20a856f#c20a856f3f91e8344a0a6bc63214376fc182a825"
+
+[[package]]
 name = "rune-codecs"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=c20a856f#c20a856f3f91e8344a0a6bc63214376fc182a825"
@@ -1284,6 +1289,7 @@ source = "git+https://github.com/anomalyco/rune?rev=c20a856f#c20a856f3f91e8344a0
 dependencies = [
  "libc",
  "procwatch",
+ "rune-brotli",
  "rune-core",
  "rune-deflate",
  "rune-font",

@@ -8,6 +8,7 @@ pub mod dialogs;
 pub mod first_run;
 pub mod jobs;
 pub mod log_drawer;
+pub mod map;
 pub mod overview;
 pub mod quiz;
 pub mod read;
@@ -30,7 +31,8 @@ use rune::{
 use crate::cli::Run;
 use crate::icons;
 use crate::keymap::{
-    resolve_cards_key, resolve_global_shortcut, resolve_quiz_key, CardsKey, QuizKey,
+    resolve_cards_key, resolve_global_shortcut, resolve_map_key, resolve_quiz_key, CardsKey,
+    MapKey, QuizKey,
 };
 use crate::route::{ClassTab, Route};
 use crate::scenes;
@@ -165,6 +167,17 @@ fn handle_key_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                     QuizKey::Enter => state.quiz_enter(),
                     QuizKey::Previous => state.quiz_previous(),
                     QuizKey::Next => state.quiz_next(),
+                };
+            }
+        }
+        Route::Class {
+            tab: ClassTab::Map { .. },
+            ..
+        } => {
+            if let Some(action) = resolve_map_key(ev, ctx) {
+                return match action {
+                    MapKey::Previous => state.map_step_concept(-1),
+                    MapKey::Next => state.map_step_concept(1),
                 };
             }
         }

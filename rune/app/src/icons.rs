@@ -107,11 +107,22 @@ pub static SUN: Icon = Icon {
     body: r#"<circle cx="12" cy="12" r="4" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 };
 
-#[allow(dead_code)]
 pub static PLUS: Icon = Icon {
     name: "arbor-plus",
     view: 24.0,
     body: r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+};
+
+pub static MINUS: Icon = Icon {
+    name: "arbor-minus",
+    view: 24.0,
+    body: r#"<path d="M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+};
+
+pub static IMAGE_PLUS: Icon = Icon {
+    name: "arbor-image-plus",
+    view: 24.0,
+    body: r#"<path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="16" x2="22" y1="5" y2="5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><line x1="19" x2="19" y1="2" y2="8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="9" cy="9" r="2" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 pub static BRIEFCASE: Icon = Icon {

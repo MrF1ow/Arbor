@@ -10,6 +10,7 @@ mod backend;
 mod cache;
 mod cli;
 mod doc;
+mod graph;
 mod icons;
 mod jobs_model;
 mod keychain;
@@ -21,11 +22,13 @@ mod runtime;
 mod scenes;
 mod scenes_ask;
 mod scenes_class_jobs;
+mod scenes_map;
 mod scenes_study;
 mod state;
 mod state_ask;
 mod state_class;
 mod state_jobs;
+mod state_map;
 mod state_read;
 mod state_study;
 mod state_today;
@@ -34,6 +37,10 @@ mod study;
 mod tests_ask;
 #[cfg(test)]
 mod tests_class_jobs;
+#[cfg(test)]
+mod tests_graph;
+#[cfg(test)]
+mod tests_map;
 #[cfg(test)]
 mod tests_study;
 mod theme;

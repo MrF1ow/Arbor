@@ -1,0 +1,11 @@
+{
+  "canvas_width": 490,
+  "nodes": [],
+  "edges": [],
+  "expected": {
+    "width": 48,
+    "height": 48,
+    "positions": {},
+    "routes": []
+  }
+}

@@ -137,6 +137,27 @@ pub fn resolve_cards_key(ev: &KeyEvent, ctx: ShortcutContext, flipped: bool) -> 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapKey {
+    Previous,
+    Next,
+}
+
+/// Resolves keyboard shortcuts on the Knowledge Map screen (U3.4).
+///
+/// Up/Down move between concepts in node order. Suppressed whenever a modal is open, a text input
+/// is focused, or cmd/ctrl/alt is held.
+pub fn resolve_map_key(ev: &KeyEvent, ctx: ShortcutContext) -> Option<MapKey> {
+    if ctx.modal_open || ctx.typing || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return None;
+    }
+    match ev.key {
+        Key::Up => Some(MapKey::Previous),
+        Key::Down => Some(MapKey::Next),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuizKey {
     Select(usize),
     Enter,
