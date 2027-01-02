@@ -1235,6 +1235,18 @@ impl State {
                 // U5.5 / O4: refresh only the library whose job finished, never other libraries.
                 self.invalidate_after_job_finished(&root_str, course.as_deref());
                 self.ensure_today_loaded();
+                if let Route::Class {
+                    root: open_root,
+                    course: open_course,
+                    tab: ClassTab::Read { digest, .. },
+                    ..
+                } = self.route.clone()
+                {
+                    let same_course = course.as_deref().is_none_or(|c| c == open_course);
+                    if open_root == root_str && same_course {
+                        self.ensure_read_data(&open_root, &open_course, digest.as_deref(), None);
+                    }
+                }
             }
             CoreEvent::FilesChanged { root } => {
                 let root_str = root.display().to_string();
