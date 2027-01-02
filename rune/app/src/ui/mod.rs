@@ -46,15 +46,34 @@ pub fn spec_with_init(init: fn() -> State) -> AppSpec<State> {
 }
 
 /// The app for a checked run. A headless run (`--snap`, `--script`, `--tree`) gets `CpuFirst::Off`
-/// so a host with no GPU exits 1 rather than silently falling back to CPU, and uses an offline
-/// placeholder initializer so demo snapshots never start `Core` or touch configured libraries.
+/// so a host with no GPU exits 1 rather than silently falling back to CPU. Runs that select a demo
+/// scene (`--scene`) or list scenes/help use an offline placeholder initializer so demo snapshots
+/// never start `Core` or touch configured libraries; headless live runs (`--script` without
+/// `--scene`) still use `State::new_live` to exercise the configured library.
+#[cfg(test)]
 pub fn app(run: Run) -> App<State> {
+    app_for_args(run, &[])
+}
+
+pub fn app_for_args(run: Run, args: &[String]) -> App<State> {
+    let offline_init = matches!(run, Run::Help)
+        || (matches!(run, Run::Headless)
+            && args.iter().any(|a| {
+                a == "--scene"
+                    || a.starts_with("--scene=")
+                    || a == "--rune-scene"
+                    || a.starts_with("--rune-scene=")
+                    || a == "--list-scenes"
+            }));
+    let spec = if offline_init {
+        spec_with_init(State::new_headless)
+    } else {
+        spec()
+    };
+    let app = app_from_spec(spec);
     match run {
-        Run::Headless => {
-            app_from_spec(spec_with_init(State::new_headless)).cpu_first(CpuFirst::Off)
-        }
-        Run::Help => app_from_spec(spec_with_init(State::new_headless)),
-        Run::Window => app_from_spec(spec()),
+        Run::Headless => app.cpu_first(CpuFirst::Off),
+        Run::Window | Run::Help => app,
     }
 }
 

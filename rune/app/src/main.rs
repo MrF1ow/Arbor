@@ -45,7 +45,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match ui::app(run).args(args).try_run() {
+    match ui::app_for_args(run, &args).args(args).try_run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("arbor-rune: {error}");
