@@ -561,14 +561,19 @@ impl State {
             });
             self.ui_state.mark_dirty(self.clock);
         }
-        let returning_to_today = matches!(route, Route::Today);
+        let was_today = matches!(self.route, Route::Today);
+        let returning_to_today = matches!(route, Route::Today) && !was_today;
         self.route = route;
         self.mobile_sidebar_open = false;
         self.status_menu_open = false;
         if returning_to_today && !self.configured_roots().is_empty() {
             self.cache
                 .invalidate_matching(|key| matches!(key, QueryKey::StudyToday { .. }));
-            self.ensure_today_loaded();
+            if self.core.is_some() {
+                self.ensure_today_loaded_async();
+            } else {
+                self.ensure_today_loaded();
+            }
         }
     }
 
