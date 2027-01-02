@@ -241,6 +241,88 @@ impl State {
         self.sync_courses_by_root_from_cache();
     }
 
+    /// Loads local filesystem metadata synchronously and dispatches `study_today` calls to
+    /// background threads so live window startup never blocks on Python worker setup.
+    pub fn ensure_today_loaded_async(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let roots = self.configured_roots();
+        for entry in &roots {
+            let root = entry.path.clone();
+
+            let courses_key = QueryKey::Courses { root: root.clone() };
+            if let Some(gen) = self.cache.ensure(&courses_key) {
+                let res = backend
+                    .list_courses(ListCoursesArgs { root: root.clone() })
+                    .map(QueryValue::Courses);
+                self.cache.land(&courses_key, gen, res);
+            }
+
+            let today_key = QueryKey::StudyToday { root: root.clone() };
+            if let Some(gen) = self.cache.ensure(&today_key) {
+                let backend_bg = std::sync::Arc::clone(&backend);
+                let pending_bg = std::sync::Arc::clone(&self.pending_today_results);
+                let main_thread_bg = std::sync::Arc::clone(&self.main_thread);
+                let root_bg = root.clone();
+                std::thread::spawn(move || {
+                    let res = backend_bg
+                        .study_today(StudyTodayArgs {
+                            root: root_bg.clone(),
+                            now: None,
+                        })
+                        .map(QueryValue::StudyToday);
+                    if let Ok(mut guard) = pending_bg.lock() {
+                        guard.push((root_bg, gen, res));
+                    }
+                    main_thread_bg.wake();
+                });
+            }
+
+            let meta_key = QueryKey::CourseMeta { root: root.clone() };
+            if let Some(gen) = self.cache.ensure(&meta_key) {
+                let res = backend
+                    .read_course_meta(ReadCourseMetaArgs { root: root.clone() })
+                    .map(QueryValue::CourseMeta);
+                self.cache.land(&meta_key, gen, res);
+            }
+
+            let lib_key = QueryKey::Library { root: root.clone() };
+            if let Some(gen) = self.cache.ensure(&lib_key) {
+                let res = backend
+                    .library_show(LibraryShowArgs { root: root.clone() })
+                    .map(QueryValue::Library);
+                self.cache.land(&lib_key, gen, res);
+            }
+
+            let reading_key = QueryKey::ReadingState { root: root.clone() };
+            if let Some(gen) = self.cache.ensure(&reading_key) {
+                let res = backend
+                    .read_reading_state(ReadReadingStateArgs { root: root.clone() })
+                    .map(QueryValue::ReadingState);
+                self.cache.land(&reading_key, gen, res);
+            }
+
+            let courses = self.cached_courses_for_root(&root);
+            for course in courses {
+                let digests_key = QueryKey::Digests {
+                    root: root.clone(),
+                    course: course.clone(),
+                };
+                if let Some(gen) = self.cache.ensure(&digests_key) {
+                    let res = backend
+                        .list_digests(ListDigestsArgs {
+                            root: root.clone(),
+                            course: course.clone(),
+                        })
+                        .map(QueryValue::Digests);
+                    self.cache.land(&digests_key, gen, res);
+                }
+            }
+        }
+        self.sync_courses_by_root_from_cache();
+    }
+
     /// Rebuilds `self.courses_by_root` from cached `Courses` entries and current settings.
     pub fn sync_courses_by_root_from_cache(&mut self) {
         let roots = self.configured_roots();
@@ -898,7 +980,10 @@ impl State {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let Some(mut settings) = backend.get_settings().ok().or_else(|| self.settings.clone())
+        let Some(mut settings) = backend
+            .get_settings()
+            .ok()
+            .or_else(|| self.settings.clone())
         else {
             return;
         };

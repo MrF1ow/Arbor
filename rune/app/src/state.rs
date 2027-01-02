@@ -2,10 +2,11 @@
 //! event draining, and quit lifecycle (B38, B40, B46, B47, B83, B107, B121, B151, U2.1–U2.6, U2.26).
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arbor_core::api::jobs::{CancelJobArgs, PlanUpdateArgs, StartStudyJobArgs, StartUpdateArgs};
 use arbor_core::api::search::SearchKnowledgeArgs;
+use arbor_core::error::ApiError;
 use arbor_core::events::{CoreEvent, JobStatus, SyncState};
 use arbor_core::job_scheduler::Selection;
 use arbor_core::search::SearchHit;
@@ -14,7 +15,7 @@ use arbor_core::Core;
 use rune::{TextEdit, Tx};
 
 use crate::backend::{Backend, CoreBackend};
-use crate::cache::QueryCache;
+use crate::cache::{QueryCache, QueryKey, QueryValue};
 use crate::keymap::{SearchKey, ShellShortcut, ShortcutContext};
 use crate::route::{search_hit_target, AskParams, ClassTab, Route, SettingsPage};
 use crate::runtime::{start_live_core, AppEventSink, UiMainThread};
@@ -196,6 +197,8 @@ impl SearchState {
     }
 }
 
+pub type PendingTodayQueue = Arc<Mutex<Vec<(String, u64, Result<QueryValue, ApiError>)>>>;
+
 /// Complete application state for the P4 shell (and foundation for P5–P11 screens).
 pub struct State {
     pub backend: Option<Arc<dyn Backend>>,
@@ -219,6 +222,7 @@ pub struct State {
     pub join_dialog: JoinLibraryDialogState,
     pub library_switch: LibrarySwitchCoordinator,
     pub review_starting: bool,
+    pub pending_today_results: PendingTodayQueue,
 
     pub window_size: (f32, f32),
     pub system_dark: bool,
@@ -263,7 +267,7 @@ impl State {
                 let backend: Arc<dyn Backend> = Arc::new(CoreBackend::new(Arc::clone(&core)));
                 let mut state =
                     Self::from_parts(Some(backend), Some(core), sink, main_thread, ui_state, None);
-                state.load_initial_settings();
+                state.load_initial_settings_async();
                 state
             }
             Err(message) => {
@@ -354,6 +358,7 @@ impl State {
             join_dialog: JoinLibraryDialogState::default(),
             library_switch: LibrarySwitchCoordinator::default(),
             review_starting: false,
+            pending_today_results: Arc::new(Mutex::new(Vec::new())),
             window_size: WINDOW_DEFAULT_SIZE,
             system_dark: false,
             clock: 0.0,
@@ -385,6 +390,27 @@ impl State {
                 self.settings_error = None;
                 self.settings = Some(settings);
                 self.ensure_today_loaded();
+            }
+            Err(err) => {
+                self.settings = None;
+                self.settings_error = Some(err.message);
+                self.courses_by_root.clear();
+            }
+        }
+    }
+
+    /// Non-blocking startup load for live windows: reads local settings and filesystem metadata
+    /// synchronously, then spawns `study_today` on background threads so first-run worker setup
+    /// never blocks the initial window frame.
+    pub fn load_initial_settings_async(&mut self) {
+        let Some(backend) = self.backend.as_ref() else {
+            return;
+        };
+        match backend.get_settings() {
+            Ok(settings) => {
+                self.settings_error = None;
+                self.settings = Some(settings);
+                self.ensure_today_loaded_async();
             }
             Err(err) => {
                 self.settings = None;
@@ -1204,6 +1230,18 @@ impl State {
         let mut changed = false;
 
         if self.main_thread.drain() > 0 {
+            changed = true;
+        }
+
+        let landed_today: Vec<_> = self
+            .pending_today_results
+            .lock()
+            .map(|mut guard| guard.drain(..).collect())
+            .unwrap_or_default();
+        if !landed_today.is_empty() {
+            for (root, gen, res) in landed_today {
+                self.cache.land(&QueryKey::StudyToday { root }, gen, res);
+            }
             changed = true;
         }
 

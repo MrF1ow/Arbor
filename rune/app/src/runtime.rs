@@ -79,6 +79,14 @@ impl UiMainThread {
         }
     }
 
+    pub fn wake(&self) {
+        if let Ok(guard) = self.waker.lock() {
+            if let Some(waker) = guard.as_ref() {
+                (waker)();
+            }
+        }
+    }
+
     pub fn as_main_thread(self: &Arc<Self>) -> MainThread {
         let this = Arc::clone(self);
         MainThread::new(move |f| {
