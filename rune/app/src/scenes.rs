@@ -7,16 +7,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arbor_core::api::courses::{CourseMeta, CourseMetas};
-use arbor_core::api::digests::{DigestInfo, ReadingEntry};
+use arbor_core::api::digests::{DigestInfo, ReadingEntry, StudyFile};
 use arbor_core::api::library::LibraryShow;
 use arbor_core::api::study::{
-    Accuracy, NextExam, PlanProgress, QuizAccuracy, StudyToday, TodayCourse, WeakTopic,
+    Accuracy, DigestRow, DigestStats, NextExam, PlanProgress, QuizAccuracy, StudyProgress,
+    StudyToday, TodayCourse, WeakTopic,
 };
 use arbor_core::search::SearchHit;
 use arbor_core::settings::{Appearance, KnowledgeKind, KnowledgeRootEntry, Settings};
 use arbor_core::ApiError;
 
 use crate::backend::FakeBackend;
+use crate::route::{ClassTab, Route};
 use crate::runtime::{AppEventSink, UiMainThread};
 use crate::state::{LiveJob, State, ToastAction, ToastVariant};
 use crate::ui_state::{UiState, UiStateStore};
@@ -40,6 +42,8 @@ pub const SCENES: &[SceneEntry] = &[
     ("first-run", scene_first_run_light),
     ("first-run-dark", scene_first_run_dark),
     ("settings-error", scene_settings_error),
+    ("class-read", scene_class_read_light),
+    ("class-read-dark", scene_class_read_dark),
 ];
 
 fn demo_study_today() -> StudyToday {
@@ -455,13 +459,146 @@ fn scene_settings_error(state: &mut State) {
     );
 }
 
+fn seeded_class_read(appearance: Appearance) -> State {
+    let fake = Arc::new(FakeBackend::new());
+    let root = "/demo/fall-2026".to_string();
+    let course = "Biology 101".to_string();
+    let digest_path = "Biology 101/digests/cell-respiration.md".to_string();
+
+    let markdown = "\
+# Cellular Respiration
+
+<!-- arbor-pages:1-3 -->
+## Glycolysis
+
+Glycolysis breaks **glucose** into two molecules of pyruvate in the cytosol, yielding a net gain of 2 ATP and 2 NADH. See also [Metabolism Overview](digests/metabolism.md) or jump to [Electron Transport](#electron-transport-chain).
+<!-- /arbor-pages:1-3 -->
+
+<!-- arbor-pages:4-6 -->
+## Electron Transport Chain
+
+Electrons from NADH and FADH2 pass through complexes I–IV in the inner mitochondrial membrane, driving proton pumping and ATP synthase.
+<!-- /arbor-pages:4-6 -->
+";
+
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "nodes".into(),
+        serde_json::json!([
+            {
+                "id": "glycolysis",
+                "label": "Glycolysis",
+                "kind": "concept",
+                "sources": ["digests/cell-respiration.md"]
+            },
+            {
+                "id": "atp-synthase",
+                "label": "ATP Synthase",
+                "kind": "figure",
+                "sources": ["Biology 101/digests/cell-respiration.md"]
+            }
+        ]),
+    );
+    let concepts_file = StudyFile {
+        schema_version: Some(1),
+        course: Some(course.clone()),
+        cards: None,
+        questions: None,
+        concepts: None,
+        extra,
+    };
+
+    let mut digest_rows = BTreeMap::new();
+    digest_rows.insert(
+        "digests/cell-respiration.md".to_string(),
+        DigestRow {
+            cards: 12,
+            due: 3,
+            mastered: 8,
+            mastery: Some(0.67),
+            quiz_correct: 4,
+            quiz_wrong: 1,
+            card_correct: 10,
+            card_wrong: 2,
+        },
+    );
+    let stats = DigestStats {
+        digests: digest_rows,
+    };
+
+    let settings = Settings {
+        appearance,
+        knowledge_roots: vec![KnowledgeRootEntry {
+            path: root.clone(),
+            name: "Fall 2026".into(),
+            kind: KnowledgeKind::Personal,
+            worker_id: None,
+            extra: Default::default(),
+        }],
+        knowledge_root: Some(root.clone()),
+        ..Default::default()
+    };
+
+    let digest_info = DigestInfo {
+        title: "Cellular Respiration".into(),
+        date: "2026-10-18".into(),
+        path: digest_path.clone(),
+        unit: Some("Unit 2".into()),
+        source_path: Some("lectures/lecture-07.pdf".into()),
+    };
+
+    let md_owned = markdown.to_string();
+    fake.given(move |a| {
+        a.get_settings.returns(Ok(settings.clone()));
+        a.list_courses
+            .returns(Ok(vec!["Biology 101".into(), "Linear Algebra".into()]));
+        a.list_digests.returns(Ok(vec![digest_info.clone()]));
+        a.read_markdown.returns(Ok(md_owned.clone()));
+        a.read_study_json.returns(Ok(concepts_file.clone()));
+        a.study_progress
+            .returns(Ok(StudyProgress::DigestStats(stats.clone())));
+        a.read_reading_state.returns(Ok(BTreeMap::new()));
+        a.library_show.returns(Ok(LibraryShow::Absent));
+        a.read_course_meta.returns(Ok(CourseMetas::default()));
+        a.study_today.returns(Ok(demo_study_today()));
+    });
+
+    let mut state = State::with_backend(
+        fake,
+        None,
+        AppEventSink::new(),
+        UiMainThread::new(),
+        UiStateStore::memory(UiState::default()),
+    );
+    state.navigate(Route::Class {
+        root,
+        course,
+        tab: ClassTab::Read {
+            digest: Some(digest_path),
+            heading: None,
+            search: None,
+        },
+        tick: Vec::new(),
+    });
+    state
+}
+
+fn scene_class_read_light(state: &mut State) {
+    *state = seeded_class_read(Appearance::Light);
+}
+
+fn scene_class_read_dark(state: &mut State) {
+    *state = seeded_class_read(Appearance::Dark);
+    state.system_dark = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn all_registered_scenes_initialize_cleanly_without_touching_real_libraries() {
-        assert_eq!(SCENES.len(), 16);
+        assert_eq!(SCENES.len(), 18);
         for (name, init) in SCENES {
             let mut state = State::with_start_error("uninitialized");
             init(&mut state);

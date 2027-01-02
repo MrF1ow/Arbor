@@ -29,6 +29,8 @@ const SCENES: &[&str] = &[
     "first-run",
     "first-run-dark",
     "settings-error",
+    "class-read",
+    "class-read-dark",
 ];
 
 const INVENTORY: &str = "# Inventory\nProse with a number, 3. not an item.\n\n\

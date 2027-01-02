@@ -48,8 +48,8 @@ proof name must match a `fn` under `rune/` or a scene.
 | U2.13 | Voice prompt button | P6 | pending |
 | U2.14 | Narrow class workspace | P6 | pending |
 | U2.15 | Add files | P7 | pending |
-| U2.16 | No digests yet | P6 | pending |
-| U2.17 | Read | P6 | pending |
+| U2.16 | No digests yet | P6 | u2_16_read_empty_digests_state |
+| U2.17 | Read | P6 | class-read, class-read-dark, u2_17_read_loads_digest_chips_concepts_stats_and_links, u2_17_read_progress_restores_and_writes_forward_only_throttled, u2_17_read_selection_toolbar_make_card_and_ask_about_this, u2_17_read_long_250_block_document_selection_and_block_keys, core_backend_read_markdown_and_reading_state_on_scratch_library |
 | U2.18 | Overview | P6 | pending |
 | U2.19 | Cards | P8 | pending |
 | U2.20 | Quiz | P8 | pending |
