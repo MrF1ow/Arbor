@@ -22,6 +22,13 @@ const SCENES: &[&str] = &[
     "search-open",
     "search-open-dark",
     "start-error",
+    "today",
+    "today-dark",
+    "today-library-menu",
+    "today-library-menu-dark",
+    "first-run",
+    "first-run-dark",
+    "settings-error",
 ];
 
 const INVENTORY: &str = "# Inventory\nProse with a number, 3. not an item.\n\n\

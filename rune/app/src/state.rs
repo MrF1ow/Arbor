@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arbor_core::api::jobs::{CancelJobArgs, PlanUpdateArgs, StartStudyJobArgs, StartUpdateArgs};
-use arbor_core::api::library::ListCoursesArgs;
 use arbor_core::api::search::SearchKnowledgeArgs;
 use arbor_core::events::{CoreEvent, JobStatus, SyncState};
 use arbor_core::job_scheduler::Selection;
@@ -19,6 +18,7 @@ use crate::cache::QueryCache;
 use crate::keymap::{SearchKey, ShellShortcut, ShortcutContext};
 use crate::route::{search_hit_target, AskParams, ClassTab, Route, SettingsPage};
 use crate::runtime::{start_live_core, AppEventSink, UiMainThread};
+use crate::state_today::{AddClassState, JoinLibraryDialogState, LibrarySwitchCoordinator};
 use crate::theme::{Theme, MOBILE_BREAKPOINT, WINDOW_DEFAULT_SIZE};
 use crate::ui_state::{LastClass, UiState, UiStateStore};
 
@@ -205,11 +205,20 @@ pub struct State {
     pub start_error: Option<String>,
 
     pub route: Route,
-    #[allow(dead_code)]
     pub cache: QueryCache,
     pub settings: Option<Settings>,
+    pub settings_error: Option<String>,
     pub ui_state: UiStateStore,
     pub mobile_sidebar_open: bool,
+
+    pub today_date_override: Option<String>,
+    pub sidebar_add_class: AddClassState,
+    pub welcome_add_class: AddClassState,
+    pub remove_library_target: Option<KnowledgeRootEntry>,
+    pub icon_picker_target: Option<(String, String)>,
+    pub join_dialog: JoinLibraryDialogState,
+    pub library_switch: LibrarySwitchCoordinator,
+    pub review_starting: bool,
 
     pub window_size: (f32, f32),
     pub system_dark: bool,
@@ -334,8 +343,17 @@ impl State {
             route: Route::Today,
             cache: QueryCache::default(),
             settings: None,
+            settings_error: None,
             ui_state,
             mobile_sidebar_open: false,
+            today_date_override: None,
+            sidebar_add_class: AddClassState::default(),
+            welcome_add_class: AddClassState::default(),
+            remove_library_target: None,
+            icon_picker_target: None,
+            join_dialog: JoinLibraryDialogState::default(),
+            library_switch: LibrarySwitchCoordinator::default(),
+            review_starting: false,
             window_size: WINDOW_DEFAULT_SIZE,
             system_dark: false,
             clock: 0.0,
@@ -362,19 +380,17 @@ impl State {
         let Some(backend) = self.backend.as_ref() else {
             return;
         };
-        if let Ok(settings) = backend.get_settings() {
-            let roots = configured_roots(&settings);
-            let mut courses_by_root = Vec::with_capacity(roots.len());
-            for entry in &roots {
-                let courses = backend
-                    .list_courses(ListCoursesArgs {
-                        root: entry.path.clone(),
-                    })
-                    .unwrap_or_default();
-                courses_by_root.push((entry.path.clone(), entry.name.clone(), courses));
+        match backend.get_settings() {
+            Ok(settings) => {
+                self.settings_error = None;
+                self.settings = Some(settings);
+                self.ensure_today_loaded();
             }
-            self.courses_by_root = courses_by_root;
-            self.settings = Some(settings);
+            Err(err) => {
+                self.settings = None;
+                self.settings_error = Some(err.message);
+                self.courses_by_root.clear();
+            }
         }
     }
 
@@ -660,7 +676,11 @@ impl State {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.search.open || (self.mobile_sidebar_open && self.is_mobile())
+        self.search.open
+            || self.join_dialog.open
+            || self.remove_library_target.is_some()
+            || self.icon_picker_target.is_some()
+            || (self.mobile_sidebar_open && self.is_mobile())
     }
 
     pub fn shortcut_context(&self, typing: bool) -> ShortcutContext {
@@ -713,8 +733,24 @@ impl State {
                 true
             }
             ShellShortcut::Escape => {
+                if self.join_dialog.open {
+                    self.join_dialog.close();
+                    return true;
+                }
+                if self.remove_library_target.is_some() {
+                    self.remove_library_target = None;
+                    return true;
+                }
+                if self.icon_picker_target.is_some() {
+                    self.icon_picker_target = None;
+                    return true;
+                }
                 if self.search.open {
                     self.close_search();
+                    return true;
+                }
+                if self.sidebar_add_class.open {
+                    self.sidebar_add_class.close();
                     return true;
                 }
                 if self.status_menu_open {
@@ -1085,9 +1121,11 @@ impl State {
                 status,
                 summary,
                 operation,
-                ..
+                root,
+                course,
             } => {
                 let id = job.as_str().to_string();
+                let root_str = root.display().to_string();
                 self.live_jobs.retain(|j| j.id != id);
                 self.last_finished_at = Some(self.clock);
                 match status {
@@ -1111,6 +1149,13 @@ impl State {
                     }
                     JobStatus::Cancelled => {}
                 }
+                // U5.5 / O4: refresh only the library whose job finished, never other libraries.
+                self.invalidate_after_job_finished(&root_str, course.as_deref());
+                self.ensure_today_loaded();
+            }
+            CoreEvent::FilesChanged { root } => {
+                let root_str = root.display().to_string();
+                self.handle_files_changed(&root_str);
             }
             CoreEvent::SyncState(row) => {
                 let root = row.root.display().to_string();
@@ -1167,6 +1212,18 @@ impl State {
         if self.search.open && self.search.needs_focus {
             self.search.needs_focus = false;
             tx.focus_when_shown("search-palette-input", false);
+        }
+        if self.sidebar_add_class.open && self.sidebar_add_class.needs_focus {
+            self.sidebar_add_class.needs_focus = false;
+            tx.focus_when_shown("sidebar-add-class-input", false);
+        }
+        if self.welcome_add_class.open && self.welcome_add_class.needs_focus {
+            self.welcome_add_class.needs_focus = false;
+            tx.focus_when_shown("welcome-add-class-input", false);
+        }
+        if self.join_dialog.open && self.join_dialog.needs_focus {
+            self.join_dialog.needs_focus = false;
+            tx.focus_when_shown("join-library-url-input", false);
         }
 
         if self.search.open && self.search.input.text != self.search.last_seen_text {

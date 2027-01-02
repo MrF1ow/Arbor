@@ -21,6 +21,13 @@ SCENES=(
   "search-open:1100x760:light"
   "search-open-dark:1100x760:dark"
   "start-error:1100x760:light"
+  "today:1100x760:light"
+  "today-dark:1100x760:dark"
+  "today-library-menu:1100x760:light"
+  "today-library-menu-dark:1100x760:dark"
+  "first-run:1100x760:light"
+  "first-run-dark:1100x760:dark"
+  "settings-error:1100x760:light"
 )
 
 for entry in "${SCENES[@]}"; do

@@ -1,11 +1,13 @@
 //! Root shell composition, `AppSpec`, global keymap capture, B121 start-error view, and D35/B151
 //! quit lifecycle.
 
+pub mod first_run;
 pub mod log_drawer;
 pub mod search_palette;
 pub mod sidebar;
 pub mod status_pill;
 pub mod toasts;
+pub mod today;
 pub mod top_bar;
 
 use std::time::Duration;
@@ -142,7 +144,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .h_full()
         .fill(theme.background)
-        .child(route_placeholder(state, &theme));
+        .child(route_view(state, cx, &theme));
 
     if state.ui_state.state.log_open {
         content_col = content_col.child(log_drawer::view(state, &theme));
@@ -174,6 +176,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     if state.status_menu_open {
         layers = layers.child(status_pill::menu_overlay(state, &theme));
+    }
+
+    if state.icon_picker_target.is_some() {
+        layers = layers.child(sidebar::icon_picker_overlay(state, &theme));
+    }
+
+    if state.remove_library_target.is_some() {
+        layers = layers.child(sidebar::remove_library_overlay(state, &theme));
+    }
+
+    if state.join_dialog.open {
+        layers = layers.child(first_run::join_library_overlay(state, &theme));
     }
 
     if state.search.open {
@@ -240,6 +254,25 @@ fn start_error_view(message: &str, theme: &Theme) -> El {
                     ),
                 ),
         )
+}
+
+fn route_view(state: &State, cx: &mut Cx<State>, theme: &Theme) -> El {
+    if state.settings_error.is_some() {
+        return today::settings_error_view(state, theme);
+    }
+    match &state.route {
+        Route::Today => {
+            if state.configured_roots().is_empty() {
+                first_run::view(state, cx, theme, false, None)
+            } else {
+                today::view(state, cx, theme)
+            }
+        }
+        Route::Welcome { add_class, root } => {
+            first_run::view(state, cx, theme, *add_class, root.as_deref())
+        }
+        _ => route_placeholder(state, theme),
+    }
 }
 
 fn route_placeholder(state: &State, theme: &Theme) -> El {
