@@ -660,7 +660,7 @@ impl State {
     }
 
     pub fn modal_open(&self) -> bool {
-        self.search.open || self.mobile_sidebar_open
+        self.search.open || (self.mobile_sidebar_open && self.is_mobile())
     }
 
     pub fn shortcut_context(&self, typing: bool) -> ShortcutContext {
@@ -721,7 +721,7 @@ impl State {
                     self.status_menu_open = false;
                     return true;
                 }
-                if self.mobile_sidebar_open {
+                if self.mobile_sidebar_open && self.is_mobile() {
                     self.mobile_sidebar_open = false;
                     return true;
                 }
@@ -984,11 +984,7 @@ impl State {
             }
         };
         if course.is_empty() {
-            self.push_toast(
-                ToastVariant::Info,
-                "Open a class to check citations",
-                None,
-            );
+            self.push_toast(ToastVariant::Info, "Open a class to check citations", None);
             return;
         }
         let args = StartStudyJobArgs {

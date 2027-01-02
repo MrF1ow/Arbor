@@ -139,6 +139,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .on_layout(|s: &mut State, rect: [f32; 4]| {
             if (s.window_size.0 - rect[2]).abs() > 0.5 || (s.window_size.1 - rect[3]).abs() > 0.5 {
                 s.window_size = (rect[2], rect[3]);
+                if !s.is_mobile() {
+                    s.mobile_sidebar_open = false;
+                }
             }
         })
         .child(top_bar::view(state, cx, &theme))
