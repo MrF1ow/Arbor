@@ -48,10 +48,14 @@ fn map_state_with_fake() -> (State, Arc<FakeBackend>) {
             source_path: None,
         },
     ];
+    let next_job = std::sync::atomic::AtomicUsize::new(1);
     crate::scenes::seeded_parts(Appearance::Light, move |a| {
         a.list_digests.returns(Ok(digests.clone()));
         a.study_artifact_stale.returns(Ok(false));
-        a.start_study_job.returns(Ok("job-map-1".into()));
+        a.start_study_job.answers(move |_| {
+            let n = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(format!("job-map-{n}"))
+        });
         a.read_study_json.answers(move |args| {
             if args.file == "concepts.json" {
                 Ok(concepts.clone())
@@ -112,10 +116,16 @@ fn u2_21_map_loads_selects_highlights_opens_sources_and_starts_jobs() {
         "2 of 5 concepts in the selected lecture"
     );
 
-    // Launching concepts & diagrams jobs calls start_study_job with right skill and force.
+    // Launching concepts & diagrams jobs calls start_study_job with right skill and force,
+    // and blocks duplicate refresh while the job is already queued/running.
+    state.start_map_job(ROOT, COURSE, "concepts", true);
+    settle(&mut state);
+    // Second forced concepts refresh while first is still live must be ignored.
     state.start_map_job(ROOT, COURSE, "concepts", true);
     settle(&mut state);
     state.start_map_job(ROOT, COURSE, "diagrams", false);
+    settle(&mut state);
+    state.start_map_job(ROOT, COURSE, "diagrams", true);
     settle(&mut state);
 
     let job_calls = fake.calls_to("start_study_job");

@@ -234,9 +234,22 @@ impl State {
         );
     }
 
+    /// True while a Map study job (`concepts` or `diagrams`, or any study job for this class)
+    /// is already being started, queued, or running.
+    pub fn map_job_busy(&self, root: &str, course: &str, skill: &str) -> bool {
+        if self.map.generating {
+            return true;
+        }
+        self.live_jobs.iter().any(|j| {
+            j.root == root
+                && j.course.as_deref() == Some(course)
+                && (j.kind == "study" || j.kind == skill)
+        })
+    }
+
     /// Launches a `concepts` or `diagrams` study job for `(root, course)`.
     pub fn start_map_job(&mut self, root: &str, course: &str, skill: &'static str, force: bool) {
-        if self.map.generating || self.read_is_viewer(root) {
+        if self.map_job_busy(root, course, skill) || self.read_is_viewer(root) {
             return;
         }
         let settings = self.settings.clone().unwrap_or_default();
@@ -251,6 +264,9 @@ impl State {
         let root_s = root.to_string();
         let course_s = course.to_string();
         let skill_s = skill.to_string();
+        let root_land = root_s.clone();
+        let course_land = course_s.clone();
+        let skill_land = skill_s.clone();
         let label = if skill == "diagrams" {
             "Diagram"
         } else {
@@ -276,6 +292,18 @@ impl State {
                 s.map.generating = false;
                 match res {
                     Ok(job_id) => {
+                        if !s.live_jobs.iter().any(|j| j.id == job_id) {
+                            s.live_jobs.push(crate::state::LiveJob {
+                                id: job_id.clone(),
+                                root: root_land,
+                                course: Some(course_land),
+                                kind: skill_land,
+                                queued: true,
+                                step: None,
+                                completed: None,
+                                total: None,
+                            });
+                        }
                         s.push_toast(
                             ToastVariant::Info,
                             format!("{label} job {job_id} started."),
