@@ -1,8 +1,12 @@
 //! Root shell composition, `AppSpec`, global keymap capture, B121 start-error view, and D35/B151
 //! quit lifecycle.
 
+pub mod class;
+pub mod dialogs;
 pub mod first_run;
+pub mod jobs;
 pub mod log_drawer;
+pub mod overview;
 pub mod read;
 pub mod search_palette;
 pub mod sidebar;
@@ -10,6 +14,7 @@ pub mod status_pill;
 pub mod toasts;
 pub mod today;
 pub mod top_bar;
+pub mod widgets;
 
 use std::time::Duration;
 
@@ -21,7 +26,7 @@ use rune::{
 use crate::cli::Run;
 use crate::icons;
 use crate::keymap::resolve_global_shortcut;
-use crate::route::{ClassTab, Route};
+use crate::route::Route;
 use crate::scenes;
 use crate::state::State;
 use crate::theme::{
@@ -167,6 +172,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             }
         })
         .child(top_bar::view(state, cx, &theme))
+        .child(dialogs::banners(state, &theme))
         .child(main_row);
 
     let mut layers = el().w_full().h_full().child(shell);
@@ -193,6 +199,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     if state.read.make_card.open {
         layers = layers.child(read::make_card_overlay(state, &theme));
+    }
+
+    if let Some(dialog) = dialogs::overlay(state, &theme) {
+        layers = layers.child(dialog);
     }
 
     if state.search.open {
@@ -277,16 +287,14 @@ fn route_view(state: &State, cx: &mut Cx<State>, theme: &Theme) -> El {
             first_run::view(state, cx, theme, *add_class, root.as_deref())
         }
         Route::Class {
-            root,
-            course,
-            tab: ClassTab::Read { digest, .. },
-            ..
-        } => read::view(state, cx, theme, root, course, digest.as_deref()),
+            root, course, tab, ..
+        } => class::view(state, cx, theme, root, course, tab),
+        Route::Jobs { .. } => jobs::view(state, theme),
         _ => route_placeholder(state, theme),
     }
 }
 
-fn route_placeholder(state: &State, theme: &Theme) -> El {
+pub(super) fn route_placeholder(state: &State, theme: &Theme) -> El {
     let (heading, subtitle) = match &state.route {
         Route::Today => (
             "Today".to_string(),

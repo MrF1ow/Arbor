@@ -4,14 +4,14 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use arbor_core::api::jobs::{CancelJobArgs, PlanUpdateArgs, StartStudyJobArgs, StartUpdateArgs};
+use arbor_core::api::jobs::{CancelJobArgs, StartStudyJobArgs};
 use arbor_core::api::search::SearchKnowledgeArgs;
 use arbor_core::error::ApiError;
-use arbor_core::events::{CoreEvent, JobStatus, SyncState};
-use arbor_core::job_scheduler::Selection;
+use arbor_core::events::{CoreEvent, JobStatus, SyncState, WorkerEvent};
 use arbor_core::search::SearchHit;
 use arbor_core::settings::{Appearance, KnowledgeRootEntry, Settings};
 use arbor_core::Core;
+use chrono::NaiveDate;
 use rune::{TextEdit, Tx};
 
 use crate::backend::{Backend, CoreBackend};
@@ -19,10 +19,13 @@ use crate::cache::{QueryCache, QueryKey, QueryValue};
 use crate::keymap::{SearchKey, ShellShortcut, ShortcutContext};
 use crate::route::{search_hit_target, AskParams, ClassTab, Route, SettingsPage};
 use crate::runtime::{start_live_core, AppEventSink, UiMainThread};
+use crate::state_class::{Landings, WorkspaceState};
+use crate::state_jobs::{BuildFullDialog, ClashDialog, ConflictDialog, JobsState, ReviewDialog};
 use crate::state_read::ReadState;
 use crate::state_today::{AddClassState, JoinLibraryDialogState, LibrarySwitchCoordinator};
 use crate::theme::{Theme, MOBILE_BREAKPOINT, WINDOW_DEFAULT_SIZE};
 use crate::ui_state::{LastClass, UiState, UiStateStore};
+use crate::worker_lines::format_worker_event;
 
 pub const MAX_LOG_LINES: usize = 5_000;
 pub const SEARCH_DEBOUNCE_SECS: f64 = 0.25;
@@ -42,6 +45,7 @@ pub enum ToastVariant {
 pub enum ToastAction {
     ViewLog,
     OpenSync,
+    ResolveConflict(String),
     OpenJobs,
 }
 
@@ -49,7 +53,8 @@ impl ToastAction {
     pub const fn label(&self) -> &'static str {
         match self {
             Self::ViewLog => "View log",
-            Self::OpenSync => "Resolve conflicts",
+            Self::OpenSync => "Open Sync settings",
+            Self::ResolveConflict(_) => "Resolve conflicts",
             Self::OpenJobs => "View jobs",
         }
     }
@@ -249,6 +254,19 @@ pub struct State {
     pub search: SearchState,
     pub courses_by_root: Vec<(String, String, Vec<String>)>,
     pub read: ReadState,
+
+    /// Answers of background calls, applied on the next frame.
+    pub landings: Landings,
+    pub workspace: WorkspaceState,
+    pub today_override: Option<NaiveDate>,
+    pub adding_files: bool,
+    pub clash: Option<ClashDialog>,
+    pub review: Option<ReviewDialog>,
+    pub jobs: JobsState,
+    pub build_full: Option<BuildFullDialog>,
+    pub conflict: Option<ConflictDialog>,
+    /// What a text box edits in the frame after its dialog closed.
+    pub scratch_edit: TextEdit,
 }
 
 impl Default for State {
@@ -381,6 +399,16 @@ impl State {
             search: SearchState::default(),
             courses_by_root: Vec::new(),
             read: ReadState::default(),
+            landings: Landings::default(),
+            workspace: WorkspaceState::default(),
+            today_override: None,
+            adding_files: false,
+            clash: None,
+            review: None,
+            jobs: JobsState::default(),
+            build_full: None,
+            conflict: None,
+            scratch_edit: TextEdit::new(""),
         }
     }
 
@@ -414,6 +442,7 @@ impl State {
                 self.settings_error = None;
                 self.settings = Some(settings);
                 self.ensure_today_loaded_async();
+                self.load_conflicted_roots();
             }
             Err(err) => {
                 self.settings = None;
@@ -421,6 +450,21 @@ impl State {
                 self.courses_by_root.clear();
             }
         }
+    }
+
+    /// A conflict that was there before the app started sends no event.
+    fn load_conflicted_roots(&mut self) {
+        self.background(
+            |backend| backend.sync_states(),
+            |s, states| {
+                for row in states.unwrap_or_default() {
+                    let root = row.root.display().to_string();
+                    if row.state == SyncState::Conflict && !s.conflicted_roots.contains(&root) {
+                        s.conflicted_roots.push(root);
+                    }
+                }
+            },
+        );
     }
 
     pub fn appearance(&self) -> Appearance {
@@ -551,6 +595,7 @@ impl State {
         match action {
             Some(ToastAction::ViewLog) => self.open_log(),
             Some(ToastAction::OpenSync) => self.navigate(Route::Settings(SettingsPage::Sync)),
+            Some(ToastAction::ResolveConflict(root)) => self.open_conflict(&root),
             Some(ToastAction::OpenJobs) => self.navigate(Route::Jobs { job: None }),
             None => {}
         }
@@ -589,9 +634,21 @@ impl State {
             self.read.restored_position_for = None;
             self.read.pending_restore_fraction = None;
         }
+        if let Route::Class {
+            root, course, tick, ..
+        } = &route
+        {
+            if !tick.is_empty() {
+                self.set_ticked(root, course, tick.clone());
+            }
+        }
         self.route = route;
         self.mobile_sidebar_open = false;
         self.status_menu_open = false;
+        self.workspace.sheet_open = false;
+        self.workspace.row_menu = None;
+        self.workspace.exam_calendar = None;
+        self.workspace.exam_error = false;
         if let Route::Class {
             root,
             course,
@@ -603,6 +660,7 @@ impl State {
         {
             self.ensure_read_data(&root, &course, digest.as_deref(), heading.as_deref());
         }
+        self.ensure_route_data();
         if returning_to_today && !self.configured_roots().is_empty() {
             self.cache
                 .invalidate_matching(|key| matches!(key, QueryKey::StudyToday { .. }));
@@ -737,7 +795,12 @@ impl State {
             return;
         };
         let target = search_hit_target(&item.root, &item.hit, &self.search.debounced_query);
+        let root = item.root.clone();
         self.close_search();
+        if let Err(msg) = self.switch_active_root(&root) {
+            self.push_toast(ToastVariant::Error, msg, None);
+            return;
+        }
         self.navigate(target.route);
         if let Some(msg) = target.fallback_toast {
             self.push_toast(ToastVariant::Info, msg, None);
@@ -753,6 +816,12 @@ impl State {
         self.search.open
             || self.join_dialog.open
             || self.read.make_card.open
+            || self.clash.is_some()
+            || self.review.is_some()
+            || self.conflict.is_some()
+            || self.build_full.is_some()
+            || self.workspace.rename.is_some()
+            || self.workspace.sheet_open
             || self.remove_library_target.is_some()
             || self.icon_picker_target.is_some()
             || (self.mobile_sidebar_open && self.is_mobile())
@@ -808,6 +877,9 @@ impl State {
                 true
             }
             ShellShortcut::Escape => {
+                if self.escape_class_layers() {
+                    return true;
+                }
                 if self.read.make_card.open {
                     self.read_close_make_card();
                     return true;
@@ -849,21 +921,45 @@ impl State {
         }
     }
 
-    fn switch_class_tab(&mut self, tab: ClassTab) -> bool {
-        if let Route::Class {
-            root, course, tick, ..
-        } = &self.route
-        {
-            self.route = Route::Class {
-                root: root.clone(),
-                course: course.clone(),
-                tab,
-                tick: tick.clone(),
-            };
-            true
-        } else {
-            false
+    /// Closes the top dialog or menu of the class workspace, the import flow or Jobs.
+    fn escape_class_layers(&mut self) -> bool {
+        if self.search.open {
+            return false;
         }
+        if self.conflict.take().is_some() || self.build_full.take().is_some() {
+            return true;
+        }
+        if let Some(dialog) = self.clash.as_mut() {
+            if dialog.confirming {
+                dialog.confirming = false;
+            } else {
+                self.cancel_clash();
+            }
+            return true;
+        }
+        if let Some(dialog) = self.review.as_mut() {
+            if dialog.replace.is_some() {
+                if dialog.acting.is_none() {
+                    dialog.replace = None;
+                }
+            } else {
+                self.close_review();
+            }
+            return true;
+        }
+        let workspace = &mut self.workspace;
+        workspace.rename.take().is_some()
+            || workspace.row_menu.take().is_some()
+            || workspace.exam_calendar.take().is_some()
+            || std::mem::take(&mut workspace.sheet_open)
+    }
+
+    fn switch_class_tab(&mut self, tab: ClassTab) -> bool {
+        let Route::Class { root, course, .. } = self.route.clone() else {
+            return false;
+        };
+        self.open_class_tab(&root, &course, tab);
+        true
     }
 
     /// Computes the status pill state (U2.4, ported from `library-status.ts`).
@@ -1015,73 +1111,6 @@ impl State {
         }
     }
 
-    pub fn trigger_update_library(&mut self) {
-        self.status_menu_open = false;
-        let Some(backend) = self.backend.as_ref() else {
-            return;
-        };
-        let Some(root) = self.active_root_path() else {
-            return;
-        };
-        let plan = match backend.plan_update(PlanUpdateArgs { root: root.clone() }) {
-            Ok(plan) => plan,
-            Err(err) => {
-                self.push_toast(ToastVariant::Error, err.message, Some(ToastAction::ViewLog));
-                return;
-            }
-        };
-        let selections: Vec<Selection> = plan
-            .pending
-            .iter()
-            .filter(|row| {
-                row.replace_pending != Some(true)
-                    && !(row.content_status.as_deref() == Some("different")
-                        && row.rebuild != Some(true))
-            })
-            .map(|row| Selection {
-                path: row.path.clone(),
-                ranges: (!row.suggested_ranges.is_empty()).then(|| {
-                    row.suggested_ranges
-                        .iter()
-                        .map(|(start, end)| {
-                            [
-                                u32::try_from(*start).unwrap_or(u32::MAX),
-                                u32::try_from(*end).unwrap_or(u32::MAX),
-                            ]
-                        })
-                        .collect()
-                }),
-            })
-            .collect();
-        if selections.is_empty() && plan.synthesis_pending.is_empty() {
-            let msg = if plan.pending.is_empty() {
-                "Library is already up to date"
-            } else {
-                "Changed files need review before updating"
-            };
-            self.push_toast(ToastVariant::Info, msg, None);
-            return;
-        }
-        let chosen = self
-            .settings
-            .as_ref()
-            .map(|s| crate::backend::provider_and_model(s, &root));
-        let (provider, model) = match chosen {
-            Some(c) => (c.provider, c.model),
-            None => (String::new(), None),
-        };
-        let args = StartUpdateArgs {
-            root,
-            model: model.unwrap_or_default(),
-            selections,
-            trigger: None,
-            provider: (!provider.is_empty()).then_some(provider),
-        };
-        if let Err(err) = backend.start_update(args) {
-            self.push_toast(ToastVariant::Error, err.message, Some(ToastAction::ViewLog));
-        }
-    }
-
     pub fn trigger_check_citations(&mut self) {
         self.status_menu_open = false;
         let Some(backend) = self.backend.as_ref() else {
@@ -1156,14 +1185,30 @@ impl State {
     pub fn apply_event(&mut self, ev: CoreEvent) {
         match ev {
             CoreEvent::Progress { job, line, .. } => {
-                let text = format!("{line:?}");
-                self.push_log(text);
+                let text = format_worker_event(&line);
                 if let Some(job_id) = job {
+                    self.add_live_line(job_id.as_str(), &text);
                     if let Some(live) = self.live_jobs.iter_mut().find(|j| j.id == job_id.as_str())
                     {
                         live.queued = false;
+                        match &line {
+                            WorkerEvent::Planned { total, .. } => {
+                                live.completed = Some(0);
+                                live.total = total.and_then(|n| u32::try_from(n).ok());
+                            }
+                            WorkerEvent::SourceStarted {
+                                index: Some(index),
+                                total: Some(total),
+                                ..
+                            } => {
+                                live.completed = u32::try_from(*index).ok();
+                                live.total = u32::try_from(*total).ok();
+                            }
+                            _ => {}
+                        }
                     }
                 }
+                self.push_log(text);
             }
             CoreEvent::JobQueued(start) => {
                 self.standing_failure = None;
@@ -1180,9 +1225,11 @@ impl State {
                         total: None,
                     });
                 }
+                self.jobs_changed(&start.root.display().to_string());
             }
             CoreEvent::JobStarted(start) => {
                 self.standing_failure = None;
+                let root = start.root.display().to_string();
                 let id = start.job.as_str().to_string();
                 if let Some(existing) = self.live_jobs.iter_mut().find(|j| j.id == id) {
                     existing.queued = false;
@@ -1198,6 +1245,7 @@ impl State {
                         total: None,
                     });
                 }
+                self.jobs_changed(&root);
             }
             CoreEvent::JobFinished {
                 job,
@@ -1235,34 +1283,34 @@ impl State {
                 // U5.5 / O4: refresh only the library whose job finished, never other libraries.
                 self.invalidate_after_job_finished(&root_str, course.as_deref());
                 self.ensure_today_loaded();
-                if let Route::Class {
-                    root: open_root,
-                    course: open_course,
-                    tab: ClassTab::Read { digest, .. },
-                    ..
-                } = self.route.clone()
+                self.reload_open_screen();
+                // an open log keeps its lines until the stored ones land
+                if self
+                    .selected_job()
+                    .is_none_or(|open| open.id != job.as_str())
                 {
-                    let same_course = course.as_deref().is_none_or(|c| c == open_course);
-                    if open_root == root_str && same_course {
-                        self.ensure_read_data(&open_root, &open_course, digest.as_deref(), None);
-                    }
+                    self.jobs.live_lines.remove(job.as_str());
                 }
             }
             CoreEvent::FilesChanged { root } => {
                 let root_str = root.display().to_string();
                 self.handle_files_changed(&root_str);
+                self.ensure_route_data();
             }
             CoreEvent::SyncState(row) => {
                 let root = row.root.display().to_string();
                 let was_conflicted = self.conflicted_roots.contains(&root);
                 if row.state == SyncState::Conflict {
                     if !was_conflicted {
-                        self.conflicted_roots.push(root);
+                        self.conflicted_roots.push(root.clone());
                         self.push_toast(
                             ToastVariant::Warning,
                             "Sync conflict needs resolution",
-                            Some(ToastAction::OpenSync),
+                            Some(ToastAction::ResolveConflict(root.clone())),
                         );
+                        if self.conflict.is_none() {
+                            self.open_conflict(&root);
+                        }
                     }
                 } else {
                     self.conflicted_roots.retain(|r| r != &root);
@@ -1282,6 +1330,33 @@ impl State {
                 self.push_log(format!("grade dropped: {message}"));
                 self.push_toast(ToastVariant::Warning, message, Some(ToastAction::ViewLog));
             }
+            CoreEvent::AutoNamed {
+                root,
+                moves,
+                failures,
+            } => {
+                let root = root.display().to_string();
+                if !moves.is_empty() {
+                    self.invalidate_after_job_finished(&root, None);
+                    self.reload_open_screen();
+                }
+                if !failures.is_empty() {
+                    self.push_toast(
+                        ToastVariant::Error,
+                        format!(
+                            "Couldn't name some files after their lectures. {}",
+                            failures.join(" ")
+                        ),
+                        None,
+                    );
+                }
+            }
+            CoreEvent::ReviewNeeded { root, course, plan } => {
+                let root = root.display().to_string();
+                if self.active_root_path().as_deref() == Some(&root) {
+                    self.show_review(&root, plan, Some(&course), "watch");
+                }
+            }
             _ => {}
         }
     }
@@ -1293,6 +1368,10 @@ impl State {
         let mut changed = false;
 
         if self.main_thread.drain() > 0 {
+            changed = true;
+        }
+
+        if self.poll_class(tx) {
             changed = true;
         }
 

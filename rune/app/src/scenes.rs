@@ -17,9 +17,10 @@ use arbor_core::search::SearchHit;
 use arbor_core::settings::{Appearance, KnowledgeKind, KnowledgeRootEntry, Settings};
 use arbor_core::ApiError;
 
-use crate::backend::FakeBackend;
+use crate::backend::{Answers, Backend, FakeBackend};
 use crate::route::{ClassTab, Route};
 use crate::runtime::{AppEventSink, UiMainThread};
+use crate::scenes_class_jobs as class_jobs;
 use crate::state::{LiveJob, State, ToastAction, ToastVariant};
 use crate::ui_state::{UiState, UiStateStore};
 
@@ -44,6 +45,20 @@ pub const SCENES: &[SceneEntry] = &[
     ("settings-error", scene_settings_error),
     ("class-read", scene_class_read_light),
     ("class-read-dark", scene_class_read_dark),
+    ("class-overview", class_jobs::overview),
+    ("class-overview-dark", class_jobs::overview_dark),
+    ("class-selection", class_jobs::class_selection),
+    ("class-narrow", class_jobs::class_narrow),
+    ("rename-lecture", class_jobs::rename_lecture),
+    ("jobs", class_jobs::jobs),
+    ("jobs-dark", class_jobs::jobs_dark),
+    ("update-review", class_jobs::update_review),
+    ("update-review-replace", class_jobs::update_review_replace),
+    ("same-name", class_jobs::same_name),
+    ("same-name-replace", class_jobs::same_name_replace),
+    ("build-full", class_jobs::build_full),
+    ("sync-conflict", class_jobs::sync_conflict),
+    ("sync-conflict-banner", class_jobs::sync_conflict_banner),
 ];
 
 fn demo_study_today() -> StudyToday {
@@ -138,6 +153,18 @@ fn demo_course_metas() -> CourseMetas {
 }
 
 fn seeded_state(appearance: Appearance) -> State {
+    seeded_with(appearance, |_| {})
+}
+
+/// The seeded library, with `more` answers set over the usual ones.
+pub(crate) fn seeded_with(appearance: Appearance, more: impl FnOnce(&mut Answers)) -> State {
+    seeded_parts(appearance, more).0
+}
+
+pub(crate) fn seeded_parts(
+    appearance: Appearance,
+    more: impl FnOnce(&mut Answers),
+) -> (State, Arc<FakeBackend>) {
     let fake = Arc::new(FakeBackend::new());
     let settings = Settings {
         appearance,
@@ -232,15 +259,17 @@ fn seeded_state(appearance: Appearance) -> State {
         ]));
     });
 
+    fake.given(more);
+
     let mut state = State::with_backend(
-        fake,
+        Arc::clone(&fake) as Arc<dyn Backend>,
         None,
         AppEventSink::new(),
         UiMainThread::new(),
         UiStateStore::memory(UiState::default()),
     );
     state.today_date_override = Some("Thursday, Nov 7".into());
-    state
+    (state, fake)
 }
 
 fn seeded_first_run(appearance: Appearance) -> State {
@@ -598,7 +627,7 @@ mod tests {
 
     #[test]
     fn all_registered_scenes_initialize_cleanly_without_touching_real_libraries() {
-        assert_eq!(SCENES.len(), 18);
+        assert_eq!(SCENES.len(), 32);
         for (name, init) in SCENES {
             let mut state = State::with_start_error("uninitialized");
             init(&mut state);

@@ -567,6 +567,17 @@ impl State {
         }
     }
 
+    /// Drops the progress held in memory for a replaced lecture: its saved progress was reset, and
+    /// progress only moves forward.
+    pub fn forget_reading_marks(&mut self, root: &str, digest_path: &str) {
+        let key = reading_key(root, digest_path);
+        self.read.last_saved_fraction.remove(&key);
+        self.read.last_save_time.remove(&key);
+        self.read
+            .pending_reading_save
+            .take_if(|(r, d, _)| r == root && d == digest_path);
+    }
+
     pub fn saved_reading_fraction(&self, root: &str, digest_path: &str) -> f64 {
         let rk = reading_key(root, digest_path);
         let mem = self
