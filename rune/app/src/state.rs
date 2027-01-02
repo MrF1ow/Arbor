@@ -573,9 +573,21 @@ impl State {
             }
         );
         let returning_to_today = matches!(route, Route::Today) && !was_today;
+        let leaving_read = was_read
+            && !matches!(
+                route,
+                Route::Class {
+                    tab: ClassTab::Read { .. },
+                    ..
+                }
+            );
         if was_read {
             self.flush_pending_reading_save(true);
             self.read.selection = None;
+        }
+        if leaving_read {
+            self.read.restored_position_for = None;
+            self.read.pending_restore_fraction = None;
         }
         self.route = route;
         self.mobile_sidebar_open = false;
