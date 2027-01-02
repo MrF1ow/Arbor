@@ -54,6 +54,15 @@ SCENES=(
   "quiz-answered-dark:1100x760:dark"
   "no-deck:1100x760:light"
   "no-deck-dark:1100x760:dark"
+  "ask:1100x760:light"
+  "ask-dark:1100x760:dark"
+  "ask-library:1100x760:light"
+  "ask-library-dark:1100x760:dark"
+  "ask-streaming:1100x760:light"
+  "ask-streaming-dark:1100x760:dark"
+  "ask-slash:1100x760:light"
+  "ask-dictation:1100x760:light"
+  "ask-rename:1100x760:light"
 )
 
 for entry in "${SCENES[@]}"; do

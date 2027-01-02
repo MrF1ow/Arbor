@@ -55,6 +55,15 @@ const SCENES: &[&str] = &[
     "quiz-answered-dark",
     "no-deck",
     "no-deck-dark",
+    "ask",
+    "ask-dark",
+    "ask-library",
+    "ask-library-dark",
+    "ask-streaming",
+    "ask-streaming-dark",
+    "ask-slash",
+    "ask-dictation",
+    "ask-rename",
 ];
 
 const INVENTORY: &str = "# Inventory\nProse with a number, 3. not an item.\n\n\

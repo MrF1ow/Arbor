@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 
+use arbor_core::api::chat::ChatFocus;
 use arbor_core::api::digests::{
     DigestInfo, ListDigestsArgs, ReadMarkdownArgs, ReadReadingStateArgs, ReadStudyJsonArgs,
     ReadingEntry, StudyFile, WriteReadingStateArgs,
@@ -16,6 +17,7 @@ use crate::cache::{QueryKey, QueryValue};
 use crate::doc::{self, Document, LinkTarget};
 use crate::route::{AskParams, ClassTab, Route};
 use crate::state::State;
+use crate::today_model::to_course_digest;
 
 /// Reading fraction at or above which a lecture counts as read (U2.17).
 pub const READ_FRACTION: f64 = 0.9;
@@ -887,14 +889,19 @@ impl State {
         let Some(snap) = self.read.selection.take() else {
             return;
         };
-        self.navigate(Route::Ask(AskParams {
-            root: Some(root.to_string()),
-            course: Some(course.to_string()),
-            focus: Some(snap.text),
-            focus_digest: Some(snap.digest),
-            focus_heading: snap.heading,
-            ..AskParams::default()
-        }));
+        let focus = ChatFocus {
+            digest: to_course_digest(course, &snap.digest),
+            heading: snap.heading,
+            text: snap.text,
+        };
+        self.open_class_tab(
+            root,
+            course,
+            ClassTab::Ask(AskParams {
+                focus: Some(focus),
+                ..AskParams::default()
+            }),
+        );
     }
 }
 
@@ -1215,14 +1222,19 @@ mod tests {
         state.read_ask_about_selection(root, course);
         assert_eq!(
             state.route,
-            Route::Ask(AskParams {
-                root: Some(root.into()),
-                course: Some(course.into()),
-                focus: Some("Two molecules of pyruvate.".into()),
-                focus_digest: Some(path.clone()),
-                focus_heading: Some("Glycolysis".into()),
-                ..AskParams::default()
-            })
+            Route::Class {
+                root: root.into(),
+                course: course.into(),
+                tab: ClassTab::Ask(AskParams {
+                    focus: Some(ChatFocus {
+                        digest: path.clone(),
+                        heading: Some("Glycolysis".into()),
+                        text: "Two molecules of pyruvate.".into(),
+                    }),
+                    ..AskParams::default()
+                }),
+                tick: Vec::new(),
+            }
         );
 
         // Switch library role to owner; Make card opens, validates blank fields, saves, and opens Cards.

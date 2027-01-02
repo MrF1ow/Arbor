@@ -47,6 +47,8 @@ pub enum ToastAction {
     OpenSync,
     ResolveConflict(String),
     OpenJobs,
+    /// Opens this pane of System Settings.
+    OpenPrivacy(&'static str),
 }
 
 impl ToastAction {
@@ -56,6 +58,7 @@ impl ToastAction {
             Self::OpenSync => "Open Sync settings",
             Self::ResolveConflict(_) => "Resolve conflicts",
             Self::OpenJobs => "View jobs",
+            Self::OpenPrivacy(_) => "Open Settings",
         }
     }
 }
@@ -255,6 +258,7 @@ pub struct State {
     pub courses_by_root: Vec<(String, String, Vec<String>)>,
     pub read: ReadState,
     pub study: crate::state_study::StudyUiState,
+    pub ask: crate::state_ask::AskState,
 
     /// Answers of background calls, applied on the next frame.
     pub landings: Landings,
@@ -401,6 +405,7 @@ impl State {
             courses_by_root: Vec::new(),
             read: ReadState::default(),
             study: crate::state_study::StudyUiState::default(),
+            ask: crate::state_ask::AskState::default(),
             landings: Landings::default(),
             workspace: WorkspaceState::default(),
             today_override: None,
@@ -599,6 +604,7 @@ impl State {
             Some(ToastAction::OpenSync) => self.navigate(Route::Settings(SettingsPage::Sync)),
             Some(ToastAction::ResolveConflict(root)) => self.open_conflict(&root),
             Some(ToastAction::OpenJobs) => self.navigate(Route::Jobs { job: None }),
+            Some(ToastAction::OpenPrivacy(pane)) => self.open_privacy_pane(pane),
             None => {}
         }
     }
@@ -644,6 +650,7 @@ impl State {
                 self.set_ticked(root, course, tick.clone());
             }
         }
+        self.leave_ask();
         self.route = route;
         self.mobile_sidebar_open = false;
         self.status_menu_open = false;
@@ -703,6 +710,7 @@ impl State {
                 self.study.quiz_flushing_for = None;
             }
         }
+        self.enter_ask();
         self.ensure_route_data();
         if returning_to_today && !self.configured_roots().is_empty() {
             self.cache
@@ -864,6 +872,7 @@ impl State {
             || self.conflict.is_some()
             || self.build_full.is_some()
             || self.study.restart_confirm.is_some()
+            || self.ask.dialog.is_some()
             || self.workspace.rename.is_some()
             || self.workspace.sheet_open
             || self.remove_library_target.is_some()
@@ -909,19 +918,17 @@ impl State {
             ShellShortcut::ClassTabQuiz => self.switch_class_tab(ClassTab::Quiz { question: None }),
             ShellShortcut::ClassTabMap => self.switch_class_tab(ClassTab::Map { concept: None }),
             ShellShortcut::OpenAsk => {
-                let params = match &self.route {
-                    Route::Class { root, course, .. } => AskParams {
-                        root: Some(root.clone()),
-                        course: Some(course.clone()),
-                        ..AskParams::default()
-                    },
-                    _ => AskParams::default(),
-                };
-                self.navigate(Route::Ask(params));
+                match self.route.clone() {
+                    Route::Class { root, course, .. } => self.open_class_ask(&root, &course),
+                    _ => self.navigate(Route::Ask(AskParams::default())),
+                }
                 true
             }
             ShellShortcut::Escape => {
                 if self.escape_class_layers() {
+                    return true;
+                }
+                if self.escape_ask_layers() {
                     return true;
                 }
                 if self.study.restart_confirm.is_some() {
@@ -1418,7 +1425,14 @@ impl State {
                     self.show_review(&root, plan, Some(&course), "watch");
                 }
             }
-            _ => {}
+            CoreEvent::ChatRetrieved { thread } => self.chat_retrieved(thread.as_str()),
+            CoreEvent::ChatDelta { thread, text } => self.chat_delta(thread.as_str(), &text),
+            CoreEvent::ChatDone { thread, answer } => self.chat_done(thread.as_str(), answer),
+            CoreEvent::ChatFailed { thread, message } => {
+                self.chat_failed(thread.as_str(), message);
+            }
+            CoreEvent::Dictation(event) => self.dictation_event(event),
+            CoreEvent::AuthChanged { .. } => {}
         }
     }
 
@@ -1436,6 +1450,9 @@ impl State {
             changed = true;
         }
         if self.poll_study(tx) {
+            changed = true;
+        }
+        if self.poll_ask(tx) {
             changed = true;
         }
 

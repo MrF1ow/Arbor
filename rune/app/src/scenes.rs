@@ -20,6 +20,7 @@ use arbor_core::ApiError;
 use crate::backend::{Answers, Backend, FakeBackend};
 use crate::route::{ClassTab, Route};
 use crate::runtime::{AppEventSink, UiMainThread};
+use crate::scenes_ask as ask_scenes;
 use crate::scenes_class_jobs as class_jobs;
 use crate::scenes_study as study_scenes;
 use crate::state::{LiveJob, State, ToastAction, ToastVariant};
@@ -73,6 +74,15 @@ pub const SCENES: &[SceneEntry] = &[
     ("quiz-answered-dark", study_scenes::quiz_answered_dark),
     ("no-deck", study_scenes::no_deck),
     ("no-deck-dark", study_scenes::no_deck_dark),
+    ("ask", ask_scenes::ask),
+    ("ask-dark", ask_scenes::ask_dark),
+    ("ask-library", ask_scenes::ask_library),
+    ("ask-library-dark", ask_scenes::ask_library_dark),
+    ("ask-streaming", ask_scenes::ask_streaming),
+    ("ask-streaming-dark", ask_scenes::ask_streaming_dark),
+    ("ask-slash", ask_scenes::ask_slash),
+    ("ask-dictation", ask_scenes::ask_dictation),
+    ("ask-rename", ask_scenes::ask_rename),
 ];
 
 fn demo_study_today() -> StudyToday {
@@ -641,7 +651,7 @@ mod tests {
 
     #[test]
     fn all_registered_scenes_initialize_cleanly_without_touching_real_libraries() {
-        assert_eq!(SCENES.len(), 42);
+        assert_eq!(SCENES.len(), 51);
         for (name, init) in SCENES {
             let mut state = State::with_start_error("uninitialized");
             init(&mut state);

@@ -88,7 +88,9 @@ fn u2_11_class_tabs_open_their_screens_and_read_picks_the_last_opened() {
     s.open_lecture(ROOT, COURSE, target, None);
     assert!(s.read.cached_doc.is_some());
     s.open_class_ask(ROOT, COURSE);
-    assert!(matches!(&s.route, Route::Ask(ask) if ask.course.as_deref() == Some(COURSE)));
+    assert!(
+        matches!(&s.route, Route::Class { course, tab: ClassTab::Ask(_), .. } if course == COURSE)
+    );
 }
 
 #[test]

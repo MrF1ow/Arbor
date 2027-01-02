@@ -28,11 +28,11 @@ proof name must match a `fn` under `rune/` or a scene.
 |---|---|---|---|
 | U1.1 | Today, or First run with no library, and the settings read error | P5 | today, today-dark, first-run, first-run-dark, settings-error, u1_1_settings_error_shows_retry_and_recovers_to_today_or_first_run |
 | U1.2 | First run | P5 | first-run, first-run-dark, u2_9_first_run_choose_folder_add_class_and_join_shared_library |
-| U1.3 | Library Ask | P9 | pending |
+| U1.3 | Library Ask | P9 | ask-library, ask-library-dark, u1_3_library_ask_opens_the_newest_chat_and_cites_across_classes |
 | U1.4 | Jobs | P7 | jobs, jobs-dark, u2_23_jobs_filter_select_cancel_and_copy_log |
 | U1.5 | Settings | P11 | pending |
 | U1.6 | Class workspace | P6 | class-overview, class-overview-dark, class-read, u2_11_class_tabs_open_their_screens_and_read_picks_the_last_opened |
-| U1.7 | The `prompt` deep link | P9 | pending |
+| U1.7 | The `prompt` deep link | P9 | u1_7_a_prompt_is_sent_once_on_arrival |
 | U2.1 | Top bar | P4 | shell, shell-dark, the_window_is_titled_arbor_sized_1100_by_760_and_centred |
 | U2.2 | Sidebar | P5 | today, today-library-menu, today-library-menu-dark, u2_2_sidebar_add_class_remove_library_and_icon_picker |
 | U2.3 | Sidebar state | P4 | shell, shell-narrow, shell-narrow-dark, effective_sidebar_open_respects_1024_breakpoint_until_toggled, round_trip_persists_all_fields |
@@ -54,7 +54,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U2.19 | Cards | P8 | flashcards, flashcards-dark, flashcards-flipped, flashcards-flipped-dark, no-deck, no-deck-dark, u2_19_cards_flip_grade_modes_sessions_restart_and_anki_export, core_backend_scratch_library_exports_anki_from_cards |
 | U2.20 | Quiz | P8 | quiz, quiz-dark, quiz-answered, quiz-answered-dark, u2_20_quiz_select_submit_score_navigation_and_restart |
 | U2.21 | Map | P10 | pending |
-| U2.22 | Ask | P9 | pending |
+| U2.22 | Ask | P9 | ask, ask-dark, ask-streaming, ask-streaming-dark, ask-slash, ask-dictation, ask-rename, u2_22_chats_are_renamed_deleted_and_hidden, u2_22_answers_cite_make_study_jobs_and_drop_the_scope, u2_22_the_focus_passage_goes_with_one_question, u2_22_drafts_stay_with_their_chat, u2_22_dictation_writes_into_the_draft_and_cancels |
 | U2.23 | Jobs | P7 | jobs, jobs-dark, u2_23_jobs_filter_select_cancel_and_copy_log, core_backend_jobs_on_scratch_library |
 | U2.24 | Update review dialog | P7 | update-review, update-review-replace, u2_24_review_sends_its_ranges_and_held_rows_act |
 | U2.25 | Same-name dialog | P7 | same-name, same-name-replace, u2_25_same_name_warns_before_a_replace_and_imports_the_choices |
@@ -68,7 +68,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U3.2 | Cards keys | P8 | u3_2_cards_keys_flip_navigate_grade_and_respect_guards |
 | U3.3 | Quiz keys | P8 | u3_3_quiz_keys_select_submit_advance_navigate_and_respect_guards |
 | U3.4 | Map keys | P10 | pending |
-| U3.5 | Composer keys | P9 | pending |
+| U3.5 | Composer keys | P9 | u3_5_composer_keys_switch_mode_drive_the_slash_list_and_hold_enter |
 | U3.6.1 | Range box Enter and Esc | P7 | u3_6_1_range_box_enter_moves_on_then_confirms_and_esc_cancels |
 | U3.6.2 | Add class Enter and Esc | P5 | u3_6_2_add_class_enter_creates_and_esc_closes |
 | U3.6.3 | Rename lecture dialog Enter | P6 | rename-lecture, u3_6_3_enter_in_rename_saves |
@@ -76,7 +76,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U3.6.5 | Base URL Enter | P11 | pending |
 | U3.6.6 | Search arrows, Enter and Esc | P4 | search_palette_debounces_groups_navigates_and_opens_target_route |
 | U3.6.7 | Dialogs Esc | P5 | u3_6_7_dialogs_close_on_esc |
-| U3.6.8 | Rename chat dialog Enter | P9 | pending |
+| U3.6.8 | Rename chat dialog Enter | P9 | ask-rename, u2_22_chats_are_renamed_deleted_and_hidden |
 | U5.1 | Job events | P7 | u5_1_job_lines_reach_the_log_and_events_open_dialogs |
 | U5.2.1 | Flashcards start after an Update that succeeds, when flashcards are on | P3 | flashcards_and_then_the_quiz_follow_an_update_with_no_window |
 | U5.2.2 | The quiz starts once the flashcards job succeeded, or at once when flashcards are off, and not twice | P3 | the_quiz_is_made_at_once_when_flashcards_is_off, flashcards_the_user_queued_are_not_started_again_and_the_quiz_waits_for_them, a_quiz_of_the_class_that_is_waiting_is_not_started_again |
@@ -104,7 +104,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U5.4.6 | A call that a sync kept out is asked again when the hold ends, and not when a command's own busy period ends | P3 | a_call_that_was_kept_out_by_a_sync_asks_again_when_the_hold_ends_and_not_for_a_command |
 | U5.4.7 | A naming call keeps the watch window only when it moved a file | P3 | an_auto_name_that_moved_nothing_takes_its_own_window_back |
 | U5.5 | Job-finished refresh | P5 | u5_5_job_finished_refreshes_only_owning_library_today, o4_core_backend_job_finished_in_library_a_refreshes_only_a_today |
-| U5.6 | The chat runner | P9 | pending |
+| U5.6 | The chat runner | P9 | u5_6_the_runner_checks_sign_in_and_model_makes_the_thread_and_streams, u5_6_a_thread_made_for_a_line_that_fails_is_removed, core_backend_scratch_library_answers_a_question |
 | U5.7 | The grade queue | P8 | u5_7_grade_queue_unsaved_badge_retry_drop_toast_and_today_refresh |
 | U5.8.1 | The provider is the library's override, else the shared library's, else the settings', with the model that goes with it | P3 | the_choice_is_the_override_then_the_librarys_provider_then_the_settings_each_missing_empty_or_unreadable, with_no_provider_a_job_runs_with_the_override_then_the_librarys_provider_then_the_settings_after_a_check, the_provider_goes_with_the_model_of_that_provider_and_never_the_settings_model |
 | U5.8.2 | An Update or a study job checks sign-in first, and a signed-out provider fails it with the signed-out text | P3 | a_provider_that_is_signed_out_or_whose_check_failed_starts_nothing_and_fails_as_auth_with_v063s_text |

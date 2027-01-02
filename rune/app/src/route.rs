@@ -1,6 +1,7 @@
 //! Application route model (RFC I10, D7: no browser history stack) and search-hit navigation
 //! target resolution (ported from `desktop/src/domain/search-hit.ts`).
 
+use arbor_core::api::chat::ChatFocus;
 use arbor_core::search::SearchHit;
 
 #[allow(dead_code)]
@@ -25,17 +26,15 @@ pub enum Route {
     },
 }
 
+/// What an Ask opens with: the newest chat when nothing is set.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AskParams {
-    pub root: Option<String>,
-    pub course: Option<String>,
     pub mode: Option<ChatMode>,
-    pub topic: Option<String>,
+    /// A first message, sent on arrival.
+    pub prompt: Option<String>,
     pub thread: Option<String>,
-    pub seed: Option<String>,
-    pub focus: Option<String>,
-    pub focus_digest: Option<String>,
-    pub focus_heading: Option<String>,
+    /// The passage "Ask about this" carries; it goes with the next message only.
+    pub focus: Option<ChatFocus>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,6 +85,7 @@ pub enum ClassTab {
     Map {
         concept: Option<String>,
     },
+    Ask(AskParams),
 }
 
 impl ClassTab {
@@ -96,16 +96,47 @@ impl ClassTab {
             Self::Cards { .. } => "Cards",
             Self::Quiz { .. } => "Quiz",
             Self::Map { .. } => "Map",
+            Self::Ask(_) => "Ask",
         }
     }
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatMode {
-    Tutor,
-    Study,
-    Drill,
+    #[default]
+    Ask,
+    Explain,
+}
+
+impl ChatMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Explain => "explain",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Explain => "Explain",
+        }
+    }
+
+    pub fn parse(mode: &str) -> Option<Self> {
+        match mode {
+            "ask" => Some(Self::Ask),
+            "explain" => Some(Self::Explain),
+            _ => None,
+        }
+    }
+
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Ask => Self::Explain,
+            Self::Explain => Self::Ask,
+        }
+    }
 }
 
 /// Destination resolved from clicking or pressing Enter on a search hit.

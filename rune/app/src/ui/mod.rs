@@ -1,6 +1,7 @@
 //! Root shell composition, `AppSpec`, global keymap capture, B121 start-error view, and D35/B151
 //! quit lifecycle.
 
+pub mod ask;
 pub mod cards;
 pub mod class;
 pub mod dialogs;
@@ -261,6 +262,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         layers = layers.child(dialog);
     }
 
+    if let Some(layer) = ask::overlay(state, &theme) {
+        layers = layers.child(layer);
+    }
+
     if let Some(dialog) = study_common::restart_confirm_dialog(state, &theme) {
         layers = layers.child(dialog);
     }
@@ -350,6 +355,7 @@ fn route_view(state: &State, cx: &mut Cx<State>, theme: &Theme) -> El {
             root, course, tab, ..
         } => class::view(state, cx, theme, root, course, tab),
         Route::Jobs { .. } => jobs::view(state, theme),
+        Route::Ask(_) => ask::library_view(state, theme),
         _ => route_placeholder(state, theme),
     }
 }
@@ -365,13 +371,7 @@ pub(super) fn route_placeholder(state: &State, theme: &Theme) -> El {
             "Welcome to Arbor".to_string(),
             "Pick a Knowledge folder to get started.".to_string(),
         ),
-        Route::Ask(params) => (
-            "Ask".to_string(),
-            match params.course.as_deref() {
-                Some(c) => format!("Scoped to {c}"),
-                None => "Ask across your libraries".to_string(),
-            },
-        ),
+        Route::Ask(_) => ("Ask".to_string(), String::new()),
         Route::Jobs { job } => (
             "Jobs".to_string(),
             match job.as_deref() {
