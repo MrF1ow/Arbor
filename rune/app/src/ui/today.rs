@@ -537,6 +537,7 @@ fn weak_topics_card(
     for (idx, topic) in topics.iter().take(6).enumerate() {
         let root_click = topic.root.clone();
         let course_click = topic.course.clone();
+        let digest_click = topic.digest.clone();
         let pct = (topic.wrong_rate.clamp(0.0, 1.0) * 100.0).round() as u64;
         let total = topic.wrong + topic.correct;
         let meta = if multi_library {
@@ -596,7 +597,11 @@ fn weak_topics_card(
                                 root: root_click.clone(),
                                 course: course_click.clone(),
                                 tab: ClassTab::Quiz { question: None },
-                                tick: Vec::new(),
+                                tick: if digest_click.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![digest_click.clone()]
+                                },
                             });
                         })
                         .child(
