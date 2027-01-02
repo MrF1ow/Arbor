@@ -267,6 +267,12 @@ fn u1_3_library_ask_opens_the_newest_chat_and_cites_across_classes() {
         "{sent}"
     );
 
+    // With no model the status line says why no job starts.
+    s.settings.as_mut().unwrap().model_id = None;
+    s.study_answer(FullRunKind::Deck, &line);
+    assert_eq!(fake.calls_to("start_study_job").len(), 1);
+    assert_eq!(s.ask_status(), ("Select a model in Settings.".into(), true));
+
     s.open_ask_scope(COURSE);
     assert_eq!(s.ask_place().unwrap().course, COURSE);
     s.open_ask_scope(LIBRARY_CHAT_SCOPE);
@@ -378,6 +384,24 @@ fn u2_22_answers_cite_make_study_jobs_and_drop_the_scope() {
             ..
         }
     ));
+}
+
+#[test]
+fn u2_22_a_notes_citation_scrolls_to_its_heading_or_to_the_notes() {
+    let (mut s, _fake) = full_ask(|a| {
+        a.read_markdown
+            .returns(Ok("# Biology 101\n\n## Metabolism\n\nText.\n".into()));
+    });
+    for (heading, key) in [
+        (Some("Metabolism"), "heading:metabolism"),
+        // The title is not drawn in the notes.
+        (Some("Biology 101"), "overview-course-notes"),
+        (None, "overview-course-notes"),
+    ] {
+        s.open_course_notes(ROOT, COURSE, heading);
+        assert_eq!(s.take_note_key().as_deref(), Some(key));
+        assert_eq!(s.take_note_key(), None);
+    }
 }
 
 #[test]

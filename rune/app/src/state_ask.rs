@@ -23,7 +23,7 @@ use crate::ask::{
 };
 use crate::backend::{provider_and_model, Backend};
 use crate::cache::{QueryKey, QueryValue};
-use crate::doc::{heading_block_key, slug};
+use crate::doc::{heading_block_key, note_keys, notes_body, slug};
 use crate::route::{AskParams, ChatMode, ClassTab, Route};
 use crate::state::{State, ToastAction, ToastVariant};
 use crate::state_class::{digests_key, SELECT_MODEL};
@@ -124,7 +124,7 @@ pub struct AskState {
     focus_rename: bool,
     to_bottom: bool,
     /// The class and the heading of its notes a citation opens.
-    note: Option<(String, String, String)>,
+    note: Option<(String, String, Option<String>)>,
 }
 
 impl Default for AskState {
@@ -481,11 +481,28 @@ impl State {
     pub fn open_course_notes(&mut self, root: &str, course: &str, heading: Option<&str>) {
         self.open_class_tab(root, course, ClassTab::Overview);
         self.workspace.notes_closed = false;
-        let key = heading.map_or_else(
-            || "overview-course-notes".to_string(),
-            |h| heading_block_key(&slug(h)),
-        );
-        self.ask.note = Some((root.into(), course.into(), key));
+        let heading = heading.map(str::to_string);
+        self.ask.note = Some((root.into(), course.into(), heading));
+    }
+
+    /// Where a citation of the course notes scrolls, once they are in: the heading it names, or
+    /// the notes' card when they have no such heading.
+    pub fn take_note_key(&mut self) -> Option<String> {
+        let (root, course, heading) = self.ask.note.take()?;
+        let here = matches!(&self.route, Route::Class { root: r, course: c, tab: ClassTab::Overview, .. } if *r == root && *c == course);
+        if !here {
+            return None;
+        }
+        let Some(notes) = self.course_notes(&root, &course) else {
+            self.ask.note = Some((root, course, heading));
+            return None;
+        };
+        let wanted = heading.map(|h| heading_block_key(&slug(&h)));
+        let found = note_keys(notes_body(notes))
+            .into_iter()
+            .map(|(_, key)| key)
+            .find(|key| Some(key) == wanted.as_ref());
+        Some(found.unwrap_or_else(|| "overview-course-notes".into()))
     }
 
     pub fn drop_ask_focus(&mut self) {
@@ -1084,7 +1101,11 @@ impl State {
     ) {
         let chosen = provider_and_model(&self.settings.clone().unwrap_or_default(), root);
         let Some(model) = chosen.model.filter(|m| !m.trim().is_empty()) else {
-            self.ask.artifact_hint = Some(SELECT_MODEL.into());
+            // the library has no artifact row to say it in
+            match self.ask_place().filter(|p| is_library(&p.course)) {
+                Some(place) => self.ask.gate = Some((place, SELECT_MODEL.into())),
+                None => self.ask.artifact_hint = Some(SELECT_MODEL.into()),
+            }
             return;
         };
         self.ask.artifact_hint = None;
@@ -1264,13 +1285,8 @@ impl State {
         if std::mem::take(&mut self.ask.to_bottom) {
             tx.scroll_to_bottom_instant(TRANSCRIPT_KEY);
         }
-        if let Some((root, course, key)) = self.ask.note.take() {
-            let here = matches!(&self.route, Route::Class { root: r, course: c, tab: ClassTab::Overview, .. } if *r == root && *c == course);
-            if here && self.course_notes(&root, &course).is_some() {
-                tx.scroll_center(key);
-            } else if here {
-                self.ask.note = Some((root, course, key));
-            }
+        if let Some(key) = self.take_note_key() {
+            tx.scroll_center(key);
         }
         let listening = matches!(self.ask.dictation, Dictation::Listening(..));
         if listening {

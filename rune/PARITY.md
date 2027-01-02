@@ -54,7 +54,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U2.19 | Cards | P8 | flashcards, flashcards-dark, flashcards-flipped, flashcards-flipped-dark, no-deck, no-deck-dark, u2_19_cards_flip_grade_modes_sessions_restart_and_anki_export, core_backend_scratch_library_exports_anki_from_cards |
 | U2.20 | Quiz | P8 | quiz, quiz-dark, quiz-answered, quiz-answered-dark, u2_20_quiz_select_submit_score_navigation_and_restart |
 | U2.21 | Map | P10 | pending |
-| U2.22 | Ask | P9 | ask, ask-dark, ask-streaming, ask-streaming-dark, ask-slash, ask-dictation, ask-rename, u2_22_chats_are_renamed_deleted_and_hidden, u2_22_answers_cite_make_study_jobs_and_drop_the_scope, u2_22_the_focus_passage_goes_with_one_question, u2_22_drafts_stay_with_their_chat, u2_22_dictation_writes_into_the_draft_and_cancels |
+| U2.22 | Ask | P9 | ask, ask-dark, ask-streaming, ask-streaming-dark, ask-slash, ask-dictation, ask-rename, u2_22_chats_are_renamed_deleted_and_hidden, u2_22_answers_cite_make_study_jobs_and_drop_the_scope, u2_22_a_notes_citation_scrolls_to_its_heading_or_to_the_notes, u2_22_the_focus_passage_goes_with_one_question, u2_22_drafts_stay_with_their_chat, u2_22_dictation_writes_into_the_draft_and_cancels |
 | U2.23 | Jobs | P7 | jobs, jobs-dark, u2_23_jobs_filter_select_cancel_and_copy_log, core_backend_jobs_on_scratch_library |
 | U2.24 | Update review dialog | P7 | update-review, update-review-replace, u2_24_review_sends_its_ranges_and_held_rows_act |
 | U2.25 | Same-name dialog | P7 | same-name, same-name-replace, u2_25_same_name_warns_before_a_replace_and_imports_the_choices |

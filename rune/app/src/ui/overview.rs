@@ -8,7 +8,7 @@ use rune_kit::Markdown;
 use super::class::lectures;
 use super::read::read_kit;
 use super::widgets::{button, card, checkbox, label, tag, Tone};
-use crate::doc::{heading_block_key, slug};
+use crate::doc::{note_keys, notes_body};
 use crate::icons;
 use crate::route::ClassTab;
 use crate::state::State;
@@ -411,10 +411,7 @@ fn course_notes(state: &State, theme: &Theme, root: &str, course: &str, notes: &
     );
     if !closed {
         // the class's own name heads the file, and the page already shows it
-        let mut body = notes.trim_start();
-        if body.starts_with("# ") {
-            body = body.split_once('\n').map_or("", |(_, rest)| rest);
-        }
+        let body = notes_body(notes);
         let (r, c) = (root.to_string(), course.to_string());
         let doc = Markdown::new(body)
             .key(format!("course-notes-{course}"))
@@ -429,18 +426,4 @@ fn course_notes(state: &State, theme: &Theme, root: &str, course: &str, notes: &
         out = out.child(doc);
     }
     out
-}
-
-/// The key a citation scrolls to, for each heading of the course notes.
-fn note_keys(body: &str) -> Vec<(usize, String)> {
-    let mut at = 0;
-    let mut keys = Vec::new();
-    for line in body.split_inclusive('\n') {
-        if line.starts_with('#') {
-            let heading = line.trim_start_matches('#').trim();
-            keys.push((at, heading_block_key(&slug(heading))));
-        }
-        at += line.len();
-    }
-    keys
 }
