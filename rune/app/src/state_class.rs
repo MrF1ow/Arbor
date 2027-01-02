@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use arbor_core::api::chat::{ListChatThreadsArgs, ReadChatThreadArgs};
 use arbor_core::api::courses::{ReadCourseMetaArgs, SetCourseMetaArgs};
 use arbor_core::api::digests::{
     DigestInfo, ListDigestsArgs, ReadMarkdownArgs, ReadReadingStateArgs,
@@ -33,6 +34,8 @@ use crate::today_model::course_display_name;
 
 pub const VIEWER_WRITE_REASON: &str =
     "Your role on this library is viewer. An owner can change it in Settings → Library.";
+pub const CHATS_WIDTH: f32 = 260.0;
+const ASK_TITLE_FROM: f32 = 760.0;
 pub const SELECT_MODEL: &str = "Select a model in Settings.";
 pub const RENAME_MAX_CHARS: usize = 120;
 pub const LECTURE_COLUMN_WIDTH: f32 = 340.0;
@@ -88,7 +91,7 @@ pub fn progress_key(root: &str, course: &str, action: &str) -> QueryKey {
     }
 }
 
-fn digests_key(root: &str, course: &str) -> QueryKey {
+pub fn digests_key(root: &str, course: &str) -> QueryKey {
     QueryKey::Digests {
         root: root.into(),
         course: course.into(),
@@ -158,6 +161,20 @@ fn read_query(backend: &dyn Backend, key: QueryKey) -> Result<QueryValue, ApiErr
                 force: None,
             })
             .map(V::ProviderUsage),
+        QueryKey::ChatThreads { root, course } => backend
+            .list_chat_threads(ListChatThreadsArgs { root, course })
+            .map(V::ChatThreads),
+        QueryKey::ChatThread {
+            root,
+            course,
+            thread,
+        } => backend
+            .read_chat_thread(ReadChatThreadArgs {
+                root,
+                course,
+                thread,
+            })
+            .map(V::ChatThread),
         other => unreachable!("{} is not fetched here", other.variant()),
     }
 }
@@ -224,6 +241,7 @@ impl State {
             QueryKey::JobEvents { job_id, .. } => {
                 self.jobs.live_lines.remove(job_id);
             }
+            QueryKey::ChatThreads { .. } | QueryKey::ChatThread { .. } => self.ask_landed(key),
             // the Scope column and the selected job's log need the rows first
             QueryKey::Jobs { .. } => self.ensure_route_data(),
             // Read had no lecture to open while the list was on its way
@@ -271,6 +289,7 @@ impl State {
             Route::Jobs { .. } => self.ensure_jobs_data(),
             _ => {}
         }
+        self.ensure_ask_data();
     }
 
     // --- lectures and ticks --------------------------------------------------------------------
@@ -397,11 +416,7 @@ impl State {
     }
 
     pub fn open_class_ask(&mut self, root: &str, course: &str) {
-        self.navigate(Route::Ask(AskParams {
-            root: Some(root.into()),
-            course: Some(course.into()),
-            ..AskParams::default()
-        }));
+        self.open_class_tab(root, course, ClassTab::Ask(AskParams::default()));
     }
 
     fn workspace_width(&self) -> f32 {
@@ -410,6 +425,16 @@ impl State {
         } else {
             self.window_size.0
         }
+    }
+
+    /// Ask's class header has room for the class's title beside its tabs and its select.
+    pub fn ask_header_roomy(&self) -> bool {
+        let chats = if self.ui_state.state.threads_open {
+            CHATS_WIDTH
+        } else {
+            0.0
+        };
+        self.workspace_width() - chats >= ASK_TITLE_FROM
     }
 
     /// The width Overview has beside the lecture column.

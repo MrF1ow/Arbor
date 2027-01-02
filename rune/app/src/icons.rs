@@ -264,6 +264,42 @@ pub static SCALE: Icon = Icon {
     body: r#"<path d="M12 3v18M5 21h14M4 8h16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="m6 8-2 5h4l-2-5ZM18 8l-2 5h4l-2-5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" fill="none"/>"#,
 };
 
+pub static MIC: Icon = Icon {
+    name: "arbor-mic",
+    view: 24.0,
+    body: r#"<path d="M12 19v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M19 10v2a7 7 0 0 1-14 0v-2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static STOP: Icon = Icon {
+    name: "arbor-square",
+    view: 24.0,
+    body: r#"<path d="M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static LOADER: Icon = Icon {
+    name: "arbor-loader",
+    view: 24.0,
+    body: r#"<path d="M21 12a9 9 0 1 1-6.219-8.56" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static GRADUATION_CAP: Icon = Icon {
+    name: "arbor-graduation-cap",
+    view: 24.0,
+    body: r#"<path d="M21.42 10.922a1 1 0 0 0-.019-1.838L12.83 5.18a2 2 0 0 0-1.66 0L2.6 9.08a1 1 0 0 0 0 1.832l8.57 3.908a2 2 0 0 0 1.66 0z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M22 10v6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M6 12.5V16a6 3 0 0 0 12 0v-3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static LIST_COLLAPSE: Icon = Icon {
+    name: "arbor-list-collapse",
+    view: 24.0,
+    body: r#"<path d="M10 12h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10 18h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M10 6h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="m3 10 3-3-3-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="m3 20 3-3-3-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static INFO: Icon = Icon {
+    name: "arbor-info",
+    view: 24.0,
+    body: r#"<path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12 16v-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12 8h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Resolves a stored course icon key to a static `Icon`.
 pub fn course_icon(key: &str) -> &'static Icon {
     match key {

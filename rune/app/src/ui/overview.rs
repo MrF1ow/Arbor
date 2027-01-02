@@ -8,6 +8,7 @@ use rune_kit::Markdown;
 use super::class::lectures;
 use super::read::read_kit;
 use super::widgets::{button, card, checkbox, label, tag, Tone};
+use crate::doc::{note_keys, notes_body};
 use crate::icons;
 use crate::route::ClassTab;
 use crate::state::State;
@@ -410,13 +411,11 @@ fn course_notes(state: &State, theme: &Theme, root: &str, course: &str, notes: &
     );
     if !closed {
         // the class's own name heads the file, and the page already shows it
-        let mut body = notes.trim_start();
-        if body.starts_with("# ") {
-            body = body.split_once('\n').map_or("", |(_, rest)| rest);
-        }
+        let body = notes_body(notes);
         let (r, c) = (root.to_string(), course.to_string());
         let doc = Markdown::new(body)
             .key(format!("course-notes-{course}"))
+            .block_keys(note_keys(body))
             .html_as_text(true)
             .selectable(true)
             .on_link_key((r.clone(), c.clone()))

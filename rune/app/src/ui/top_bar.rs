@@ -12,7 +12,7 @@ use crate::state::State;
 use crate::theme::{Theme, ARBOR_MARK_DARK, ARBOR_MARK_LIGHT, HEADER_HEIGHT, RADIUS_MD, RADIUS_SM};
 use crate::ui::status_pill;
 
-fn decoded_mark(dark: bool) -> Option<&'static Pixels> {
+pub fn decoded_mark(dark: bool) -> Option<&'static Pixels> {
     static LIGHT: OnceLock<Option<Pixels>> = OnceLock::new();
     static DARK: OnceLock<Option<Pixels>> = OnceLock::new();
     let cell = if dark { &DARK } else { &LIGHT };

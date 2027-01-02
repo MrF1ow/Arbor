@@ -310,6 +310,30 @@ pub fn collapse_selection_text(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// The course notes without the title that heads them.
+pub fn notes_body(notes: &str) -> &str {
+    let body = notes.trim_start();
+    if body.starts_with("# ") {
+        body.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        body
+    }
+}
+
+/// The key a citation scrolls to, for each heading of the course notes.
+pub fn note_keys(body: &str) -> Vec<(usize, String)> {
+    let mut at = 0;
+    let mut keys = Vec::new();
+    for line in body.split_inclusive('\n') {
+        if line.starts_with('#') {
+            let heading = line.trim_start_matches('#').trim();
+            keys.push((at, heading_block_key(&slug(heading))));
+        }
+        at += line.len();
+    }
+    keys
+}
+
 /// Parse a digest's markdown into a `Document` ready for Rune `Markdown`.
 pub fn parse(markdown: &str, source_path: Option<&str>) -> Document {
     // 1. Strip UTF-8 BOM and normalize CRLF / lone CR to LF (B106).

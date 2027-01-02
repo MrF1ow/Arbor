@@ -1,5 +1,6 @@
 //! The Arbor Rune app: native Rust UI shell and screens drawn by Rune.
 
+mod ask;
 #[expect(
     dead_code,
     reason = "many backend endpoints are wired in P5–P11 screens"
@@ -18,15 +19,19 @@ mod review;
 mod route;
 mod runtime;
 mod scenes;
+mod scenes_ask;
 mod scenes_class_jobs;
 mod scenes_study;
 mod state;
+mod state_ask;
 mod state_class;
 mod state_jobs;
 mod state_read;
 mod state_study;
 mod state_today;
 mod study;
+#[cfg(test)]
+mod tests_ask;
 #[cfg(test)]
 mod tests_class_jobs;
 #[cfg(test)]

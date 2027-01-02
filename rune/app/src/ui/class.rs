@@ -4,7 +4,7 @@
 use rune::{col, el, icon, row, Cursor, Cx, El, ScrollSpec, Tx};
 
 use super::widgets::{button, checkbox, chip, label, tag, Tone};
-use super::{overview, read, route_placeholder};
+use super::{ask, overview, read, route_placeholder};
 use crate::icons;
 use crate::lectures::{
     count_lectures, filter_lectures, scope_label, to_course_digest, LectureBadge, LectureFilter,
@@ -49,6 +49,9 @@ pub fn view(
         rows: state.lecture_rows(root, course),
         ticked: state.ticked(root, course),
     };
+    if let ClassTab::Ask(_) = tab {
+        return ask::workspace(state, theme, class.ask_header());
+    }
     let practice = matches!(tab, ClassTab::Cards { .. } | ClassTab::Quiz { .. });
     let narrow = state.workspace_narrow(tab);
     let sheet = narrow && !practice && state.workspace.sheet_open;
@@ -175,6 +178,7 @@ impl Class<'_> {
         let ask = move |s: &mut State| s.open_class_ask(&root, &course);
         let practice = matches!(self.tab, ClassTab::Cards { .. } | ClassTab::Quiz { .. });
         let map = matches!(self.tab, ClassTab::Map { .. });
+        let asking = matches!(self.tab, ClassTab::Ask(_));
         let reading = matches!(self.tab, ClassTab::Read { .. });
         self.group()
             .key("class-tabs")
@@ -191,7 +195,7 @@ impl Class<'_> {
                 map,
                 Some(self.open(ClassTab::Map { concept: None })),
             ))
-            .child(self.mode_tab("class-tab-ask", "Ask", false, Some(ask)))
+            .child(self.mode_tab("class-tab-ask", "Ask", asking, Some(ask)))
     }
 
     fn voice_prompt(&self) -> El {
@@ -241,6 +245,35 @@ impl Class<'_> {
         bar.child(self.voice_prompt())
     }
 
+    fn header(&self) -> El {
+        row()
+            .key("class-header")
+            .w_full()
+            .h(56.0)
+            .px(24.0)
+            .gap(12.0)
+            .items_center()
+            .border_sides([0.0, 0.0, 1.0, 0.0], self.theme.border)
+    }
+
+    fn ask_header(&self) -> El {
+        let t = self.theme;
+        let mut header = self.header();
+        if let Some(show) = ask::show_chats(self.state, t) {
+            header = header.child(show);
+        }
+        // the select names the class too, so the title goes first when they can't both fit
+        if self.state.ask_header_roomy() {
+            let title = course_display_name(self.course);
+            header = header.child(label(title, 18.0, 600.0, t.foreground).truncate());
+        }
+        header
+            .child(self.tabs())
+            .child(row().grow(1.0))
+            .child(self.voice_prompt())
+            .child(ask::course_select(self.state, t))
+    }
+
     /// Practice has no lecture column, so its header carries the title and the scope.
     fn practice_header(&self) -> El {
         let t = self.theme;
@@ -256,14 +289,8 @@ impl Class<'_> {
                 Some(self.open(ClassTab::Quiz { question: None })),
             ));
         let title = course_display_name(self.course);
-        let mut header = row()
-            .key("class-header")
-            .w_full()
-            .h(56.0)
-            .px(24.0)
-            .gap(12.0)
-            .items_center()
-            .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        let mut header = self
+            .header()
             .child(label(title, 18.0, 600.0, t.foreground).truncate())
             .child(self.tabs())
             .child(sub)
