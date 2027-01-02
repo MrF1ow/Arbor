@@ -12,7 +12,17 @@ use std::collections::HashSet;
 use std::path::Path;
 
 /// The scene names a proof may name. A phase that adds a scene adds its name (and its `-dark` twin) here.
-const SCENES: &[&str] = &[];
+const SCENES: &[&str] = &[
+    "shell",
+    "shell-dark",
+    "shell-narrow",
+    "shell-narrow-dark",
+    "shell-log-open",
+    "shell-status-menu",
+    "search-open",
+    "search-open-dark",
+    "start-error",
+];
 
 const INVENTORY: &str = "# Inventory\nProse with a number, 3. not an item.\n\n\
 ## U1 Screens\n1. Today.\n2. First run.\n\n\
