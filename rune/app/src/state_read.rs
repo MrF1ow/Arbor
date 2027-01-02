@@ -675,6 +675,14 @@ impl State {
         }
     }
 
+    /// Return the clock timestamp when a queued reading-progress save is due to flush.
+    pub fn pending_reading_save_due(&self) -> Option<f64> {
+        let (root, digest_path, _) = self.read.pending_reading_save.as_ref()?;
+        let rk = reading_key(root, digest_path);
+        let last_time = self.read.last_save_time.get(&rk).copied().unwrap_or(0.0);
+        Some(last_time + READING_SAVE_INTERVAL_SECS)
+    }
+
     /// Flush any throttled reading-progress save when its 2s interval elapses (or immediately if `force`).
     pub fn flush_pending_reading_save(&mut self, force: bool) -> bool {
         let Some((root, digest_path, fraction)) = self.read.pending_reading_save.clone() else {

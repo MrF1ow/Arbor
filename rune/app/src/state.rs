@@ -1326,6 +1326,8 @@ impl State {
         }
         if self.flush_pending_reading_save(false) {
             changed = true;
+        } else if let Some(due) = self.pending_reading_save_due() {
+            tx.wake_at(due);
         }
 
         if self.search.open && self.search.input.text != self.search.last_seen_text {
@@ -1366,6 +1368,7 @@ impl State {
     /// D35 / B151 graceful quit cleanup: starts Core quit (`begin_quit`), flushes `rune-ui.json`,
     /// and returns the `Arc<Core>` for background `shutdown()`.
     pub fn prepare_graceful_quit(&mut self) -> Option<Arc<Core>> {
+        self.flush_pending_reading_save(true);
         if let Some(core) = self.core.as_ref() {
             core.begin_quit();
         }
