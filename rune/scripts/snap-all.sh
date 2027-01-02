@@ -44,6 +44,16 @@ SCENES=(
   "build-full:1100x760:light"
   "sync-conflict:1100x760:light"
   "sync-conflict-banner:1100x760:light"
+  "flashcards:1100x760:light"
+  "flashcards-dark:1100x760:dark"
+  "flashcards-flipped:1100x760:light"
+  "flashcards-flipped-dark:1100x760:dark"
+  "quiz:1100x760:light"
+  "quiz-dark:1100x760:dark"
+  "quiz-answered:1100x760:light"
+  "quiz-answered-dark:1100x760:dark"
+  "no-deck:1100x760:light"
+  "no-deck-dark:1100x760:dark"
 )
 
 for entry in "${SCENES[@]}"; do

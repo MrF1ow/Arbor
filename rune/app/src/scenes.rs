@@ -21,6 +21,7 @@ use crate::backend::{Answers, Backend, FakeBackend};
 use crate::route::{ClassTab, Route};
 use crate::runtime::{AppEventSink, UiMainThread};
 use crate::scenes_class_jobs as class_jobs;
+use crate::scenes_study as study_scenes;
 use crate::state::{LiveJob, State, ToastAction, ToastVariant};
 use crate::ui_state::{UiState, UiStateStore};
 
@@ -59,6 +60,19 @@ pub const SCENES: &[SceneEntry] = &[
     ("build-full", class_jobs::build_full),
     ("sync-conflict", class_jobs::sync_conflict),
     ("sync-conflict-banner", class_jobs::sync_conflict_banner),
+    ("flashcards", study_scenes::flashcards),
+    ("flashcards-dark", study_scenes::flashcards_dark),
+    ("flashcards-flipped", study_scenes::flashcards_flipped),
+    (
+        "flashcards-flipped-dark",
+        study_scenes::flashcards_flipped_dark,
+    ),
+    ("quiz", study_scenes::quiz),
+    ("quiz-dark", study_scenes::quiz_dark),
+    ("quiz-answered", study_scenes::quiz_answered),
+    ("quiz-answered-dark", study_scenes::quiz_answered_dark),
+    ("no-deck", study_scenes::no_deck),
+    ("no-deck-dark", study_scenes::no_deck_dark),
 ];
 
 fn demo_study_today() -> StudyToday {
@@ -627,7 +641,7 @@ mod tests {
 
     #[test]
     fn all_registered_scenes_initialize_cleanly_without_touching_real_libraries() {
-        assert_eq!(SCENES.len(), 32);
+        assert_eq!(SCENES.len(), 42);
         for (name, init) in SCENES {
             let mut state = State::with_start_error("uninitialized");
             init(&mut state);

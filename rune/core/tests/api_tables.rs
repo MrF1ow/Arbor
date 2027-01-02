@@ -99,7 +99,7 @@ fn invalid(error: &ApiError) -> bool {
 // --- the function table ------------------------------------------------------------------------
 
 /// Each function, the thread it runs on and whether it answers while Arbor quits.
-const EXPECTED: [(&str, Thread, bool); 80] = [
+const EXPECTED: [(&str, Thread, bool); 81] = [
     ("open_folder", Thread::Own, false),
     ("init_knowledge_repo", Thread::Own, false),
     ("init_arbor_db", Thread::Pool, false),
@@ -180,6 +180,7 @@ const EXPECTED: [(&str, Thread, bool); 80] = [
     ("stop_dictation", Thread::Own, true),
     ("cancel_dictation", Thread::Own, true),
     ("open_privacy_settings", Thread::Own, false),
+    ("anki", Thread::Pool, false),
 ];
 
 #[test]

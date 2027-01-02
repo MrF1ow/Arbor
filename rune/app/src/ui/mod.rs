@@ -1,16 +1,19 @@
 //! Root shell composition, `AppSpec`, global keymap capture, B121 start-error view, and D35/B151
 //! quit lifecycle.
 
+pub mod cards;
 pub mod class;
 pub mod dialogs;
 pub mod first_run;
 pub mod jobs;
 pub mod log_drawer;
 pub mod overview;
+pub mod quiz;
 pub mod read;
 pub mod search_palette;
 pub mod sidebar;
 pub mod status_pill;
+pub mod study_common;
 pub mod toasts;
 pub mod today;
 pub mod top_bar;
@@ -25,8 +28,10 @@ use rune::{
 
 use crate::cli::Run;
 use crate::icons;
-use crate::keymap::resolve_global_shortcut;
-use crate::route::Route;
+use crate::keymap::{
+    resolve_cards_key, resolve_global_shortcut, resolve_quiz_key, CardsKey, QuizKey,
+};
+use crate::route::{ClassTab, Route};
 use crate::scenes;
 use crate::state::State;
 use crate::theme::{
@@ -112,6 +117,45 @@ fn handle_key_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus_when_shown("search-palette-input", false);
         }
         return handled;
+    }
+    match &state.route {
+        Route::Class {
+            tab: ClassTab::Cards { .. },
+            ..
+        } => {
+            let flipped = state
+                .study
+                .cards_active
+                .as_ref()
+                .is_some_and(|a| a.review.flipped);
+            if let Some(action) = resolve_cards_key(ev, ctx, flipped) {
+                return match action {
+                    CardsKey::Flip => state.cards_flip(),
+                    CardsKey::Previous => state.cards_previous(),
+                    CardsKey::Next => state.cards_next(),
+                    CardsKey::Grade(g) => state.cards_grade(g),
+                };
+            }
+        }
+        Route::Class {
+            tab: ClassTab::Quiz { .. },
+            ..
+        } => {
+            let submitted = state
+                .study
+                .quiz_active
+                .as_ref()
+                .is_some_and(|a| a.review.submitted);
+            if let Some(action) = resolve_quiz_key(ev, ctx, submitted) {
+                return match action {
+                    QuizKey::Select(idx) => state.quiz_select(idx),
+                    QuizKey::Enter => state.quiz_enter(),
+                    QuizKey::Previous => state.quiz_previous(),
+                    QuizKey::Next => state.quiz_next(),
+                };
+            }
+        }
+        _ => {}
     }
     false
 }
@@ -202,6 +246,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
 
     if let Some(dialog) = dialogs::overlay(state, &theme) {
+        layers = layers.child(dialog);
+    }
+
+    if let Some(dialog) = study_common::restart_confirm_dialog(state, &theme) {
         layers = layers.child(dialog);
     }
 

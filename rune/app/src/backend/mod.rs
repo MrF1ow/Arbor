@@ -36,6 +36,7 @@ use arbor_core::api::chat::*;
 use arbor_core::api::courses::*;
 use arbor_core::api::dictation::*;
 use arbor_core::api::digests::*;
+use arbor_core::api::export::*;
 use arbor_core::api::jobs::*;
 use arbor_core::api::library::*;
 use arbor_core::api::providers::*;
@@ -92,6 +93,7 @@ macro_rules! every_function {
                 study::study_plan_status(StudyPlanStatusArgs) -> PlanStatus;
                 study::study_plan(StudyPlanArgs) -> StudyPlanFile;
                 study::study_progress(StudyProgressArgs) -> StudyProgress;
+                export::anki(AnkiArgs) -> AnkiExport;
                 jobs::plan_update(PlanUpdateArgs) -> UpdatePlan;
                 jobs::list_jobs(ListJobsArgs) -> Vec<JobSummary>;
                 jobs::get_job_events(GetJobEventsArgs) -> Vec<JobEventRow>;
@@ -224,8 +226,8 @@ mod tests {
             missing.is_empty() && extra.is_empty(),
             "api functions with no method: {missing:?}; methods with no api function: {extra:?}"
         );
-        // 79 kept commands and `flush_grades`
-        assert_eq!(FUNCTION_NAMES.len(), 80);
+        // 79 kept commands, `flush_grades`, and `anki` (D15)
+        assert_eq!(FUNCTION_NAMES.len(), 81);
     }
 
     /// The list and the one expansion that calls Core are read as text: a method that called

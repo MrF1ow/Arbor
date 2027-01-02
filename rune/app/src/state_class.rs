@@ -318,6 +318,7 @@ impl State {
         self.workspace
             .ticked
             .insert((root.into(), course.into()), digests);
+        self.reconcile_open_study_scope(root, course);
     }
 
     pub fn toggle_ticked(&mut self, root: &str, course: &str, digest: &str) {
@@ -331,6 +332,29 @@ impl State {
                 list.remove(at);
             }
             None => list.push(digest.into()),
+        }
+        self.reconcile_open_study_scope(root, course);
+    }
+
+    fn reconcile_open_study_scope(&mut self, root: &str, course: &str) {
+        match &self.route {
+            Route::Class {
+                root: r,
+                course: c,
+                tab: ClassTab::Cards { .. },
+                ..
+            } if r == root && c == course => {
+                self.reconcile_cards_session(root, course, None);
+            }
+            Route::Class {
+                root: r,
+                course: c,
+                tab: ClassTab::Quiz { .. },
+                ..
+            } if r == root && c == course => {
+                self.reconcile_quiz_session(root, course, None);
+            }
+            _ => {}
         }
     }
 
@@ -510,6 +534,14 @@ impl State {
             | QueryKey::CourseMeta { root: r }
             | QueryKey::ReadingState { root: r } => r == root,
             QueryKey::Digests { root: r, course: c }
+            | QueryKey::StudyJson {
+                root: r, course: c, ..
+            }
+            | QueryKey::StudyArtifactStale {
+                root: r, course: c, ..
+            }
+            | QueryKey::FlashcardProgress { root: r, course: c }
+            | QueryKey::QuizProgress { root: r, course: c }
             | QueryKey::StudyProgress {
                 root: r, course: c, ..
             } => r == root && c == course,
@@ -522,16 +554,34 @@ impl State {
         self.reload_open_screen();
     }
 
-    /// The open screen's stale data, Read's document included.
+    /// The open screen's stale data, Read's document and study views included.
     pub fn reload_open_screen(&mut self) {
-        if let Route::Class {
-            root,
-            course,
-            tab: ClassTab::Read { digest, .. },
-            ..
-        } = self.route.clone()
-        {
-            self.ensure_read_data(&root, &course, digest.as_deref(), None);
+        match self.route.clone() {
+            Route::Class {
+                root,
+                course,
+                tab: ClassTab::Read { digest, .. },
+                ..
+            } => {
+                self.ensure_read_data(&root, &course, digest.as_deref(), None);
+            }
+            Route::Class {
+                root,
+                course,
+                tab: ClassTab::Cards { card, new_deck },
+                ..
+            } => {
+                self.ensure_cards_data(&root, &course, card.as_deref(), new_deck);
+            }
+            Route::Class {
+                root,
+                course,
+                tab: ClassTab::Quiz { question },
+                ..
+            } => {
+                self.ensure_quiz_data(&root, &course, question.as_deref());
+            }
+            _ => {}
         }
         self.ensure_route_data();
     }

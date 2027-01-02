@@ -33,7 +33,7 @@ use core_support::{make_repository, Setup, NOTHING, WAIT};
 const QUITTING: &str = "Arbor is quitting.";
 
 /// The functions that stay, by group, as the list of the api names them.
-const BY_GROUP: [(&str, &[&str]); 11] = [
+const BY_GROUP: [(&str, &[&str]); 12] = [
     (
         "library",
         &[
@@ -163,6 +163,7 @@ const BY_GROUP: [(&str, &[&str]); 11] = [
             "open_privacy_settings",
         ],
     ),
+    ("export", &["anki"]),
 ];
 
 /// The lookups that answer while Arbor quits.
@@ -310,7 +311,7 @@ fn names() -> Vec<(&'static str, &'static str)> {
 #[test]
 fn every_function_of_the_list_by_group_is_in_the_table_once_in_its_group_and_no_other_is() {
     let listed = names();
-    assert_eq!(listed.len(), 80);
+    assert_eq!(listed.len(), 81);
     let unique: BTreeSet<_> = listed.iter().map(|(_, name)| name).collect();
     assert_eq!(unique.len(), listed.len(), "a function is listed twice");
     for (group, name) in &listed {
@@ -389,7 +390,7 @@ fn a_function_is_on_its_own_thread_for_a_reason_of_the_rule_and_on_the_pool_for_
     for name in ["sync_now", "join_library", "create_shared_library"] {
         assert_eq!(own_thread(name), Some(Why::Network), "{name}");
     }
-    assert_eq!(on_the_pool.len(), 18, "{on_the_pool:?}");
+    assert_eq!(on_the_pool.len(), 19, "{on_the_pool:?}");
 }
 
 /// The functions of the api's sources that take a Core, with the text of each body: the public ones
@@ -536,7 +537,17 @@ fn a_function_on_the_pool_starts_no_child_when_nothing_is_kept_yet() {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
         });
-        let root = text(&run.library("lib"));
+        let lib_dir = run.library("lib");
+        if name == "anki" {
+            let study = lib_dir.join("Bio/study");
+            std::fs::create_dir_all(&study).unwrap();
+            std::fs::write(
+                study.join("flashcards.json"),
+                r#"{"cards":[{"id":"1","front":"Q","back":"A","tags":["t"]}]}"#,
+            )
+            .unwrap();
+        }
+        let root = text(&lib_dir);
         let every = every_function();
         let call = every.iter().find(|call| call.name == name).unwrap();
         let answer = (call.call)(&run.core, &root);
@@ -548,7 +559,7 @@ fn a_function_on_the_pool_starts_no_child_when_nothing_is_kept_yet() {
         // Each one is seen to work, not only to refuse before it does anything.
         assert!(answer.is_ok(), "{name} did not answer: {answer:?}");
     }
-    assert_eq!(on_the_pool, 18);
+    assert_eq!(on_the_pool, 19);
 }
 
 // --- the table in use ------------------------------------------------------------------------

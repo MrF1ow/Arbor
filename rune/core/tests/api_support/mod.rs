@@ -14,6 +14,7 @@ use arbor_core::api::chat::*;
 use arbor_core::api::courses::*;
 use arbor_core::api::dictation::*;
 use arbor_core::api::digests::*;
+use arbor_core::api::export::*;
 use arbor_core::api::jobs::*;
 use arbor_core::api::library::*;
 use arbor_core::api::providers::*;
@@ -552,6 +553,20 @@ pub fn with_course() -> Vec<WithCourse> {
                     DeleteAllChatThreadsArgs {
                         root: root.into(),
                         course: course.into(),
+                    },
+                ))
+            },
+        },
+        WithCourse {
+            name: "anki",
+            valid: "Bio",
+            call: |core, root, course| {
+                done(anki(
+                    core,
+                    AnkiArgs {
+                        root: root.into(),
+                        course: course.into(),
+                        dir: root.into(),
                     },
                 ))
             },
@@ -1173,6 +1188,19 @@ pub fn on_library() -> Vec<OnLibrary> {
                 ))
             },
         },
+        OnLibrary {
+            name: "anki",
+            call: |core, root| {
+                shown(anki(
+                    core,
+                    AnkiArgs {
+                        root: root.into(),
+                        course: "Bio".into(),
+                        dir: root.into(),
+                    },
+                ))
+            },
+        },
     ]
 }
 
@@ -1752,6 +1780,14 @@ pub fn every_function() -> Vec<Every> {
             c,
             OpenPrivacySettingsArgs {
                 pane: "nowhere".into()
+            }
+        )),
+        row!("anki", |c, r| anki(
+            c,
+            AnkiArgs {
+                root: r.into(),
+                course: "Bio".into(),
+                dir: r.into(),
             }
         )),
     ]

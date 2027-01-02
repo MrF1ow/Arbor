@@ -108,6 +108,63 @@ pub fn resolve_search_key(ev: &KeyEvent) -> Option<SearchKey> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardsKey {
+    Flip,
+    Previous,
+    Next,
+    Grade(crate::study::FlashcardGrade),
+}
+
+/// Resolves keyboard shortcuts on the Cards screen (U3.2).
+///
+/// Space flips; Left/Right navigate; 1/2/3 grade Again/Wrong/Mastered once flipped.
+/// Suppressed whenever a modal is open, a text input is focused, or cmd/ctrl/alt is held.
+pub fn resolve_cards_key(ev: &KeyEvent, ctx: ShortcutContext, flipped: bool) -> Option<CardsKey> {
+    if ctx.modal_open || ctx.typing || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return None;
+    }
+    use crate::study::FlashcardGrade;
+    match &ev.key {
+        Key::Text(s) if s == " " => Some(CardsKey::Flip),
+        Key::Left => Some(CardsKey::Previous),
+        Key::Right => Some(CardsKey::Next),
+        Key::Text(s) if s == "1" && flipped => Some(CardsKey::Grade(FlashcardGrade::Again)),
+        Key::Text(s) if s == "2" && flipped => Some(CardsKey::Grade(FlashcardGrade::Wrong)),
+        Key::Text(s) if s == "3" && flipped => Some(CardsKey::Grade(FlashcardGrade::Mastered)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuizKey {
+    Select(usize),
+    Enter,
+    Previous,
+    Next,
+}
+
+/// Resolves keyboard shortcuts on the Quiz screen (U3.3).
+///
+/// 1–4 pick choices before submitting; Enter submits or moves to the next question;
+/// Left/Right navigate. Suppressed when a modal is open, a text input is focused, or
+/// cmd/ctrl/alt is held.
+pub fn resolve_quiz_key(ev: &KeyEvent, ctx: ShortcutContext, submitted: bool) -> Option<QuizKey> {
+    if ctx.modal_open || ctx.typing || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return None;
+    }
+    match &ev.key {
+        Key::Text(s) if s == "1" && !submitted => Some(QuizKey::Select(0)),
+        Key::Text(s) if s == "2" && !submitted => Some(QuizKey::Select(1)),
+        Key::Text(s) if s == "3" && !submitted => Some(QuizKey::Select(2)),
+        Key::Text(s) if s == "4" && !submitted => Some(QuizKey::Select(3)),
+        Key::Enter => Some(QuizKey::Enter),
+        Key::Left => Some(QuizKey::Previous),
+        Key::Right => Some(QuizKey::Next),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rune::Mods;

@@ -46,6 +46,7 @@ pub mod chat;
 pub mod courses;
 pub mod dictation;
 pub mod digests;
+pub mod export;
 pub mod jobs;
 pub mod lectures;
 pub mod library;
@@ -179,6 +180,8 @@ pub(crate) const STUDY_PROGRESS: Function =
 pub(crate) const FLUSH_GRADES: Function = Function::new("flush_grades", "study").own().answers();
 // study_plan makes a plan with a provider, in the worker, which commits.
 pub(crate) const STUDY_PLAN: Function = Function::new("study_plan", "study").own();
+// export: short local file read + atomic temp-write/rename.
+pub(crate) const ANKI: Function = Function::new("anki", "export");
 // jobs: the plan runs a child, and the two cancels always get a thread of their own so that a full
 // pool never delays them. The two reads are short and still answer while Arbor quits.
 pub(crate) const PLAN_UPDATE: Function = Function::new("plan_update", "jobs").own();
@@ -313,6 +316,7 @@ pub const FUNCTIONS: &[Function] = &[
     STUDY_PLAN,
     STUDY_PROGRESS,
     FLUSH_GRADES,
+    ANKI,
     PLAN_UPDATE,
     START_UPDATE,
     START_STUDY_JOB,

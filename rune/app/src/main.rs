@@ -19,13 +19,18 @@ mod route;
 mod runtime;
 mod scenes;
 mod scenes_class_jobs;
+mod scenes_study;
 mod state;
 mod state_class;
 mod state_jobs;
 mod state_read;
+mod state_study;
 mod state_today;
+mod study;
 #[cfg(test)]
 mod tests_class_jobs;
+#[cfg(test)]
+mod tests_study;
 mod theme;
 mod today_model;
 mod ui;
