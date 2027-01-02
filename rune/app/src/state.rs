@@ -1532,23 +1532,22 @@ impl State {
         changed
     }
 
-    /// D35 / B151 graceful quit cleanup: starts Core quit (`begin_quit`), flushes `rune-ui.json`,
-    /// and returns the `Arc<Core>` for background `shutdown()`.
-    pub fn prepare_graceful_quit(&mut self) -> Option<Arc<Core>> {
+    /// D35 / B151 graceful quit cleanup: flushes `rune-ui.json`, closes the FIFO grade submission
+    /// channel, and returns `(Core, grade_drain_rx)` for bounded background shutdown.
+    pub fn prepare_graceful_quit(
+        &mut self,
+    ) -> Option<(Arc<Core>, Option<std::sync::mpsc::Receiver<()>>)> {
         self.flush_pending_reading_save(true);
-        self.flush_pending_grades_sync();
-        if let Some(core) = self.core.as_ref() {
-            core.begin_quit();
-        }
+        let grade_done = self.take_grade_drain_on_quit();
         if let Some(err) = self.ui_state.flush_now() {
             eprintln!("arbor-rune: {err}");
         }
-        self.core.clone()
+        self.core.clone().map(|core| (core, grade_done))
     }
 
     /// D35 fast quit (e.g. OS logout/shutdown when `on_quit_cleanup` is bypassed).
     pub fn quit_immediately(&mut self) {
-        self.flush_pending_grades_sync();
+        let _ = self.take_grade_drain_on_quit();
         if let Some(err) = self.ui_state.flush_now() {
             eprintln!("arbor-rune: {err}");
         }
