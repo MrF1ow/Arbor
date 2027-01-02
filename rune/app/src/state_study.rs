@@ -2,7 +2,6 @@
 //! integration (U2.19, U2.20, U5.7, D15).
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::mpsc;
 use std::time::Duration;
 
 use arbor_core::api::digests::{
@@ -95,11 +94,6 @@ pub struct StudyUiState {
     pub today_refresh_due: HashMap<String, f64>,
     /// Whether `start_study_job` (Refresh / Generate) is currently in flight.
     pub generating: bool,
-    /// Single-worker FIFO channel for submitting card grades to Core in exact submission order
-    /// without blocking the UI thread or reordering rapid grades.
-    pub grade_tx: Option<mpsc::Sender<StudyProgressArgs>>,
-    /// Signals when the grade worker thread has drained all queued grades after `grade_tx` closes.
-    pub grade_done_rx: Option<mpsc::Receiver<()>>,
 }
 
 impl State {
@@ -916,37 +910,13 @@ impl State {
     }
 
     fn enqueue_grade_submission(&mut self, args: StudyProgressArgs) {
-        let Some(backend) = self.backend.clone() else {
-            return;
-        };
-        if self.core.is_none() {
-            // FakeBackend in unit tests is in-memory and synchronous.
+        // Core's `study_progress(action="grade")` only enqueues into Core's persistent FIFO grade
+        // queue and wakes the lane's background thread — calling it directly preserves exact
+        // submission order and ensures the grade is persisted before `cards_grade` returns, so
+        // neither graceful quit nor `quit_immediately` can drop or reorder grades.
+        if let Some(backend) = self.backend.as_ref() {
             let _ = backend.study_progress(args);
-            return;
         }
-        if let Some(tx) = &self.study.grade_tx {
-            if tx.send(args.clone()).is_ok() {
-                return;
-            }
-        }
-        let (tx, rx) = mpsc::channel::<StudyProgressArgs>();
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let _ = tx.send(args);
-        self.study.grade_tx = Some(tx);
-        self.study.grade_done_rx = Some(done_rx);
-        std::thread::spawn(move || {
-            while let Ok(next) = rx.recv() {
-                let _ = backend.study_progress(next);
-            }
-            let _ = done_tx.send(());
-        });
-    }
-
-    /// Close the grade submission channel and return the completion receiver so graceful shutdown
-    /// can wait (bounded) off the UI thread before calling `Core::begin_quit` / `shutdown`.
-    pub fn take_grade_drain_on_quit(&mut self) -> Option<mpsc::Receiver<()>> {
-        self.study.grade_tx = None;
-        self.study.grade_done_rx.take()
     }
 
     pub fn cards_open_next_review_class(&mut self, next: NextReviewClass) {

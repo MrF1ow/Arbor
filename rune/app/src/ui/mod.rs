@@ -173,12 +173,8 @@ fn handle_key_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn handle_quit_cleanup(state: &mut State, cleanup: QuitCleanup, _tx: &mut Tx) {
-    if let Some((core, grade_done)) = state.prepare_graceful_quit() {
+    if let Some(core) = state.prepare_graceful_quit() {
         std::thread::spawn(move || {
-            if let Some(rx) = grade_done {
-                let _ = rx.recv_timeout(std::time::Duration::from_secs(3));
-            }
-            core.begin_quit();
             core.shutdown();
             cleanup.finish();
         });
