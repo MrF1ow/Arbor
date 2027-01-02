@@ -264,7 +264,7 @@ fn graph_canvas_card(
         .max_scale(ZOOM_MAX)
         .build(&state.map.zoom, viewport_size)
         .on_layout(|s: &mut State, rect: [f32; 4]| {
-            s.map_update_canvas_width(rect[2]);
+            s.map_update_canvas_viewport(rect[2], rect[3]);
         });
 
     let mut card = col()

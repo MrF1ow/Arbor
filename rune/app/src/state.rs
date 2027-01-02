@@ -1475,6 +1475,9 @@ impl State {
         if self.poll_ask(tx) {
             changed = true;
         }
+        if self.poll_map(tx) {
+            changed = true;
+        }
 
         let landed_today: Vec<_> = self
             .pending_today_results

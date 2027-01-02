@@ -8,9 +8,10 @@ use arbor_core::api::digests::StudyFile;
 use serde_json::Value;
 
 #[cfg(test)]
-pub use layout::{fit_scale, node_width, reveal_scroll, row_budget, NodeBox, FIT_MIN_SCALE};
+pub use layout::{node_width, reveal_scroll, row_budget, NodeBox};
 pub use layout::{
-    layout_concepts, GraphLayout, LayoutEdge, LayoutNode, DEFAULT_CANVAS_WIDTH, NODE_HEIGHT,
+    fit_scale, layout_concepts, GraphLayout, LayoutEdge, LayoutNode, DEFAULT_CANVAS_WIDTH,
+    FIT_MIN_SCALE, NODE_HEIGHT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
