@@ -176,7 +176,7 @@ pub fn is_resolved(file: &SyncConflictFile) -> bool {
 }
 
 /// Resets the lecture of each Replace whose file the import stored over it, and says what went
-/// wrong with the others. A name in `stored` is no proof by itself: the lecture's source has to be
+/// wrong with the others: the digests it reset, then the problems. A name in `stored` is no proof by itself: the lecture's source has to be
 /// exactly that file, and a picked file with no choice may have been imported in place under it.
 fn finish_replaces(
     backend: &dyn Backend,
@@ -185,8 +185,8 @@ fn finish_replaces(
     stored: &[String],
     in_place: &HashSet<String>,
     replaces: Vec<ReplaceAfterImport>,
-) -> Vec<String> {
-    let mut problems = Vec::new();
+) -> (Vec<String>, Vec<String>) {
+    let (mut done, mut problems) = (Vec::new(), Vec::new());
     for replace in replaces {
         let key = replace.name.to_lowercase();
         let names: Vec<&String> = stored
@@ -222,7 +222,7 @@ fn finish_replaces(
                     .map(|_| true)
             });
         match reset {
-            Ok(true) => {}
+            Ok(true) => done.push(format!("{course}/{}", replace.digest)),
             Ok(false) => problems.push(format!(
                 "{} was imported, but {} wasn't reset because Arbor couldn't confirm it's that lecture's file. Review the update to rebuild it.",
                 replace.name, replace.title
@@ -233,7 +233,7 @@ fn finish_replaces(
             )),
         }
     }
-    problems
+    (done, problems)
 }
 
 impl State {
@@ -406,14 +406,17 @@ impl State {
                     subfolder: None,
                     choices,
                 })?;
-                let problems =
+                let (reset, problems) =
                     finish_replaces(backend, &root_in, &course_in, &stored, &in_place, replaces);
-                Ok::<_, ApiError>((stored.len(), problems))
+                Ok::<_, ApiError>((stored.len(), reset, problems))
             },
             move |s, result| {
                 s.adding_files = false;
                 match result {
-                    Ok((count, problems)) => {
+                    Ok((count, reset, problems)) => {
+                        for digest in &reset {
+                            s.forget_reading_marks(&root, digest);
+                        }
                         let message = if count > 0 {
                             format!("Added {count} file(s)")
                         } else {
@@ -754,6 +757,7 @@ impl State {
         let Some((root, course)) = self.begin_row_action(&target.path) else {
             return;
         };
+        let digest = format!("{course}/{}", target.digest);
         let args = ReplaceLectureArgs {
             root: root.clone(),
             course: course.clone(),
@@ -766,7 +770,12 @@ impl State {
                     .map(|_| ())
                     .map_err(|err| err.message)
             },
-            move |s, result| s.end_row_action(&root, &course, result),
+            move |s, result| {
+                if result.is_ok() {
+                    s.forget_reading_marks(&root, &digest);
+                }
+                s.end_row_action(&root, &course, result);
+            },
         );
     }
 

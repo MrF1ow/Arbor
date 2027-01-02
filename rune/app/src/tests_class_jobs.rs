@@ -341,15 +341,30 @@ fn read_returns_to_the_lecture_opened_last() {
 }
 
 #[test]
-fn a_refreshed_class_forgets_the_progress_marks_of_its_own_lectures() {
-    let (mut s, _) = seeded(|a| a.read_reading_state.returns(Ok(Default::default())));
-    let other = "Linear Algebra/digests/rank.md";
+fn a_replace_forgets_the_reading_marks_of_its_lecture_and_an_import_keeps_them() {
+    let (mut s, _) = seeded(|a| {
+        a.read_reading_state.returns(Ok(Default::default()));
+        a.classify_import.returns(Ok(Vec::new()));
+        a.import_sources.returns(Ok(vec!["new.pdf".into()]));
+        let done = serde_json::json!({"digest_file": "digests/enzyme-kinetics.md", "removed": {"cards": 0, "questions": 0, "nodes": 0, "progress": 0}});
+        a.replace_lecture
+            .returns(Ok(serde_json::from_value(done).unwrap()));
+    });
+    let other = "Biology 101/digests/membranes.md";
     for digest in [KINETICS, other] {
         let key = format!("{ROOT}::{digest}");
         s.read.last_saved_fraction.insert(key, 0.8);
     }
-    s.refresh_class(ROOT, COURSE);
+    s.read.pending_reading_save = Some((ROOT.into(), KINETICS.into(), 0.9));
+    s.add_files(ROOT, COURSE, vec!["/downloads/new.pdf".into()]);
+    assert_eq!(s.saved_reading_fraction(ROOT, KINETICS), 0.8);
+    assert!(s.read.pending_reading_save.is_some());
+
+    s.show_review(ROOT, review_plan(), None, "manual");
+    s.ask_replace(&format!("{ROOT}/{COURSE}/lecture-03.pdf"));
+    s.confirm_replace();
     assert_eq!(s.saved_reading_fraction(ROOT, KINETICS), 0.0);
+    assert!(s.read.pending_reading_save.is_none());
     assert_eq!(s.saved_reading_fraction(ROOT, other), 0.8);
 }
 

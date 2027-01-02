@@ -505,7 +505,6 @@ impl State {
     /// Reads a class's lectures, notes and overview again.
     pub fn refresh_class(&mut self, root: &str, course: &str) {
         let notes = format!("{course}/");
-        self.forget_reading_marks(root, &notes);
         self.cache.invalidate_matching(|key| match key {
             QueryKey::Courses { root: r }
             | QueryKey::CourseMeta { root: r }
