@@ -625,10 +625,10 @@ impl State {
         let _ = backend.flush_grades(FLUSH_GRADES_WAIT);
         self.reset_job_state_for_switch();
 
-        let loaded = self
-            .settings
-            .clone()
-            .or_else(|| backend.get_settings().ok())
+        let loaded = backend
+            .get_settings()
+            .ok()
+            .or_else(|| self.settings.clone())
             .unwrap_or_else(default_empty_settings);
         let mut settings = loaded.clone();
 
@@ -807,10 +807,10 @@ impl State {
             }
         };
 
-        let loaded = self
-            .settings
-            .clone()
-            .or_else(|| backend.get_settings().ok())
+        let loaded = backend
+            .get_settings()
+            .ok()
+            .or_else(|| self.settings.clone())
             .unwrap_or_else(default_empty_settings);
         let mut settings = loaded.clone();
         let mut roots = configured_roots(&settings);
@@ -868,13 +868,18 @@ impl State {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let Some(mut settings) = self.settings.clone() else {
+        let Some(mut settings) = backend.get_settings().ok().or_else(|| self.settings.clone())
+        else {
             return;
         };
         let loaded = settings.clone();
         let all_before = configured_roots(&settings);
         let label = library_name_for_root(&target.path, &all_before);
-        let was_active = self.active_root_path().as_deref() == Some(target.path.as_str());
+        let was_active = settings
+            .active_root
+            .as_deref()
+            .or(settings.knowledge_root.as_deref())
+            == Some(target.path.as_str());
 
         let remaining: Vec<KnowledgeRootEntry> = all_before
             .into_iter()
@@ -888,7 +893,9 @@ impl State {
                     self.push_toast(ToastVariant::Error, msg, None);
                     return;
                 }
-                if let Some(ref refreshed) = self.settings {
+                if let Ok(refreshed) = backend.get_settings() {
+                    settings = refreshed;
+                } else if let Some(ref refreshed) = self.settings {
                     settings = refreshed.clone();
                 }
             } else {
@@ -899,19 +906,22 @@ impl State {
             }
         }
 
-        settings.knowledge_roots = remaining;
+        let loaded_for_save = if was_active && next_root.is_some() {
+            settings.clone()
+        } else {
+            loaded
+        };
+        let remaining_after: Vec<KnowledgeRootEntry> = configured_roots(&settings)
+            .into_iter()
+            .filter(|e| e.path != target.path)
+            .collect();
+        settings.knowledge_roots = remaining_after;
         if let Some(ref next) = next_root {
             if settings.active_root.as_deref() == Some(target.path.as_str()) {
                 settings.active_root = Some(next.clone());
                 settings.knowledge_root = Some(next.clone());
             }
         }
-
-        let loaded_for_save = if was_active && next_root.is_some() {
-            self.settings.clone().unwrap_or(loaded)
-        } else {
-            loaded
-        };
         match backend.save_settings(SaveSettingsArgs {
             loaded: loaded_for_save,
             edited: settings.clone(),
