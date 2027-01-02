@@ -964,18 +964,29 @@ impl State {
         let Some(backend) = self.backend.as_ref() else {
             return;
         };
-        let Some(root) = self.active_root_path() else {
+        let (root, course) = match &self.route {
+            Route::Class { root, course, .. } => (root.clone(), course.clone()),
+            _ => {
+                let Some(active) = self.active_root_path() else {
+                    return;
+                };
+                let first_course = self
+                    .courses_by_root
+                    .iter()
+                    .find(|(r, _, _)| r == &active)
+                    .and_then(|(_, _, c)| c.first().cloned())
+                    .unwrap_or_default();
+                (active, first_course)
+            }
+        };
+        if course.is_empty() {
+            self.push_toast(
+                ToastVariant::Info,
+                "Open a class to check citations",
+                None,
+            );
             return;
-        };
-        let course = match &self.route {
-            Route::Class { course, .. } => course.clone(),
-            _ => self
-                .courses_by_root
-                .iter()
-                .find(|(r, _, _)| r == &root)
-                .and_then(|(_, _, c)| c.first().cloned())
-                .unwrap_or_default(),
-        };
+        }
         let args = StartStudyJobArgs {
             root,
             course,
