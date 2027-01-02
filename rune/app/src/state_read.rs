@@ -641,12 +641,24 @@ impl State {
         max_y: f32,
         viewport_h: f32,
     ) {
+        if max_y <= 0.0 || offset_y <= 0.5 {
+            return;
+        }
         let scroll_height = max_y + viewport_h;
         if scroll_height <= 0.0 {
             return;
         }
         let fraction = f64::from(((offset_y + viewport_h) / scroll_height).clamp(0.0, 1.0));
-        let furthest = self.saved_reading_fraction(root, digest_path);
+        let pending_furthest = self
+            .read
+            .pending_reading_save
+            .as_ref()
+            .filter(|(r, d, _)| r == root && d == digest_path)
+            .map(|(_, _, f)| *f)
+            .unwrap_or(0.0);
+        let furthest = self
+            .saved_reading_fraction(root, digest_path)
+            .max(pending_furthest);
         if fraction <= furthest + 1e-4 {
             return;
         }
@@ -1074,8 +1086,12 @@ mod tests {
         state.ensure_read_data(root, course, Some(&path), None);
         assert_eq!(state.read.pending_restore_fraction, Some(0.35));
 
-        // Backward scroll (0.20 < 0.35) does NOT write.
+        // Short digest fitting the viewport (max_y == 0) at offset 0 must NOT mark 100% read.
         state.clock = 10.0;
+        state.read_on_scroll(root, &path, 0.0, 0.0, 600.0);
+        assert_eq!(fake.calls_to("write_reading_state").len(), 0);
+
+        // Backward scroll (0.20 < 0.35) does NOT write.
         state.read_on_scroll(root, &path, 0.0, 800.0, 200.0);
         assert_eq!(fake.calls_to("write_reading_state").len(), 0);
 
@@ -1083,11 +1099,22 @@ mod tests {
         state.read_on_scroll(root, &path, 300.0, 800.0, 200.0);
         assert_eq!(fake.calls_to("write_reading_state").len(), 1);
 
-        // Another forward scroll 0.5s later is throttled until 2.0s passes.
+        // Another forward scroll 0.5s later (0.70) is throttled until 2.0s passes.
         state.clock = 10.5;
         state.read_on_scroll(root, &path, 500.0, 800.0, 200.0);
         assert_eq!(fake.calls_to("write_reading_state").len(), 1);
-        assert!(state.read.pending_reading_save.is_some());
+        assert_eq!(
+            state.read.pending_reading_save.as_ref().map(|(_, _, f)| *f),
+            Some(0.7)
+        );
+
+        // Backscrolling to 0.60 during the throttle window must NOT replace the 0.70 pending save.
+        state.clock = 10.8;
+        state.read_on_scroll(root, &path, 400.0, 800.0, 200.0);
+        assert_eq!(
+            state.read.pending_reading_save.as_ref().map(|(_, _, f)| *f),
+            Some(0.7)
+        );
 
         // At 12.1s, flush writes the throttled update.
         state.clock = 12.1;
