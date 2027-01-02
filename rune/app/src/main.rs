@@ -8,6 +8,7 @@ mod backend;
 #[expect(dead_code, reason = "screen-level query caching lands in P5–P11")]
 mod cache;
 mod cli;
+mod doc;
 mod icons;
 mod keychain;
 mod keymap;
@@ -15,6 +16,7 @@ mod route;
 mod runtime;
 mod scenes;
 mod state;
+mod state_read;
 mod state_today;
 mod theme;
 mod today_model;

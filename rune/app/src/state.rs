@@ -19,6 +19,7 @@ use crate::cache::{QueryCache, QueryKey, QueryValue};
 use crate::keymap::{SearchKey, ShellShortcut, ShortcutContext};
 use crate::route::{search_hit_target, AskParams, ClassTab, Route, SettingsPage};
 use crate::runtime::{start_live_core, AppEventSink, UiMainThread};
+use crate::state_read::ReadState;
 use crate::state_today::{AddClassState, JoinLibraryDialogState, LibrarySwitchCoordinator};
 use crate::theme::{Theme, MOBILE_BREAKPOINT, WINDOW_DEFAULT_SIZE};
 use crate::ui_state::{LastClass, UiState, UiStateStore};
@@ -247,6 +248,7 @@ pub struct State {
 
     pub search: SearchState,
     pub courses_by_root: Vec<(String, String, Vec<String>)>,
+    pub read: ReadState,
 }
 
 impl Default for State {
@@ -378,6 +380,7 @@ impl State {
             failed_job_toasts_shown: HashSet::new(),
             search: SearchState::default(),
             courses_by_root: Vec::new(),
+            read: ReadState::default(),
         }
     }
 
@@ -562,10 +565,32 @@ impl State {
             self.ui_state.mark_dirty(self.clock);
         }
         let was_today = matches!(self.route, Route::Today);
+        let was_read = matches!(
+            self.route,
+            Route::Class {
+                tab: ClassTab::Read { .. },
+                ..
+            }
+        );
         let returning_to_today = matches!(route, Route::Today) && !was_today;
+        if was_read {
+            self.flush_pending_reading_save(true);
+            self.read.selection = None;
+        }
         self.route = route;
         self.mobile_sidebar_open = false;
         self.status_menu_open = false;
+        if let Route::Class {
+            root,
+            course,
+            tab: ClassTab::Read {
+                digest, heading, ..
+            },
+            ..
+        } = self.route.clone()
+        {
+            self.ensure_read_data(&root, &course, digest.as_deref(), heading.as_deref());
+        }
         if returning_to_today && !self.configured_roots().is_empty() {
             self.cache
                 .invalidate_matching(|key| matches!(key, QueryKey::StudyToday { .. }));
@@ -715,6 +740,7 @@ impl State {
     pub fn modal_open(&self) -> bool {
         self.search.open
             || self.join_dialog.open
+            || self.read.make_card.open
             || self.remove_library_target.is_some()
             || self.icon_picker_target.is_some()
             || (self.mobile_sidebar_open && self.is_mobile())
@@ -770,6 +796,10 @@ impl State {
                 true
             }
             ShellShortcut::Escape => {
+                if self.read.make_card.open {
+                    self.read_close_make_card();
+                    return true;
+                }
                 if self.join_dialog.open {
                     self.join_dialog.close();
                     return true;
@@ -784,6 +814,10 @@ impl State {
                 }
                 if self.search.open {
                     self.close_search();
+                    return true;
+                }
+                if self.read.selection.is_some() {
+                    self.read.selection = None;
                     return true;
                 }
                 if self.sidebar_add_class.open {
@@ -1273,6 +1307,25 @@ impl State {
         if self.join_dialog.open && self.join_dialog.needs_focus {
             self.join_dialog.needs_focus = false;
             tx.focus_when_shown("join-library-url-input", false);
+        }
+        if self.read.make_card.open && self.read.make_card.needs_focus {
+            self.read.make_card.needs_focus = false;
+            tx.focus_when_shown("make-card-front-input", false);
+        }
+        if let Some(target) = self.read.pending_scroll_heading.as_deref() {
+            if let Some(key) = self
+                .read
+                .cached_doc
+                .as_ref()
+                .and_then(|d| d.heading_key(target))
+            {
+                self.read.pending_scroll_heading = None;
+                tx.scroll_center(key);
+                changed = true;
+            }
+        }
+        if self.flush_pending_reading_save(false) {
+            changed = true;
         }
 
         if self.search.open && self.search.input.text != self.search.last_seen_text {

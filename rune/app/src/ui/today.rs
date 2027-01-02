@@ -467,6 +467,7 @@ fn continue_reading_card(
                         course: course_click.clone(),
                         tab: ClassTab::Read {
                             digest: Some(slug_click.clone()),
+                            heading: None,
                             search: None,
                         },
                         tick: Vec::new(),

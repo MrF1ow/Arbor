@@ -33,6 +33,9 @@ pub struct AskParams {
     pub topic: Option<String>,
     pub thread: Option<String>,
     pub seed: Option<String>,
+    pub focus: Option<String>,
+    pub focus_digest: Option<String>,
+    pub focus_heading: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,6 +73,7 @@ pub enum ClassTab {
     Overview,
     Read {
         digest: Option<String>,
+        heading: Option<String>,
         search: Option<String>,
     },
     Cards {
@@ -125,6 +129,7 @@ pub fn search_hit_target(root: &str, hit: &SearchHit, query: &str) -> SearchTarg
                 course,
                 tab: ClassTab::Read {
                     digest: Some(hit.path.clone()),
+                    heading: None,
                     search,
                 },
                 tick: Vec::new(),
@@ -217,6 +222,7 @@ mod tests {
                 course: "Bio 101".into(),
                 tab: ClassTab::Read {
                     digest: Some("Bio 101/digests/ch1.md".into()),
+                    heading: None,
                     search: Some("cell".into()),
                 },
                 tick: Vec::new(),

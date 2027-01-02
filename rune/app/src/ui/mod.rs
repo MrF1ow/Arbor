@@ -3,6 +3,7 @@
 
 pub mod first_run;
 pub mod log_drawer;
+pub mod read;
 pub mod search_palette;
 pub mod sidebar;
 pub mod status_pill;
@@ -20,7 +21,7 @@ use rune::{
 use crate::cli::Run;
 use crate::icons;
 use crate::keymap::resolve_global_shortcut;
-use crate::route::Route;
+use crate::route::{ClassTab, Route};
 use crate::scenes;
 use crate::state::State;
 use crate::theme::{
@@ -190,6 +191,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         layers = layers.child(first_run::join_library_overlay(state, &theme));
     }
 
+    if state.read.make_card.open {
+        layers = layers.child(read::make_card_overlay(state, &theme));
+    }
+
     if state.search.open {
         layers = layers.child(search_palette::overlay(state, cx, &theme));
     }
@@ -271,6 +276,12 @@ fn route_view(state: &State, cx: &mut Cx<State>, theme: &Theme) -> El {
         Route::Welcome { add_class, root } => {
             first_run::view(state, cx, theme, *add_class, root.as_deref())
         }
+        Route::Class {
+            root,
+            course,
+            tab: ClassTab::Read { digest, .. },
+            ..
+        } => read::view(state, cx, theme, root, course, digest.as_deref()),
         _ => route_placeholder(state, theme),
     }
 }
