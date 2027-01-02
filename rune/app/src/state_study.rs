@@ -610,11 +610,7 @@ impl State {
 
     pub fn reconcile_cards_session(&mut self, root: &str, course: &str, focus_card: Option<&str>) {
         let Some(deck) = self.cached_flashcard_deck(root, course) else {
-            if let Some(active) = &self.study.cards_active {
-                if active.root == root && active.course == course {
-                    self.study.cards_active = None;
-                }
-            }
+            self.study.cards_active = None;
             return;
         };
         let scope = self.study_scope(root, course);
@@ -707,11 +703,7 @@ impl State {
         focus_question: Option<&str>,
     ) {
         let Some(pack) = self.cached_quiz_pack(root, course) else {
-            if let Some(active) = &self.study.quiz_active {
-                if active.root == root && active.course == course {
-                    self.study.quiz_active = None;
-                }
-            }
+            self.study.quiz_active = None;
             return;
         };
         let scope = self.study_scope(root, course);

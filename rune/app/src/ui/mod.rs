@@ -120,14 +120,20 @@ fn handle_key_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match &state.route {
         Route::Class {
+            root,
+            course,
             tab: ClassTab::Cards { .. },
             ..
         } => {
-            let flipped = state
+            let Some(active) = state
                 .study
                 .cards_active
                 .as_ref()
-                .is_some_and(|a| a.review.flipped);
+                .filter(|a| a.root == *root && a.course == *course)
+            else {
+                return false;
+            };
+            let flipped = active.review.flipped;
             if let Some(action) = resolve_cards_key(ev, ctx, flipped) {
                 return match action {
                     CardsKey::Flip => state.cards_flip(),
@@ -138,14 +144,20 @@ fn handle_key_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Route::Class {
+            root,
+            course,
             tab: ClassTab::Quiz { .. },
             ..
         } => {
-            let submitted = state
+            let Some(active) = state
                 .study
                 .quiz_active
                 .as_ref()
-                .is_some_and(|a| a.review.submitted);
+                .filter(|a| a.root == *root && a.course == *course)
+            else {
+                return false;
+            };
+            let submitted = active.review.submitted;
             if let Some(action) = resolve_quiz_key(ev, ctx, submitted) {
                 return match action {
                     QuizKey::Select(idx) => state.quiz_select(idx),
