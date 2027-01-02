@@ -160,6 +160,20 @@ impl ReadState {
     }
 }
 
+/// Convert a library-relative digest path (`"<course>/digests/foo.md"`) into the
+/// course-relative `"digests/foo.md"` path required by `append_card`.
+pub fn course_relative_digest_path(course: &str, digest_path: &str) -> String {
+    let trimmed = digest_path.trim().replace('\\', "/");
+    let prefix = format!("{}/", course.trim_end_matches('/'));
+    if let Some(rest) = trimmed.strip_prefix(&prefix) {
+        return rest.to_string();
+    }
+    if let Some(idx) = trimmed.find("digests/") {
+        return trimmed[idx..].to_string();
+    }
+    trimmed
+}
+
 /// Extract the file stem slug from a digest path (e.g. `"Bio/digests/lec-01.md"` -> `"lec-01"`).
 pub fn digest_slug_of(path: &str) -> String {
     Path::new(path)
@@ -802,7 +816,7 @@ impl State {
             course: course.to_string(),
             front,
             back,
-            digest: self.read.make_card.digest.clone(),
+            digest: course_relative_digest_path(course, &self.read.make_card.digest),
             heading: self.read.make_card.heading.clone(),
             page: self.read.make_card.page.clone(),
         };
@@ -1181,11 +1195,16 @@ mod tests {
         );
         assert_eq!(fake.calls_to("append_card").len(), 0);
 
-        // Valid save calls append_card and navigates to Cards on the created card.
+        // Valid save calls append_card with course-relative `digests/<file>.md` and navigates to Cards.
         state.read.make_card.front = TextEdit::new("What does glycolysis produce?");
         state.read_save_make_card(root, course);
         assert!(!state.read.make_card.open);
-        assert_eq!(fake.calls_to("append_card").len(), 1);
+        let calls = fake.calls_to("append_card");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].args.get("digest").and_then(|v| v.as_str()),
+            Some("digests/lec-01.md")
+        );
         assert_eq!(
             state.route,
             Route::Class {
