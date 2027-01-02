@@ -568,10 +568,10 @@ impl State {
             Route::Class {
                 root,
                 course,
-                tab: ClassTab::Cards { card, new_deck },
+                tab: ClassTab::Cards { card, .. },
                 ..
             } => {
-                self.ensure_cards_data(&root, &course, card.as_deref(), new_deck);
+                self.ensure_cards_data(&root, &course, card.as_deref(), false);
             }
             Route::Class {
                 root,
