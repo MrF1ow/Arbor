@@ -144,6 +144,7 @@ impl SearchGroupKind {
 
 pub struct SearchState {
     pub open: bool,
+    pub needs_focus: bool,
     pub input: TextEdit,
     pub last_seen_text: String,
     pub debounced_query: String,
@@ -158,6 +159,7 @@ impl Default for SearchState {
     fn default() -> Self {
         Self {
             open: false,
+            needs_focus: false,
             input: TextEdit::new(""),
             last_seen_text: String::new(),
             debounced_query: String::new(),
@@ -524,11 +526,13 @@ impl State {
 
     pub fn open_search(&mut self) {
         self.search.open = true;
+        self.search.needs_focus = true;
         self.status_menu_open = false;
     }
 
     pub fn close_search(&mut self) {
         self.search.open = false;
+        self.search.needs_focus = false;
         self.search.debounce_due = None;
     }
 
@@ -1162,6 +1166,11 @@ impl State {
                 self.apply_event(ev);
             }
             changed = true;
+        }
+
+        if self.search.open && self.search.needs_focus {
+            self.search.needs_focus = false;
+            tx.focus_when_shown("search-palette-input", false);
         }
 
         if self.search.open && self.search.input.text != self.search.last_seen_text {

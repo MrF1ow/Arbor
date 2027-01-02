@@ -22,6 +22,7 @@ pub fn overlay(state: &State, _cx: &mut Cx<State>, theme: &Theme) -> El {
 
     let input = text_input(&state.search.input, TextStyle::new(14.0, 400.0))
         .key("search-palette-input")
+        .autofocus()
         .grow(1.0)
         .color(theme.foreground)
         .placeholder(

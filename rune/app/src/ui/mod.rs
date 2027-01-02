@@ -79,7 +79,12 @@ fn handle_key_capture(state: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         .is_some_and(|k| k.ends_with("-input") || k.contains("text-input"));
     let ctx = state.shortcut_context(typing);
     if let Some(shortcut) = resolve_global_shortcut(ev, ctx, state.search.open) {
-        return state.apply_shortcut(shortcut);
+        let handled = state.apply_shortcut(shortcut);
+        if state.search.open && state.search.needs_focus {
+            state.search.needs_focus = false;
+            tx.focus_when_shown("search-palette-input", false);
+        }
+        return handled;
     }
     false
 }
