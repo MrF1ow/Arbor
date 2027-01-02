@@ -254,6 +254,7 @@ pub struct State {
     pub search: SearchState,
     pub courses_by_root: Vec<(String, String, Vec<String>)>,
     pub read: ReadState,
+    pub study: crate::state_study::StudyUiState,
 
     /// Answers of background calls, applied on the next frame.
     pub landings: Landings,
@@ -399,6 +400,7 @@ impl State {
             search: SearchState::default(),
             courses_by_root: Vec::new(),
             read: ReadState::default(),
+            study: crate::state_study::StudyUiState::default(),
             landings: Landings::default(),
             workspace: WorkspaceState::default(),
             today_override: None,
@@ -649,16 +651,57 @@ impl State {
         self.workspace.row_menu = None;
         self.workspace.exam_calendar = None;
         self.workspace.exam_error = false;
-        if let Route::Class {
-            root,
-            course,
-            tab: ClassTab::Read {
-                digest, heading, ..
-            },
-            ..
-        } = self.route.clone()
-        {
-            self.ensure_read_data(&root, &course, digest.as_deref(), heading.as_deref());
+        if !matches!(
+            self.route,
+            Route::Class {
+                tab: ClassTab::Cards { .. },
+                ..
+            }
+        ) {
+            self.study.cards_flushing_for = None;
+        }
+        if !matches!(
+            self.route,
+            Route::Class {
+                tab: ClassTab::Quiz { .. },
+                ..
+            }
+        ) {
+            self.study.quiz_flushing_for = None;
+        }
+        match self.route.clone() {
+            Route::Class {
+                root,
+                course,
+                tab: ClassTab::Read {
+                    digest, heading, ..
+                },
+                ..
+            } => {
+                self.ensure_read_data(&root, &course, digest.as_deref(), heading.as_deref());
+            }
+            Route::Class {
+                root,
+                course,
+                tab: ClassTab::Cards { card, new_deck },
+                ..
+            } => {
+                self.study.quiz_flushing_for = None;
+                self.ensure_cards_data(&root, &course, card.as_deref(), new_deck);
+            }
+            Route::Class {
+                root,
+                course,
+                tab: ClassTab::Quiz { question },
+                ..
+            } => {
+                self.study.cards_flushing_for = None;
+                self.ensure_quiz_data(&root, &course, question.as_deref());
+            }
+            _ => {
+                self.study.cards_flushing_for = None;
+                self.study.quiz_flushing_for = None;
+            }
         }
         self.ensure_route_data();
         if returning_to_today && !self.configured_roots().is_empty() {
@@ -820,6 +863,7 @@ impl State {
             || self.review.is_some()
             || self.conflict.is_some()
             || self.build_full.is_some()
+            || self.study.restart_confirm.is_some()
             || self.workspace.rename.is_some()
             || self.workspace.sheet_open
             || self.remove_library_target.is_some()
@@ -878,6 +922,10 @@ impl State {
             }
             ShellShortcut::Escape => {
                 if self.escape_class_layers() {
+                    return true;
+                }
+                if self.study.restart_confirm.is_some() {
+                    self.close_restart_confirm();
                     return true;
                 }
                 if self.read.make_card.open {
@@ -1330,6 +1378,19 @@ impl State {
                 self.push_log(format!("grade dropped: {message}"));
                 self.push_toast(ToastVariant::Warning, message, Some(ToastAction::ViewLog));
             }
+            CoreEvent::GradesChanged {
+                root,
+                course,
+                unsaved,
+                oldest_failed_at,
+            } => {
+                self.apply_grades_changed(
+                    root.display().to_string(),
+                    course,
+                    unsaved,
+                    oldest_failed_at,
+                );
+            }
             CoreEvent::AutoNamed {
                 root,
                 moves,
@@ -1372,6 +1433,9 @@ impl State {
         }
 
         if self.poll_class(tx) {
+            changed = true;
+        }
+        if self.poll_study(tx) {
             changed = true;
         }
 

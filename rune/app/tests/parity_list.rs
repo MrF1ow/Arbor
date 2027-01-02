@@ -45,6 +45,16 @@ const SCENES: &[&str] = &[
     "build-full",
     "sync-conflict",
     "sync-conflict-banner",
+    "flashcards",
+    "flashcards-dark",
+    "flashcards-flipped",
+    "flashcards-flipped-dark",
+    "quiz",
+    "quiz-dark",
+    "quiz-answered",
+    "quiz-answered-dark",
+    "no-deck",
+    "no-deck-dark",
 ];
 
 const INVENTORY: &str = "# Inventory\nProse with a number, 3. not an item.\n\n\

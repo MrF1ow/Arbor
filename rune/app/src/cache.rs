@@ -651,6 +651,7 @@ mod tests {
             "join_library",
             "library_set_members",
             "library_set_provider",
+            "anki",
         ];
         let table: BTreeSet<&str> = arbor_core::api::FUNCTIONS.iter().map(|f| f.name).collect();
         let reads: BTreeSet<&str> = READ_FUNCTIONS.iter().copied().collect();

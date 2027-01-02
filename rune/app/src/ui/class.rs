@@ -58,6 +58,8 @@ pub fn view(
             read::view(state, cx, theme, root, course, digest.as_deref())
         }
         ClassTab::Overview => overview::view(state, theme, root, course),
+        ClassTab::Cards { .. } => crate::ui::cards::view(state, theme, root, course),
+        ClassTab::Quiz { .. } => crate::ui::quiz::view(state, theme, root, course),
         _ => route_placeholder(state, theme),
     };
     let mut main = col().key("workspace-main").grow(1.0).w(0.0).h_full();

@@ -51,8 +51,8 @@ proof name must match a `fn` under `rune/` or a scene.
 | U2.16 | No digests yet | P6 | u2_16_read_empty_digests_state |
 | U2.17 | Read | P6 | class-read, class-read-dark, u2_17_read_loads_digest_chips_concepts_stats_and_links, u2_17_read_progress_restores_and_writes_forward_only_throttled, u2_17_read_selection_toolbar_make_card_and_ask_about_this, u2_17_read_long_250_block_document_selection_and_block_keys, core_backend_read_markdown_and_reading_state_on_scratch_library |
 | U2.18 | Overview | P6 | class-overview, class-overview-dark, u2_18_overview_loads_and_saves_the_exam_date_and_plan_ticks |
-| U2.19 | Cards | P8 | pending |
-| U2.20 | Quiz | P8 | pending |
+| U2.19 | Cards | P8 | flashcards, flashcards-dark, flashcards-flipped, flashcards-flipped-dark, no-deck, no-deck-dark, u2_19_cards_flip_grade_modes_sessions_restart_and_anki_export, core_backend_scratch_library_exports_anki_from_cards |
+| U2.20 | Quiz | P8 | quiz, quiz-dark, quiz-answered, quiz-answered-dark, u2_20_quiz_select_submit_score_navigation_and_restart |
 | U2.21 | Map | P10 | pending |
 | U2.22 | Ask | P9 | pending |
 | U2.23 | Jobs | P7 | jobs, jobs-dark, u2_23_jobs_filter_select_cancel_and_copy_log, core_backend_jobs_on_scratch_library |
@@ -65,8 +65,8 @@ proof name must match a `fn` under `rune/` or a scene.
 | U2.30 | Settings › Sync | P11 | pending |
 | U2.31 | Settings › Shortcuts | P11 | pending |
 | U3.1 | Global keys | P4 | global_shortcuts_match_u3_1, typing_and_modal_guards_follow_b40, escape_closes_search_status_menu_and_mobile_sidebar_in_order |
-| U3.2 | Cards keys | P8 | pending |
-| U3.3 | Quiz keys | P8 | pending |
+| U3.2 | Cards keys | P8 | u3_2_cards_keys_flip_navigate_grade_and_respect_guards |
+| U3.3 | Quiz keys | P8 | u3_3_quiz_keys_select_submit_advance_navigate_and_respect_guards |
 | U3.4 | Map keys | P10 | pending |
 | U3.5 | Composer keys | P9 | pending |
 | U3.6.1 | Range box Enter and Esc | P7 | u3_6_1_range_box_enter_moves_on_then_confirms_and_esc_cancels |
@@ -105,7 +105,7 @@ proof name must match a `fn` under `rune/` or a scene.
 | U5.4.7 | A naming call keeps the watch window only when it moved a file | P3 | an_auto_name_that_moved_nothing_takes_its_own_window_back |
 | U5.5 | Job-finished refresh | P5 | u5_5_job_finished_refreshes_only_owning_library_today, o4_core_backend_job_finished_in_library_a_refreshes_only_a_today |
 | U5.6 | The chat runner | P9 | pending |
-| U5.7 | The grade queue | P8 | pending |
+| U5.7 | The grade queue | P8 | u5_7_grade_queue_unsaved_badge_retry_drop_toast_and_today_refresh |
 | U5.8.1 | The provider is the library's override, else the shared library's, else the settings', with the model that goes with it | P3 | the_choice_is_the_override_then_the_librarys_provider_then_the_settings_each_missing_empty_or_unreadable, with_no_provider_a_job_runs_with_the_override_then_the_librarys_provider_then_the_settings_after_a_check, the_provider_goes_with_the_model_of_that_provider_and_never_the_settings_model |
 | U5.8.2 | An Update or a study job checks sign-in first, and a signed-out provider fails it with the signed-out text | P3 | a_provider_that_is_signed_out_or_whose_check_failed_starts_nothing_and_fails_as_auth_with_v063s_text |
 | U5.8.3 | A chat checks sign-in first, and a signed-out provider fails it with the signed-out text, which the log also holds | P3 | a_provider_that_is_signed_out_is_auth_with_v063s_text_and_the_place_is_free_after, a_chat_for_a_signed_out_provider_fails_as_auth_and_the_log_says_the_signed_out_text |
