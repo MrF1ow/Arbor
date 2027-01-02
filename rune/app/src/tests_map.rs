@@ -312,4 +312,16 @@ fn map_reveal_pan_delta_moves_offscreen_pills_into_view() {
         reveal_pan_delta([-30.0, -10.0], [80.0, 23.0], vp, 16.0),
         [46.0, 26.0]
     );
+
+    // Navigating to Map with a concept param (e.g. from Read concept chip) queues reveal.
+    let (mut state, _) = map_state_with_fake();
+    state.navigate(Route::Class {
+        root: ROOT.to_string(),
+        course: COURSE.to_string(),
+        tab: ClassTab::Map {
+            concept: Some("pyruvate".to_string()),
+        },
+        tick: vec![],
+    });
+    assert_eq!(state.map.pending_reveal.as_deref(), Some("pyruvate"));
 }

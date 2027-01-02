@@ -27,7 +27,6 @@ pub struct MapUiState {
     pub zoom: ZoomPan,
     pub canvas_width: f64,
     pub canvas_viewport: (f32, f32),
-    pub fit_class_key: Option<(String, String)>,
     pub pending_reveal: Option<String>,
     pub generating: bool,
     pub model_hint: Option<String>,
@@ -39,7 +38,6 @@ impl Default for MapUiState {
             zoom: ZoomPan::new(),
             canvas_width: DEFAULT_CANVAS_WIDTH,
             canvas_viewport: (DEFAULT_CANVAS_WIDTH as f32, 420.0),
-            fit_class_key: None,
             pending_reveal: None,
             generating: false,
             model_hint: None,
@@ -116,7 +114,10 @@ pub fn concept_row_title(node: &ConceptNode) -> String {
 
 impl State {
     /// Fetches `concepts.json`, `citations.json`, and staleness for the Map screen.
-    pub fn ensure_map_data(&mut self, root: &str, course: &str, _concept_param: Option<&str>) {
+    pub fn ensure_map_data(&mut self, root: &str, course: &str, concept_param: Option<&str>) {
+        if let Some(id) = concept_param {
+            self.map.pending_reveal = Some(id.to_string());
+        }
         self.fetch(QueryKey::StudyJson {
             root: root.to_string(),
             course: course.to_string(),
@@ -273,12 +274,32 @@ impl State {
         }
     }
 
-    /// Drains any deferred Map canvas viewport work (reveal selected pill) during `State::poll`.
+    /// Drains any deferred Map canvas viewport work (reveal selected pill) once the graph is ready.
     pub fn poll_map(&mut self, tx: &mut Tx) -> bool {
-        if let Some(id) = self.map.pending_reveal.take() {
-            return self.map_reveal_concept(&id, tx);
+        let Some(id) = self.map.pending_reveal.clone() else {
+            return false;
+        };
+        let Route::Class {
+            root,
+            course,
+            tab: ClassTab::Map { .. },
+            ..
+        } = &self.route
+        else {
+            self.map.pending_reveal = None;
+            return false;
+        };
+        match self.map_graph_status(root, course) {
+            MapGraphStatus::Loading => false,
+            MapGraphStatus::Missing => {
+                self.map.pending_reveal = None;
+                false
+            }
+            MapGraphStatus::Ready(_) => {
+                self.map.pending_reveal = None;
+                self.map_reveal_concept(&id, tx)
+            }
         }
-        false
     }
 
     /// Opens a concept source digest in Read, jumping to its heading if present.
