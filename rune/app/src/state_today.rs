@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use arbor_core::api::courses::{CourseMetas, ReadCourseMetaArgs, SetCourseMetaArgs};
 use arbor_core::api::digests::{DigestInfo, ListDigestsArgs, ReadReadingStateArgs, ReadingEntry};
+use arbor_core::api::jobs::ListJobsArgs;
 use arbor_core::api::library::{
     CreateCourseArgs, InitArborDbArgs, InitKnowledgeRepoArgs, LibraryShow, LibraryShowArgs,
     ListCoursesArgs, StartFolderWatchArgs,
@@ -19,7 +20,7 @@ use rune::TextEdit;
 
 use crate::cache::{QueryKey, QueryValue};
 use crate::route::{ClassTab, Route};
-use crate::state::{configured_roots, State, ToastAction, ToastVariant};
+use crate::state::{configured_roots, LiveJob, State, ToastAction, ToastVariant};
 use crate::today_model::{
     continue_reading, format_today_now, library_name_for_root, merge_today, review_order,
     ContinueItem, ContinueSource, TodaySummary, CONTINUE_READING_LIMIT,
@@ -595,6 +596,7 @@ impl State {
         }
 
         self.settings = Some(next);
+        self.restore_live_jobs_for_root(root);
         self.library_switch.history.push(root.to_string());
         self.cache.invalidate(&QueryKey::Settings {});
         self.ensure_today_loaded();
@@ -606,6 +608,34 @@ impl State {
         self.standing_failure = None;
         self.pending_file_count = 0;
         self.last_finished_at = None;
+    }
+
+    fn restore_live_jobs_for_root(&mut self, root: &str) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(jobs) = backend.list_jobs(ListJobsArgs {
+            root: root.to_string(),
+            limit: Some(20),
+        }) else {
+            return;
+        };
+        for job in jobs {
+            if matches!(job.status.as_str(), "running" | "queued")
+                && !self.live_jobs.iter().any(|existing| existing.id == job.id)
+            {
+                self.live_jobs.push(LiveJob {
+                    id: job.id,
+                    root: root.to_string(),
+                    course: job.course,
+                    kind: job.trigger_kind,
+                    queued: job.status == "queued",
+                    step: None,
+                    completed: None,
+                    total: None,
+                });
+            }
+        }
     }
 
     /// Activates a newly chosen Knowledge folder (First run "Choose folder…" / status pill):
