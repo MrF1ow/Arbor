@@ -1184,11 +1184,16 @@ def test_a_session_git_tracks_is_refused_and_abort_leaves_a_clean_library(
     sync_root(b)
     resolve_conflict(b, "leaf.md", "mine")
     if name != SESSION:
-        # One file under two names, as on a disk that ignores letter case.
-        (b / name).unlink(missing_ok=True)
-        (b / name).hardlink_to(b / SESSION)
+        if (b / name).exists() and (b / name).samefile(b / SESSION):
+            # Case-insensitive disk: rename in place so git records `name`'s case.
+            (b / SESSION).rename(b / name)
+        else:
+            # One file under two names, as on a disk that ignores letter case.
+            (b / name).unlink(missing_ok=True)
+            (b / name).hardlink_to(b / SESSION)
     _run_git(b, "add", "-f", name)
     _run_git(b, "commit", "-m", "a session")
+    assert name in _run_git(b, "ls-files").stdout.splitlines()
     with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):
         continue_sync(b)
     with pytest.raises(SyncConflictError, match="saved sync conflict can't be used"):

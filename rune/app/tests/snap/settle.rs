@@ -34,8 +34,9 @@ pub fn judge(run: &Output, png: &Path, allow: bool) -> Settled {
     assert!(!png.exists(), "a snap that fails writes no PNG");
     let stderr = String::from_utf8_lossy(&run.stderr);
     let error = stderr
-        .trim()
-        .strip_prefix("arbor-rune: ")
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("arbor-rune: "))
         .unwrap_or(stderr.trim());
     // the same test Rune's `skip_test_without_gpu_with` applies, without its skip line
     if allow && rune::gpu::is_missing_adapter_error(error) {

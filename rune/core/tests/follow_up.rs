@@ -1392,3 +1392,25 @@ fn flashcards_that_wait_for_their_sign_in_check_are_not_started_when_the_setting
     rig.cgo.signal(WAIT);
     rig.assert_started_only(&[]);
 }
+
+#[test]
+fn an_event_that_arrives_while_a_follow_up_waits_for_its_helper_is_handled_after_it() {
+    let rig = start(Choice::default());
+    rig.mark("hold-check");
+    rig.update("Bio", 1);
+    // Bio's follow-up helper is held at its sign-in check, so the follow-up thread is waiting in
+    // `job_ended` for its answer.
+    rig.cstarted.wait(WAIT);
+    // Chem's Update ends while Bio's helper is still held: its event must be kept in the backlog
+    // and handled once Bio's helper returns.
+    rig.update("Chem", 2);
+    rig.cgo.signal(WAIT);
+    let mut skills = rig.wait_skills(4);
+    skills.sort();
+    assert_eq!(
+        skills,
+        ["flashcards:Bio", "flashcards:Chem", "quiz:Bio", "quiz:Chem"]
+    );
+    rig.settle();
+    assert_eq!(rig.lines(), vec![]);
+}
