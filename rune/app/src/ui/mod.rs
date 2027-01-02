@@ -355,6 +355,9 @@ fn route_view(state: &State, cx: &mut Cx<State>, theme: &Theme) -> El {
             root, course, tab, ..
         } => class::view(state, cx, theme, root, course, tab),
         Route::Jobs { .. } => jobs::view(state, theme),
+        Route::Ask(_) if state.configured_roots().is_empty() => {
+            first_run::view(state, cx, theme, false, None)
+        }
         Route::Ask(_) => ask::library_view(state, theme),
         _ => route_placeholder(state, theme),
     }
