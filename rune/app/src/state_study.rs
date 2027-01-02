@@ -930,6 +930,14 @@ impl State {
         );
     }
 
+    /// Synchronously submit any queued flashcard grades to Core before quit so Core's shutdown
+    /// flush persists every grade the user made.
+    pub fn flush_pending_grades_sync(&mut self) {
+        while let Some(args) = self.study.pending_grades.pop_front() {
+            let _ = self.backend.study_progress(args);
+        }
+    }
+
     pub fn cards_open_next_review_class(&mut self, next: NextReviewClass) {
         if let Err(msg) = self.switch_active_root(&next.root) {
             self.push_toast(ToastVariant::Error, msg, None);

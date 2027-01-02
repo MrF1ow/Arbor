@@ -1531,6 +1531,7 @@ impl State {
     /// and returns the `Arc<Core>` for background `shutdown()`.
     pub fn prepare_graceful_quit(&mut self) -> Option<Arc<Core>> {
         self.flush_pending_reading_save(true);
+        self.flush_pending_grades_sync();
         if let Some(core) = self.core.as_ref() {
             core.begin_quit();
         }
@@ -1542,6 +1543,7 @@ impl State {
 
     /// D35 fast quit (e.g. OS logout/shutdown when `on_quit_cleanup` is bypassed).
     pub fn quit_immediately(&mut self) {
+        self.flush_pending_grades_sync();
         if let Some(err) = self.ui_state.flush_now() {
             eprintln!("arbor-rune: {err}");
         }
