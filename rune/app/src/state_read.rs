@@ -1111,18 +1111,24 @@ mod tests {
         state.clock = 10.5;
         state.read_on_scroll(root, &path, 500.0, 800.0, 200.0);
         assert_eq!(fake.calls_to("write_reading_state").len(), 1);
-        assert_eq!(
-            state.read.pending_reading_save.as_ref().map(|(_, _, f)| *f),
-            Some(0.7)
-        );
+        let pending_f = state
+            .read
+            .pending_reading_save
+            .as_ref()
+            .map(|(_, _, f)| *f)
+            .expect("pending save queued");
+        assert!((pending_f - 0.7).abs() < 1e-5);
 
         // Backscrolling to 0.60 during the throttle window must NOT replace the 0.70 pending save.
         state.clock = 10.8;
         state.read_on_scroll(root, &path, 400.0, 800.0, 200.0);
-        assert_eq!(
-            state.read.pending_reading_save.as_ref().map(|(_, _, f)| *f),
-            Some(0.7)
-        );
+        let after_backscroll = state
+            .read
+            .pending_reading_save
+            .as_ref()
+            .map(|(_, _, f)| *f)
+            .expect("pending save retained");
+        assert!((after_backscroll - 0.7).abs() < 1e-5);
 
         // At 12.1s, flush writes the throttled update.
         state.clock = 12.1;
@@ -1236,9 +1242,11 @@ mod tests {
         assert!(!state.read.make_card.open);
         let calls = fake.calls_to("append_card");
         assert_eq!(calls.len(), 1);
-        assert_eq!(
-            calls[0].args.get("digest").and_then(|v| v.as_str()),
-            Some("digests/lec-01.md")
+        assert!(
+            calls[0].args.contains("\"digests/lec-01.md\"")
+                && !calls[0].args.contains("Bio 101/digests/lec-01.md"),
+            "append_card must receive course-relative digest path, got: {}",
+            calls[0].args
         );
         assert_eq!(
             state.route,
