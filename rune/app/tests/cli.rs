@@ -33,7 +33,7 @@ fn a_known_flag_without_its_value_gets_exit_2() {
 #[test]
 fn an_argument_that_would_open_a_window_gets_the_usage_and_exit_2() {
     for (args, want) in [
-        (&["--snap=out.png"][..], "unknown flag --snap=out.png"),
+        (&["--", "--snap", "out.png"][..], "unknown flag --snap"),
         (&["out.png"], "unexpected argument out.png"),
         (&["--theme", "dark"], "would open a window"),
     ] {

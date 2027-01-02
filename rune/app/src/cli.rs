@@ -2,8 +2,8 @@
 //! (`--snap`, `--script`, `--tree` and the rest of Rune's headless set) or `--help`. Everything else is
 //! refused with the usage and exit 2, before a window can open.
 //!
-//! The judge is Rune's own parser, not a copy of it: a copy drifts (a hand-made one let `--snap=out.png`,
-//! `out.png` and `--theme dark` through to a real window). A build without Rune's `tooling` (a
+//! The judge is Rune's own parser, not a copy of it: a copy drifts (a hand-made one let `out.png`
+//! and `--theme dark` through to a real window). A build without Rune's `tooling` (a
 //! release build made without `-F tooling`) has no parser to ask, and there every argument is refused.
 
 use rune::tooling::{dev_tooling_enabled, flags, Args, FlagValue, StartError};
@@ -106,9 +106,14 @@ mod tests {
             (&["-h"], Ok(Run::Help)),
             // `--help` ends the parse before the rest is read: Rune prints its help and no window opens
             (&["--snap=a.png", "--help"], Ok(Run::Help)),
-            // the `--flag=value` form is no Rune flag, so Rune would run it as a windowed app
-            (&["--snap=a.png"], Err("unknown flag --snap=a.png")),
-            (&["--help=x"], Err("unknown flag --help=x")),
+            // Rune accepts `--flag=value` and `--rune-*` aliases, and rejects inline values on switches
+            (&["--snap=a.png"], Ok(Run::Headless)),
+            (&["--rune-snap", "a.png"], Ok(Run::Headless)),
+            (&["--help=x"], Err("--help does not take a value")),
+            // `--` ends Rune's flag parse and forwards the rest to `extra`, which Arbor refuses
+            (&["--", "--snap", "a.png"], Err("unknown flag --snap")),
+            // a following flag is not consumed as a required flag's value
+            (&["--snap", "--tree", "t.json"], Err("--snap needs a value")),
             // a positional argument, and a Rune flag that doesn't make the run headless
             (&["out.png"], Err("unexpected argument out.png")),
             (

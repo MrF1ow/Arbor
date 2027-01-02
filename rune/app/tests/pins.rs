@@ -174,14 +174,14 @@ fn lock_forms_table() {
             "[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"{registry}\"\n\n"
         )
     };
-    let ok_src = format!("git+{REPO}?rev={REV}#dd6fc49dd0562c10a1b0091bdb699df726138e36");
+    let ok_src = format!("git+{REPO}?rev={REV}#c20a856f3f91e8344a0a6bc63214376fc182a825");
     let cases: Vec<(&str, String, Option<&str>)> = vec![
         ("rune crates at the pinned rev", format!("version = 4\n\n{}{}", pkg("rune", &ok_src), pkg("rune-core", &ok_src)), None),
         ("a registry crate", format!("version = 4\n\n{}", pkg("serde", "registry+https://github.com/rust-lang/crates.io-index")), None),
         ("a second rev", format!("version = 4\n\n{}", pkg("rune", &format!("git+{REPO}?rev=0123abcd#0123abcdeadbeef"))), Some("rev")),
         ("a locked commit that is not the pinned rev", format!("version = 4\n\n{}", pkg("rune", &format!("git+{REPO}?rev={REV}#0123abcdeadbeef"))), Some("rev")),
-        ("another git URL", format!("version = 4\n\n{}", pkg("evil", "git+https://example.com/evil?rev=dd6fc49d#dd6fc49dd0562c10a1b0091bdb699df726138e36")), Some("git")),
-        ("a branch source", format!("version = 4\n\n{}", pkg("rune", &format!("git+{REPO}?branch=main#dd6fc49dd0562c10a1b0091bdb699df726138e36"))), Some("rev")),
+        ("another git URL", format!("version = 4\n\n{}", pkg("evil", "git+https://example.com/evil?rev=c20a856f#c20a856f3f91e8344a0a6bc63214376fc182a825")), Some("git")),
+        ("a branch source", format!("version = 4\n\n{}", pkg("rune", &format!("git+{REPO}?branch=main#c20a856f3f91e8344a0a6bc63214376fc182a825"))), Some("rev")),
         // the locked version of a member's direct registry dependency has to be a listed major
         ("a member's dependency locked at a listed major", format!("version = 4\n\n{}{}", member(&["serde"]), versioned("serde", "1.0.200")), None),
         ("a member's 0.x dependency at the listed minor", format!("version = 4\n\n{}{}", member(&["toml"]), versioned("toml", "0.8.19")), None),
@@ -200,7 +200,7 @@ fn lock_forms_table() {
         ("a member's dependency named with another source", format!("version = 4\n\n{}{}{}", member(&["serde 0.0.1 (sparse+https://index.example.com/)"]), versioned("serde", "0.0.1"), pkg("serde", "sparse+https://index.example.com/")), Some("neither crates.io")),
         ("a source the member does not depend on is not judged", format!("version = 4\n\n{}{}{}", member(&["serde"]), versioned("serde", "1.0.200"), pkg("evil", "sparse+https://index.example.com/")), None),
         ("a member's dependency on the pinned Rune repo", format!("version = 4\n\n{}{}", member(&["rune"]), pkg("rune", &ok_src)), None),
-        ("a member's dependency on another git URL", format!("version = 4\n\n{}{}", member(&["evil"]), pkg("evil", "git+https://example.com/evil?rev=dd6fc49d#dd6fc49dd0562c10a1b0091bdb699df726138e36")), Some("git source")),
+        ("a member's dependency on another git URL", format!("version = 4\n\n{}{}", member(&["evil"]), pkg("evil", "git+https://example.com/evil?rev=c20a856f#c20a856f3f91e8344a0a6bc63214376fc182a825")), Some("git source")),
         ("an unused patch", "version = 4\n\n[[patch.unused]]\nname = \"serde\"\nversion = \"1.0.0\"\n".to_string(), Some("patch")),
     ];
     let mut wrong = Vec::new();

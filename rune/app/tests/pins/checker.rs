@@ -2,7 +2,7 @@
 //! `Cargo.toml` and of `Cargo.lock`.
 
 pub const REPO: &str = "https://github.com/anomalyco/rune";
-pub const REV: &str = "dd6fc49d";
+pub const REV: &str = "c20a856f";
 /// The one registry a locked crate may come from, as Cargo writes it in `Cargo.lock`.
 pub const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 

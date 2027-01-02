@@ -37,6 +37,6 @@ cargo test --workspace
 
 ## Pins
 
-- Every Rune crate comes from `https://github.com/anomalyco/rune` at one rev, `dd6fc49d`. Moving it is a PR of its own.
+- Every Rune crate comes from `https://github.com/anomalyco/rune` at one rev, `c20a856f`. Moving it is a PR of its own.
 - A direct dependency has to be on `app/tests/approved-crates.txt` (`<name> <major>`) or come from that rev. `cargo test -p arbor-rune --test pins` refuses a second rev, an unlisted crate, a `[patch]` or `[replace]` section and any other git URL.
 - Toolchain: Rust 1.99.1 (`rust-toolchain.toml`).
