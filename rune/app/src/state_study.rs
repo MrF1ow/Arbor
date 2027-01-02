@@ -845,6 +845,28 @@ impl State {
             active.review.advance_after_grade(mode, grade);
             became_empty_due = mode == DeckMode::Due && active.review.is_empty();
         }
+        // Keep the cached due-ids list in sync so Restart or scope changes do not bring back
+        // already-graded cards before the next backend due fetch.
+        let due_key = QueryKey::StudyProgress {
+            root: root.clone(),
+            course: course.clone(),
+            action: "due".into(),
+        };
+        if let Some(Ok(QueryValue::StudyProgress(StudyProgress::Due(existing)))) =
+            self.cache.get(&due_key).cloned()
+        {
+            let mut updated = existing;
+            updated.due_ids = apply_grade_to_due_ids(&updated.due_ids, &card.id, grade);
+            updated.due_count = updated.due_ids.len() as u64;
+            self.cache.invalidate(&due_key);
+            if let Some(tok) = self.cache.ensure(&due_key) {
+                self.cache.land(
+                    &due_key,
+                    tok,
+                    Ok(QueryValue::StudyProgress(StudyProgress::Due(updated))),
+                );
+            }
+        }
         self.save_active_cards();
 
         let digest = card.source.as_ref().map(|s| s.digest.clone());
