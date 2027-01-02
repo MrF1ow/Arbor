@@ -837,10 +837,22 @@ impl State {
         }
         self.settings = Some(settings);
 
-        if let Err(msg) = self.switch_active_root(&joined.path) {
-            self.join_dialog.busy = false;
-            self.join_dialog.error = Some(msg);
-            return;
+        let switched = match self.switch_active_root(&joined.path) {
+            Ok(switched) => switched,
+            Err(msg) => {
+                self.join_dialog.busy = false;
+                self.join_dialog.error = Some(msg);
+                return;
+            }
+        };
+        if !switched {
+            let _ = backend.init_arbor_db(InitArborDbArgs {
+                root: joined.path.clone(),
+            });
+            let _ = backend.start_folder_watch(StartFolderWatchArgs {
+                root: joined.path.clone(),
+            });
+            self.handle_files_changed(&joined.path);
         }
 
         self.join_dialog.close();
