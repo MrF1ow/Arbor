@@ -336,6 +336,27 @@ fn map_reveal_pan_delta_moves_offscreen_pills_into_view() {
     state.ensure_map_data(ROOT, COURSE, Some("pyruvate"));
     assert_eq!(state.map.pending_reveal, None);
 
+    // Leaving Map and reopening the same concept from Read re-queues reveal.
+    state.navigate(Route::Class {
+        root: ROOT.to_string(),
+        course: COURSE.to_string(),
+        tab: ClassTab::Read {
+            digest: None,
+            heading: None,
+            search: None,
+        },
+        tick: vec![],
+    });
+    state.navigate(Route::Class {
+        root: ROOT.to_string(),
+        course: COURSE.to_string(),
+        tab: ClassTab::Map {
+            concept: Some("pyruvate".to_string()),
+        },
+        tick: vec![],
+    });
+    assert_eq!(state.map.pending_reveal.as_deref(), Some("pyruvate"));
+
     // Switching to another class resets the canvas ZoomPan state and tracks the new class.
     state.ensure_map_data(ROOT, "Chemistry 101", None);
     assert_eq!(

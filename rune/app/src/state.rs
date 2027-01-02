@@ -619,6 +619,15 @@ impl State {
             });
             self.ui_state.mark_dirty(self.clock);
         }
+        if !matches!(
+            route,
+            Route::Class {
+                tab: ClassTab::Map { .. },
+                ..
+            }
+        ) {
+            self.map.last_revealed_concept = None;
+        }
         let was_today = matches!(self.route, Route::Today);
         let was_read = matches!(
             self.route,
