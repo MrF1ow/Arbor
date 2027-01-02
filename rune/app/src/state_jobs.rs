@@ -52,7 +52,7 @@ pub struct ReviewRow {
 
 impl ReviewRow {
     fn new(source: PendingSource) -> Self {
-        let ranges = TextEdit::new(&format_ranges(&source.suggested_ranges));
+        let ranges = TextEdit::new(format_ranges(&source.suggested_ranges));
         Self { source, ranges }
     }
 

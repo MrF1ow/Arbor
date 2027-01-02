@@ -329,7 +329,7 @@ pub fn decorate_page_sentinels(
     dec
 }
 
-fn read_kit(theme: &Theme) -> Kit {
+pub(super) fn read_kit(theme: &Theme) -> Kit {
     let mut kit = Kit::neutral(theme.dark);
     kit.c.page = theme.background;
     kit.c.bg_base = theme.card;
@@ -707,13 +707,8 @@ fn empty_digests_view(theme: &Theme, root: &str, course: &str) -> El {
                         .fill(theme.primary)
                         .hover(theme.primary_hover)
                         .cursor(Cursor::Pointer)
-                        .on_press(move |s: &mut State| {
-                            s.navigate(Route::Class {
-                                root: root_c.clone(),
-                                course: course_c.clone(),
-                                tab: ClassTab::Overview,
-                                tick: Vec::new(),
-                            });
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            s.pick_files(&root_c, &course_c, tx);
                         })
                         .child(icon(&icons::PLUS, 14.0).color(theme.primary_foreground))
                         .child(

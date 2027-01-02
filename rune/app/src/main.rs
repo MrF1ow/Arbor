@@ -18,6 +18,7 @@ mod review;
 mod route;
 mod runtime;
 mod scenes;
+mod scenes_class_jobs;
 mod state;
 mod state_class;
 mod state_jobs;

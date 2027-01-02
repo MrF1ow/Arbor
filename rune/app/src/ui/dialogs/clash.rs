@@ -35,12 +35,25 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
                 d.confirming = false;
             }
         });
-        let go = button(theme, "clash-replace", "Replace and import", Tone::Danger, ok, |s, _| {
-            s.confirm_clash()
-        });
+        let go = button(
+            theme,
+            "clash-replace",
+            "Replace and import",
+            Tone::Danger,
+            ok,
+            |s, _| s.confirm_clash(),
+        );
         let title = "Replace this lecture?";
         let foot = foot.child(back).child(go);
-        return Some(dialog(theme, "clash-confirm", 480.0, title, body, foot, |_| {}));
+        return Some(dialog(
+            theme,
+            "clash-confirm",
+            480.0,
+            title,
+            body,
+            foot,
+            |_| {},
+        ));
     }
     let mut list = col()
         .key("clash-list")
@@ -71,11 +84,17 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
                 let (pick, path) = (*pick, check.path.clone());
                 let off = reason.is_some();
                 let key = format!("clash-{at}-{}", pick.label());
-                let option = chip(theme, key, pick.label().into(), pick == model.pick, move |s| {
-                    if let Some(d) = s.clash.as_mut().filter(|_| !off) {
-                        d.picks.insert(path.clone(), pick);
-                    }
-                });
+                let option = chip(
+                    theme,
+                    key,
+                    pick.label().into(),
+                    pick == model.pick,
+                    move |s| {
+                        if let Some(d) = s.clash.as_mut().filter(|_| !off) {
+                            d.picks.insert(path.clone(), pick);
+                        }
+                    },
+                );
                 picks = picks.child(if off { option.opacity(0.5) } else { option });
                 reasons.extend(reason.filter(|r| !reasons.contains(r)));
             }
@@ -87,17 +106,39 @@ pub fn view(state: &State, theme: &Theme) -> Option<El> {
         list = list.child(item);
     }
     let class = course_display_name(&open.course);
-    let intro = format!("These files have the same names as files already in {class}. Choose what to do with each.");
-    let body = col().w_full().gap(12.0).child(note(intro, theme)).child(list);
+    let intro = format!(
+        "These files have the same names as files already in {class}. Choose what to do with each."
+    );
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(note(intro, theme))
+        .child(list);
     let foot = foot
-        .child(button(theme, "clash-cancel", "Cancel", Tone::Outline, true, |s, _| {
-            s.cancel_clash()
-        }))
-        .child(button(theme, "clash-continue", "Continue", Tone::Primary, ok, |s, _| {
-            s.confirm_clash()
-        }));
+        .child(button(
+            theme,
+            "clash-cancel",
+            "Cancel",
+            Tone::Outline,
+            true,
+            |s, _| s.cancel_clash(),
+        ))
+        .child(button(
+            theme,
+            "clash-continue",
+            "Continue",
+            Tone::Primary,
+            ok,
+            |s, _| s.confirm_clash(),
+        ));
     let title = "These names are already in this class";
-    Some(dialog(theme, "clash-dialog", 620.0, title, body, foot, |s| {
-        s.cancel_clash()
-    }))
+    Some(dialog(
+        theme,
+        "clash-dialog",
+        620.0,
+        title,
+        body,
+        foot,
+        |s| s.cancel_clash(),
+    ))
 }

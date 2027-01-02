@@ -35,6 +35,24 @@ pub static CHEVRON_LEFT: Icon = Icon {
     body: r#"<path d="m15 18-6-6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+pub static CHEVRON_RIGHT: Icon = Icon {
+    name: "arbor-chevron-right",
+    view: 24.0,
+    body: r#"<path d="m9 18 6-6-6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static MORE: Icon = Icon {
+    name: "arbor-more",
+    view: 24.0,
+    body: r#"<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>"#,
+};
+
+pub static COPY: Icon = Icon {
+    name: "arbor-copy",
+    view: 24.0,
+    body: r#"<rect width="13" height="13" x="8" y="8" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" stroke="currentColor" stroke-width="1.8" fill="none"/>"#,
+};
+
 pub static TERMINAL: Icon = Icon {
     name: "arbor-terminal",
     view: 24.0,

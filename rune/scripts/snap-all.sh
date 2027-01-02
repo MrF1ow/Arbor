@@ -28,6 +28,22 @@ SCENES=(
   "first-run:1100x760:light"
   "first-run-dark:1100x760:dark"
   "settings-error:1100x760:light"
+  "class-read:1100x760:light"
+  "class-read-dark:1100x760:dark"
+  "class-overview:1100x760:light"
+  "class-overview-dark:1100x760:dark"
+  "class-selection:1100x760:light"
+  "class-narrow:680x720:light"
+  "rename-lecture:1100x760:light"
+  "jobs:1100x760:light"
+  "jobs-dark:1100x760:dark"
+  "update-review:1100x760:light"
+  "update-review-replace:1100x760:light"
+  "same-name:1100x760:light"
+  "same-name-replace:1100x760:light"
+  "build-full:1100x760:light"
+  "sync-conflict:1100x760:light"
+  "sync-conflict-banner:1100x760:light"
 )
 
 for entry in "${SCENES[@]}"; do
