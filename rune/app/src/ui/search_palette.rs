@@ -11,7 +11,7 @@ use rune::{
 };
 
 use crate::icons;
-use crate::keymap::resolve_search_key;
+use crate::keymap::{resolve_search_key, SearchKey};
 use crate::state::{SearchGroupKind, State};
 use crate::theme::{Theme, RADIUS_LG, RADIUS_SM};
 
