@@ -10,7 +10,8 @@ publish = false
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "c20a856f", features = ["native-file-dialog"] }
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "c20a856f" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c20a856f", default-features = false, features = ["markdown"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "c20a856f", default-features = false, features = ["markdown", "shell-layout", "menu", "extra-widgets"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "c20a856f" }
 
 [profile.release]
 panic = "unwind"

@@ -1,19 +1,23 @@
-//! The Arbor Rune app: an empty window for now, drawn by Rune.
+//! The Arbor Rune app: native Rust UI shell and screens drawn by Rune.
 
 #[expect(
     dead_code,
-    reason = "no screen calls the backend yet, and nothing starts Core"
+    reason = "many backend endpoints are wired in P5–P11 screens"
 )]
 mod backend;
-#[expect(dead_code, reason = "no screen holds a cache yet")]
+#[expect(dead_code, reason = "screen-level query caching lands in P5–P11")]
 mod cache;
 mod cli;
-#[expect(
-    dead_code,
-    reason = "nothing starts Core yet, so nothing builds the store"
-)]
+mod icons;
 mod keychain;
+mod keymap;
+mod route;
+mod runtime;
+mod scenes;
+mod state;
+mod theme;
 mod ui;
+mod ui_state;
 
 // What a test starts a Core with: the same scratch set-up as the tests of `arbor-core`, stand-in
 // worker and fake watcher included.
@@ -41,7 +45,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match ui::app(run).args(args).try_run() {
+    match ui::app_for_args(run, &args).args(args).try_run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("arbor-rune: {error}");

@@ -33,12 +33,12 @@ proof name must match a `fn` under `rune/` or a scene.
 | U1.5 | Settings | P11 | pending |
 | U1.6 | Class workspace | P6 | pending |
 | U1.7 | The `prompt` deep link | P9 | pending |
-| U2.1 | Top bar | P4 | pending |
+| U2.1 | Top bar | P4 | shell, shell-dark, the_window_is_titled_arbor_sized_1100_by_760_and_centred |
 | U2.2 | Sidebar | P5 | pending |
-| U2.3 | Sidebar state | P4 | pending |
-| U2.4 | Status pill and its menu | P4 | pending |
-| U2.5 | Log drawer | P4 | pending |
-| U2.6 | Toasts | P4 | pending |
+| U2.3 | Sidebar state | P4 | shell, shell-narrow, shell-narrow-dark, effective_sidebar_open_respects_1024_breakpoint_until_toggled, round_trip_persists_all_fields |
+| U2.4 | Status pill and its menu | P4 | shell-status-menu, status_pill_transitions_match_library_status_spec |
+| U2.5 | Log drawer | P4 | shell-log-open, log_lines_are_capped_at_5000_and_track_unread |
+| U2.6 | Toasts | P4 | shell-log-open, failed_job_toast_action_opens_log_drawer_and_dismisses_toast |
 | U2.7 | Sync-conflict banner and dialog | P7 | pending |
 | U2.8 | Today | P5 | pending |
 | U2.9 | First run actions | P5 | pending |
@@ -58,13 +58,13 @@ proof name must match a `fn` under `rune/` or a scene.
 | U2.23 | Jobs | P7 | pending |
 | U2.24 | Update review dialog | P7 | pending |
 | U2.25 | Same-name dialog | P7 | pending |
-| U2.26 | Search | P4 | pending |
+| U2.26 | Search | P4 | search-open, search-open-dark, search_palette_debounces_groups_navigates_and_opens_target_route, search_hit_targets_match_desktop_routes |
 | U2.27 | Settings › General | P11 | pending |
 | U2.28 | Settings › Provider | P11 | pending |
 | U2.29 | Settings › Library | P11 | pending |
 | U2.30 | Settings › Sync | P11 | pending |
 | U2.31 | Settings › Shortcuts | P11 | pending |
-| U3.1 | Global keys | P4 | pending |
+| U3.1 | Global keys | P4 | global_shortcuts_match_u3_1, typing_and_modal_guards_follow_b40, escape_closes_search_status_menu_and_mobile_sidebar_in_order |
 | U3.2 | Cards keys | P8 | pending |
 | U3.3 | Quiz keys | P8 | pending |
 | U3.4 | Map keys | P10 | pending |
@@ -72,9 +72,9 @@ proof name must match a `fn` under `rune/` or a scene.
 | U3.6.1 | Range box Enter and Esc | P7 | pending |
 | U3.6.2 | Add class Enter and Esc | P5 | pending |
 | U3.6.3 | Rename lecture dialog Enter | P6 | pending |
-| U3.6.4 | Log handle ↑ and ↓ (Shift for bigger steps) | P4 | pending |
+| U3.6.4 | Log handle ↑ and ↓ (Shift for bigger steps) | P4 | log_handle_arrow_steps_match_u3_6_4 |
 | U3.6.5 | Base URL Enter | P11 | pending |
-| U3.6.6 | Search arrows, Enter and Esc | P4 | pending |
+| U3.6.6 | Search arrows, Enter and Esc | P4 | search_palette_debounces_groups_navigates_and_opens_target_route |
 | U3.6.7 | Dialogs Esc | P5 | pending |
 | U3.6.8 | Rename chat dialog Enter | P9 | pending |
 | U5.1 | Job events | P7 | pending |
